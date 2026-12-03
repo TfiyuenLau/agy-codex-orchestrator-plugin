@@ -1,0 +1,1845 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import { createDriverManager, isRateLimitSignal } from './driver/interface.mjs';
+import {
+  buildClosedWorldPrompt,
+  buildHandoffCard,
+  buildNoOpNudgePrompt,
+  evaluateExecutionOutcome,
+  shouldRotateThread,
+} from './guard-policy.mjs';
+import { isWindows, normalizePathForCompare, spawnSafe, toFileUri } from './platform.mjs';
+import { createStateStore } from './state-store.mjs';
+import { buildExecutionReceipt, createLogOffloader, formatHeartbeat } from './summarizer.mjs';
+import { createWorktreeManager } from './worktree-manager.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export const UI_RESOURCE_URI = 'ui://codex/console.html';
+export const UI_MIME_TYPE = 'text/html;profile=mcp-app';
+
+const FALLBACK_UI_HTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Codex Console</title></head>
+<body style="font-family:var(--font-sans,system-ui,sans-serif);background:var(--color-background-primary,#fff);color:var(--color-text-primary,#1d1f21);padding:12px;">
+  <p>Codex Console UI bundle not found. Run <code>npm run build:ui</code> inside <code>bridge/</code>.</p>
+</body>
+</html>`;
+
+function parseIntEnv(env, key, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const raw = env?.[key];
+  const parsed = Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+export function parseDataDirArg(argv = process.argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i] || '');
+    if (arg.startsWith('--data-dir=')) {
+      return arg.slice('--data-dir='.length).trim() || undefined;
+    }
+    if (arg === '--data-dir' && argv[i + 1]) {
+      return String(argv[i + 1]).trim() || undefined;
+    }
+  }
+  return undefined;
+}
+
+function makeToolResult(payload, { isError = false, textOverride = null } = {}) {
+  const text =
+    typeof textOverride === 'string'
+      ? textOverride
+      : typeof payload === 'string'
+        ? payload
+        : JSON.stringify(payload);
+  const res = {
+    content: [{ type: 'text', text }],
+  };
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    res.structuredContent = payload;
+  }
+  if (isError) {
+    res.isError = true;
+  }
+  return res;
+}
+
+function generateJobId() {
+  return `job_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function normalizeContractInput(args = {}) {
+  const nested = args.contract && typeof args.contract === 'object' ? args.contract : {};
+  const objective = nested.objective ?? args.objective ?? '';
+  const targetFiles = Array.isArray(nested.targetFiles)
+    ? nested.targetFiles
+    : Array.isArray(args.targetFiles)
+      ? args.targetFiles
+      : [];
+  const interfaceContract = nested.interfaceContract ?? args.interfaceContract ?? '';
+  const nonGoals = Array.isArray(nested.nonGoals)
+    ? nested.nonGoals
+    : Array.isArray(args.nonGoals)
+      ? args.nonGoals
+      : [];
+  const verifyCommand = nested.verifyCommand ?? args.verifyCommand ?? '';
+  const replanIf = Array.isArray(nested.replanIf)
+    ? nested.replanIf
+    : Array.isArray(args.replanIf)
+      ? args.replanIf
+      : [];
+  const criteria = nested.criteria ?? args.criteria ?? '';
+  const targetDiff = nested.targetDiff ?? args.targetDiff ?? '';
+
+  return {
+    objective: String(objective || '').trim(),
+    targetFiles: targetFiles.map((f) => String(f)).filter(Boolean),
+    interfaceContract: String(interfaceContract || '').trim(),
+    nonGoals: nonGoals.map((g) => String(g)).filter(Boolean),
+    verifyCommand: String(verifyCommand || '').trim(),
+    replanIf: replanIf.map((r) => String(r)).filter(Boolean),
+    criteria,
+    targetDiff: String(targetDiff || '').trim(),
+  };
+}
+
+function resolveEffort(requested, configured, fallback, mode = 'execute') {
+  const raw = String(requested || configured || fallback || 'medium').toLowerCase().trim();
+  if (raw === 'auto') {
+    return mode === 'review' ? 'high' : 'medium';
+  }
+  if (raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  return mode === 'review' ? 'high' : 'medium';
+}
+
+function runVerifyCommand(command, cwd, { extraPath = null, timeoutMs = 60000, signal = null } = {}) {
+  const trimmed = String(command || '').trim();
+  if (!trimmed || /^none\b/i.test(trimmed)) {
+    return Promise.resolve({ command: trimmed || 'none', passed: true, skipped: true, exitCode: 0, output: '' });
+  }
+
+  return new Promise((resolve) => {
+    const env = { ...process.env };
+    if (extraPath) {
+      const sep = isWindows ? ';' : ':';
+      const pathKey =
+        Object.keys(env).find((k) => k.toLowerCase() === 'path') || (isWindows ? 'Path' : 'PATH');
+      env[pathKey] = env[pathKey] ? `${extraPath}${sep}${env[pathKey]}` : extraPath;
+    }
+
+    const shellCmd = isWindows ? process.env.ComSpec || 'cmd.exe' : 'sh';
+    const shellArgs = isWindows ? ['/d', '/s', '/c', trimmed] : ['-c', trimmed];
+    const child = spawnSafe(shellCmd, shellArgs, {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      useShell: false,
+    });
+
+    const chunks = [];
+    let totalBytes = 0;
+    const MAX_CAPTURE = 16384;
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+
+    const collect = (buf) => {
+      if (totalBytes < MAX_CAPTURE) {
+        chunks.push(buf);
+        totalBytes += buf.length;
+      }
+    };
+
+    child.stdout?.on('data', collect);
+    child.stderr?.on('data', collect);
+
+    const onAbort = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      finish({
+        command: trimmed,
+        passed: false,
+        exitCode: -1,
+        output: 'Verification aborted.',
+      });
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      finish({
+        command: trimmed,
+        passed: false,
+        exitCode: 124,
+        output: `Verification timed out after ${Math.round(timeoutMs / 1000)}s.`,
+      });
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.on('error', (err) => {
+      finish({
+        command: trimmed,
+        passed: false,
+        exitCode: -1,
+        output: err?.message || 'Failed to spawn verifyCommand.',
+      });
+    });
+
+    child.on('close', (code) => {
+      const output = Buffer.concat(chunks).toString('utf8').trim();
+      finish({
+        command: trimmed,
+        passed: code === 0,
+        exitCode: code ?? 1,
+        output,
+      });
+    });
+  });
+}
+
+function buildCacheAndLocalQuota(metrics, sessionStartMs) {
+  const now = Date.now();
+  const fiveHoursAgo = now - 5 * 60 * 60 * 1000;
+  const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
+
+  let fiveHourCalls = 0;
+  let fiveHourTokens = 0;
+  let weeklyCalls = 0;
+  let weeklyTokens = 0;
+
+  let sessionInput = 0;
+  let sessionCached = 0;
+  let sevenDayInput = 0;
+  let sevenDayCached = 0;
+
+  const dayBuckets = Array.from({ length: 7 }, () => ({ input: 0, cached: 0 }));
+  const dayMs = 24 * 60 * 60 * 1000;
+
+  for (const m of metrics) {
+    const ts =
+      typeof m.timestamp === 'number'
+        ? m.timestamp
+        : Date.parse(m.timestamp || m.isoTime || 0) || 0;
+    const inputTokens = Number(m.inputTokens ?? m.usage?.inputTokens ?? 0) || 0;
+    const cachedInputTokens =
+      Number(m.cachedInputTokens ?? m.usage?.cachedInputTokens ?? 0) || 0;
+    const outputTokens = Number(m.outputTokens ?? m.usage?.outputTokens ?? 0) || 0;
+    const totalTok = inputTokens + outputTokens;
+
+    if (ts >= fiveHoursAgo) {
+      fiveHourCalls += 1;
+      fiveHourTokens += totalTok;
+    }
+    if (ts >= sevenDaysAgo) {
+      weeklyCalls += 1;
+      weeklyTokens += totalTok;
+      sevenDayInput += inputTokens;
+      sevenDayCached += cachedInputTokens;
+
+      const ageDays = Math.floor((now - ts) / dayMs);
+      const idx = 6 - Math.min(6, Math.max(0, ageDays));
+      dayBuckets[idx].input += inputTokens;
+      dayBuckets[idx].cached += cachedInputTokens;
+    }
+    if (ts >= sessionStartMs) {
+      sessionInput += inputTokens;
+      sessionCached += cachedInputTokens;
+    }
+  }
+
+  const sessionHitRate =
+    sessionInput > 0 ? Math.min(1, Math.max(0, sessionCached / sessionInput)) : null;
+  const sevenDayHitRate =
+    sevenDayInput > 0 ? Math.min(1, Math.max(0, sevenDayCached / sevenDayInput)) : null;
+  const dailySparkline = dayBuckets.map((b) =>
+    b.input > 0 ? Math.round(Math.min(1, Math.max(0, b.cached / b.input)) * 1000) / 1000 : 0,
+  );
+
+  return {
+    localQuota: {
+      fiveHour: { calls: fiveHourCalls, tokens: fiveHourTokens },
+      weekly: { calls: weeklyCalls, tokens: weeklyTokens },
+    },
+    cache: {
+      sessionHitRate,
+      sevenDayHitRate,
+      dailySparkline,
+    },
+  };
+}
+
+const SOURCE_UPDATE_WATCH_FILES = [
+  'plugin.json',
+  'hooks.json',
+  'mcp_config.json',
+  'skills/codex/SKILL.md',
+  'bridge/server.mjs',
+  'bridge/ui/dist/console.html',
+  'bridge/ui/src/app.mjs',
+  'bridge/ui/src/styles.css',
+  'bridge/package.json',
+];
+
+function readJsonFileQuiet(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return raw.trim() ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isRegisteredInPluginsJson(pluginRoot, env = process.env) {
+  try {
+    const pluginsJsonPath =
+      env.CODEX_PLUGINS_JSON || path.join(os.homedir(), '.gemini', 'config', 'plugins.json');
+    const data = readJsonFileQuiet(pluginsJsonPath);
+    if (!data || !Array.isArray(data.entries)) return false;
+
+    const normRoot = normalizePathForCompare(pluginRoot);
+    const parentDir = normalizePathForCompare(path.dirname(pluginRoot));
+    const baseName = path.basename(pluginRoot).toLowerCase();
+
+    for (const entry of data.entries) {
+      if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string') continue;
+      const entryPath = normalizePathForCompare(entry.path);
+      if (entryPath === normRoot) return true;
+      if (entryPath === parentDir) {
+        const includes = Array.isArray(entry.include_only)
+          ? entry.include_only
+          : Array.isArray(entry.includeOnly)
+            ? entry.includeOnly
+            : null;
+        if (!includes || includes.some((item) => String(item || '').toLowerCase() === baseName)) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // ignore read/parse errors
+  }
+  return false;
+}
+
+export function getPluginLifecycleMetadata({ pluginRoot = null, env = process.env } = {}) {
+  const resolvedRoot = path.resolve(
+    pluginRoot || (env?.PLUGIN_ROOT && env.PLUGIN_ROOT.trim()) || path.resolve(__dirname, '..'),
+  );
+  const manifest = readJsonFileQuiet(path.join(resolvedRoot, 'plugin.json')) || {};
+  const meta = readJsonFileQuiet(path.join(resolvedRoot, '.install-meta.json'));
+
+  const name = String(meta?.name || manifest.name || 'codex-orchestrator');
+  const version = String(manifest.version || meta?.version || '5.0.0');
+  const installedAt =
+    typeof meta?.installedAt === 'string' && meta.installedAt.trim() ? meta.installedAt : null;
+
+  let mode = 'repo';
+  if (meta?.mode === 'copy' || meta?.mode === 'dev-link') {
+    mode = meta.mode;
+  } else if (isRegisteredInPluginsJson(resolvedRoot, env)) {
+    mode = 'dev-link';
+  }
+
+  const sourceDir =
+    typeof meta?.sourceDir === 'string' && meta.sourceDir.trim()
+      ? path.resolve(meta.sourceDir)
+      : resolvedRoot;
+
+  let updateAvailable = false;
+  if (mode === 'copy' && sourceDir && fs.existsSync(sourceDir)) {
+    try {
+      const sourceManifest = readJsonFileQuiet(path.join(sourceDir, 'plugin.json'));
+      if (sourceManifest?.version && String(sourceManifest.version) !== version) {
+        updateAvailable = true;
+      } else if (installedAt) {
+        const installedMs = Date.parse(installedAt);
+        if (Number.isFinite(installedMs)) {
+          const thresholdMs = installedMs + 1000;
+          for (const rel of SOURCE_UPDATE_WATCH_FILES) {
+            const candidate = path.join(sourceDir, ...rel.split('/'));
+            try {
+              const stat = fs.statSync(candidate);
+              if (stat.mtimeMs > thresholdMs) {
+                updateAvailable = true;
+                break;
+              }
+            } catch {
+              // ignore missing source file
+            }
+          }
+        }
+      }
+    } catch {
+      updateAvailable = false;
+    }
+  }
+
+  const manageScript = `${sourceDir.replace(/\\/g, '/')}/scripts/manage.mjs`;
+  const commands = {
+    manage: `node "${manageScript}"`,
+    update: `node "${manageScript}" update`,
+    uninstall: `node "${manageScript}" uninstall`,
+  };
+
+  return {
+    name,
+    version,
+    mode,
+    pluginRoot: resolvedRoot,
+    sourceDir,
+    installedAt,
+    updateAvailable,
+    commands,
+  };
+}
+
+export function createCodexBridgeServer({
+  dataDir,
+  pluginRoot = null,
+  driverManager: injectedDriverManager = null,
+  stateStore: injectedStateStore = null,
+  worktreeManager: injectedWorktreeManager = null,
+  env = process.env,
+} = {}) {
+  const MAX_WAIT_SEC = parseIntEnv(env, 'CODEX_MAX_WAIT_SEC', 45, { min: 1, max: 45 });
+  const RECEIPT_MAX_CHARS = parseIntEnv(env, 'CODEX_RECEIPT_MAX_CHARS', 3500, { min: 512, max: 10000 });
+  const THREAD_MAX_TURNS = parseIntEnv(env, 'CODEX_THREAD_MAX_TURNS', 6, { min: 1, max: 50 });
+  const TASK_MAX_ROUNDS = parseIntEnv(env, 'CODEX_TASK_MAX_ROUNDS', 2, { min: 1, max: 10 });
+  const LOCAL_CONCURRENCY = parseIntEnv(env, 'CODEX_LOCAL_CONCURRENCY', 2, { min: 1, max: 16 });
+  const COOLDOWN_SEC = parseIntEnv(env, 'CODEX_COOLDOWN_SEC', 1200, { min: 5, max: 86400 });
+  const DEFAULT_EFFORT = String(env.CODEX_DEFAULT_EFFORT || 'medium').toLowerCase();
+  const DEFAULT_SANDBOX = String(env.CODEX_DEFAULT_SANDBOX || 'workspace-write');
+  const THREAD_IDLE_MS = 30 * 60 * 1000;
+
+  const stateStore = injectedStateStore || createStateStore(dataDir);
+  stateStore.ensureDirs();
+  const worktreeManager = injectedWorktreeManager || createWorktreeManager(stateStore);
+  const driverManager = injectedDriverManager || createDriverManager({ stateStore, env });
+
+  const sessionStartMs = Date.now();
+  const jobs = new Map(); // jobId -> runtime job state & promise
+  const scopeRounds = new Map(); // `${workspaceHash}:${scopeKey}` -> current round count
+  let lastOfficialRateLimits = null;
+  let lastAuthLoginHint = { pendingUrl: null, deviceCode: null };
+  let cachedModels = { available: [], defaultModel: null, fetchedAt: 0 };
+
+  const mcpServer = new McpServer(
+    {
+      name: 'codex-bridge',
+      version: '5.0.0',
+    },
+    {
+      capabilities: {
+        tools: {},
+        resources: {},
+      },
+    },
+  );
+
+  // --- UI Resource (`ui://codex/console.html`) ---
+  function loadUiHtml() {
+    const htmlPath = env.CODEX_UI_HTML
+      ? path.resolve(env.CODEX_UI_HTML)
+      : path.join(__dirname, 'ui', 'dist', 'console.html');
+    try {
+      if (fs.existsSync(htmlPath)) {
+        const content = fs.readFileSync(htmlPath, 'utf8');
+        if (content && content.trim().length > 0) {
+          return content;
+        }
+      }
+    } catch (err) {
+      process.stderr.write(`[codex-bridge] Failed to read UI HTML at ${htmlPath}: ${err?.message || err}\n`);
+    }
+    return FALLBACK_UI_HTML;
+  }
+
+  mcpServer.registerResource(
+    'codex-console',
+    UI_RESOURCE_URI,
+    {
+      title: 'codex-orchestrator',
+      description: 'Antigravity aux_pane console for monitoring and controlling codex-orchestrator.',
+      mimeType: UI_MIME_TYPE,
+      _meta: {
+        ui: {
+          prefersBorder: false,
+        },
+      },
+    },
+    async () => ({
+      contents: [
+        {
+          uri: UI_RESOURCE_URI,
+          mimeType: UI_MIME_TYPE,
+          text: loadUiHtml(),
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    }),
+  );
+
+  // --- Helpers ---
+  function getRunningJobsCount() {
+    let count = 0;
+    for (const j of jobs.values()) {
+      if (j.status === 'running') count += 1;
+    }
+    return count;
+  }
+
+  function formatElapsedSec(job) {
+    if (job.finishedAt && job.startedAtMs) {
+      return Math.max(0, Math.round((job.finishedAt - job.startedAtMs) / 1000));
+    }
+    if (job.startedAtMs) {
+      return Math.max(0, Math.round((Date.now() - job.startedAtMs) / 1000));
+    }
+    return 0;
+  }
+
+  function toPersistedActiveJob(job) {
+    return {
+      jobId: job.jobId,
+      conversationId: job.conversationId,
+      scopeKey: job.scopeKey,
+      cwd: job.cwd,
+      status: job.status,
+      phase: job.phase,
+      liveActivity: job.liveActivity,
+      elapsedSec: formatElapsedSec(job),
+      startedAt: new Date(job.startedAtMs).toISOString(),
+      finishedAt: job.finishedAt ? new Date(job.finishedAt).toISOString() : null,
+      collected: job.collected,
+      threadId: job.threadId,
+      model: job.model,
+      effort: job.effort,
+      isolated: job.isolated,
+      worktreePath: job.worktreePath,
+      worktreeStatus: job.worktreeStatus,
+      logPath: job.logPath,
+      diffPath: job.diffPath,
+      logUri: job.logUri,
+      diffUri: job.diffUri,
+      filesChanged: job.filesChanged || [],
+      insertions: job.insertions ?? 0,
+      deletions: job.deletions ?? 0,
+    };
+  }
+
+  function persistJobState(job) {
+    try {
+      stateStore.upsertActiveJob(toPersistedActiveJob(job));
+    } catch (err) {
+      process.stderr.write(`[codex-bridge] upsertActiveJob error: ${err?.message || err}\n`);
+    }
+  }
+
+  function checkCircuitBreaker() {
+    const circuit = stateStore.getCircuitState();
+    if (circuit.status === 'cooldown' && circuit.cooldownUntil) {
+      const untilMs =
+        typeof circuit.cooldownUntil === 'number'
+          ? circuit.cooldownUntil
+          : Date.parse(circuit.cooldownUntil);
+      if (Number.isFinite(untilMs) && untilMs > Date.now()) {
+        return {
+          blocked: true,
+          remainingSec: Math.max(1, Math.round((untilMs - Date.now()) / 1000)),
+          cooldownUntil: untilMs,
+          lastError: circuit.lastError || 'Codex CLI is in rate-limit cooldown.',
+        };
+      }
+    }
+    return { blocked: false };
+  }
+
+  async function refreshAvailableModels({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && cachedModels.fetchedAt && now - cachedModels.fetchedAt < 30000) {
+      return cachedModels;
+    }
+    try {
+      const res = await driverManager.listModels();
+      cachedModels = {
+        available: Array.isArray(res?.available) ? res.available : [],
+        defaultModel: res?.defaultModel ?? null,
+        fetchedAt: Date.now(),
+      };
+    } catch (err) {
+      process.stderr.write(`[codex-bridge] listModels failed: ${err?.message || err}\n`);
+    }
+    return cachedModels;
+  }
+
+  async function startJobExecution(args, { mode = 'execute' } = {}) {
+    // 1. Circuit breaker check
+    const cb = checkCircuitBreaker();
+    if (cb.blocked) {
+      const receipt = buildExecutionReceipt({
+        jobId: 'cooldown',
+        status: 'rate_limited',
+        summary: `Codex is in 429 cooldown for ${cb.remainingSec}s (${cb.lastError}). Take over via Gemini subagent or Master.`,
+        blockers: [{ category: 'RATE_LIMITED', reason: cb.lastError }],
+        escalation: 'ESCALATE_TO_MASTER',
+        maxChars: RECEIPT_MAX_CHARS,
+      });
+      return { rejected: true, payload: receipt };
+    }
+
+    // 2. Local concurrency semaphore check
+    if (getRunningJobsCount() >= LOCAL_CONCURRENCY) {
+      const activeIds = [...jobs.values()]
+        .filter((j) => j.status === 'running')
+        .map((j) => `${j.jobId} (${j.scopeKey})`);
+      return {
+        rejected: true,
+        payload: {
+          status: 'busy',
+          maxConcurrency: LOCAL_CONCURRENCY,
+          activeJobs: activeIds,
+          message: `Local Codex concurrency limit (${LOCAL_CONCURRENCY}) reached. Collect or cancel an active job before dispatching another.`,
+        },
+      };
+    }
+
+    const jobId = generateJobId();
+    const cwd = path.resolve(String(args.cwd || process.cwd()));
+    const scopeKey = String(args.scopeKey || (mode === 'review' ? 'code-review' : 'default')).trim();
+    const conversationId = String(args.conversationId || 'default').trim();
+    const contract = normalizeContractInput(args);
+    const config = stateStore.getConfig();
+    const effectiveModel = args.model || config?.selectedModel || null;
+    const effectiveEffort = resolveEffort(
+      args.effort,
+      mode === 'review' ? null : config?.defaultEffort,
+      mode === 'review' ? 'high' : DEFAULT_EFFORT,
+      mode,
+    );
+    const sandbox = mode === 'review' ? 'read-only' : String(args.sandbox || DEFAULT_SANDBOX);
+    const isolated = mode === 'review' ? false : Boolean(args.isolated);
+
+    const workspaceHash = stateStore.hashWorkspace(cwd);
+    const scopeId = `${workspaceHash}:${scopeKey}`;
+    const currentRound = Number.isFinite(Number(args.round))
+      ? Math.max(1, Math.floor(Number(args.round)))
+      : (scopeRounds.get(scopeId) || 0) + 1;
+
+    // 3. Thread lookup & lossless rotation
+    const existingThread = stateStore.getThread(workspaceHash, scopeKey);
+    const rotation = shouldRotateThread(existingThread, {
+      maxTurns: THREAD_MAX_TURNS,
+      idleMs: THREAD_IDLE_MS,
+      targetModel: effectiveModel,
+    });
+
+    let threadId = null;
+    let handoffSummary = null;
+    let rotatedFromThreadId = null;
+    if (existingThread && existingThread.threadId && !rotation.rotate) {
+      threadId = existingThread.threadId;
+    } else if (existingThread && rotation.rotate) {
+      rotatedFromThreadId = existingThread.threadId || null;
+      handoffSummary = buildHandoffCard(existingThread.recentRuns || []);
+    }
+
+    // 4. Snapshot / Isolated Worktree setup
+    let execCwd = cwd;
+    let worktreePath = null;
+    let extraPath = null;
+    const canEdit = mode === 'execute' && sandbox !== 'read-only';
+
+    if (canEdit && isolated && (await worktreeManager.isGitRepo(cwd))) {
+      const wt = await worktreeManager.createIsolatedWorktree(cwd, jobId);
+      worktreePath = wt.worktreePath;
+      execCwd = wt.worktreeCwd || wt.worktreePath;
+      extraPath = wt.extraPath || null;
+    }
+    const baselineSnapshot = canEdit && !worktreePath
+      ? await worktreeManager.createBaselineSnapshot(cwd, contract.targetFiles, jobId)
+      : null;
+
+    // 5. Log offloader & runtime job record
+    const offloader = createLogOffloader(stateStore.getRunsDir(), jobId);
+    const abortController = new AbortController();
+
+    const job = {
+      jobId,
+      conversationId,
+      scopeKey,
+      workspaceHash,
+      scopeId,
+      cwd,
+      execCwd,
+      mode,
+      sandbox,
+      isolated,
+      worktreePath,
+      worktreeStatus: worktreePath ? 'active' : null,
+      extraPath,
+      model: effectiveModel,
+      effort: effectiveEffort,
+      threadId,
+      rotatedFromThreadId,
+      rotationReason: rotation.reason,
+      round: currentRound,
+      status: 'running',
+      phase: 'starting',
+      liveActivity: 'Starting Codex turn',
+      startedAtMs: Date.now(),
+      finishedAt: null,
+      collected: false,
+      logPath: offloader.logPath,
+      diffPath: offloader.diffPath,
+      logUri: offloader.logUri,
+      diffUri: offloader.diffUri,
+      filesChanged: [],
+      insertions: 0,
+      deletions: 0,
+      receipt: null,
+      abortController,
+      promise: null,
+    };
+
+    if (worktreePath && typeof worktreeManager.updateWorktreeMeta === 'function') {
+      worktreeManager.updateWorktreeMeta(jobId, {
+        scopeKey,
+        conversationId,
+        logPath: offloader.logPath,
+        diffPath: offloader.diffPath,
+        logUri: offloader.logUri,
+        diffUri: offloader.diffUri,
+      });
+    }
+
+    jobs.set(jobId, job);
+    persistJobState(job);
+
+    let lastActivityWriteMs = 0;
+    const onActivity = (activity) => {
+      if (job.status !== 'running') return;
+      if (typeof activity === 'string') {
+        job.liveActivity = activity;
+      } else if (activity && typeof activity === 'object') {
+        if (activity.phase) job.phase = String(activity.phase);
+        if (activity.liveActivity) job.liveActivity = String(activity.liveActivity);
+      }
+      const now = Date.now();
+      if (now - lastActivityWriteMs >= 500) {
+        lastActivityWriteMs = now;
+        persistJobState(job);
+      }
+    };
+
+    const onEvent = (ev) => {
+      offloader.appendEvent(ev);
+    };
+
+    // 6. Launch background execution promise
+    job.promise = (async () => {
+      let totalUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+      let driverUsed = driverManager.getActiveDriverName();
+      let finalStatus = 'failed';
+      let summary = '';
+      let filesChanged = [];
+      let diffStat = '';
+      let fullDiff = '';
+      let insertions = 0;
+      let deletions = 0;
+      let verification = null;
+      let blockers = [];
+      let escalation = null;
+
+      try {
+        const prompt = buildClosedWorldPrompt({ contract, handoffSummary, mode });
+        offloader.appendEvent({
+          type: 'job_started',
+          jobId,
+          scopeKey,
+          mode,
+          sandbox,
+          isolated,
+          model: effectiveModel,
+          effort: effectiveEffort,
+          rotated: rotation.rotate,
+          rotationReason: rotation.reason,
+        });
+
+        job.phase = 'executing';
+        job.liveActivity = mode === 'review' ? 'Reviewing changes' : 'Executing Codex turn';
+        persistJobState(job);
+
+        let turnResult = await driverManager.runTurn({
+          cwd: execCwd,
+          prompt,
+          threadId: job.threadId,
+          model: effectiveModel,
+          effort: effectiveEffort,
+          sandbox,
+          extraPath,
+          onEvent,
+          onActivity,
+          signal: abortController.signal,
+        });
+
+        job.threadId = turnResult.threadId || job.threadId;
+        driverUsed = turnResult.driverUsed || driverUsed;
+        totalUsage.inputTokens += turnResult.usage?.inputTokens || 0;
+        totalUsage.cachedInputTokens += turnResult.usage?.cachedInputTokens || 0;
+        totalUsage.outputTokens += turnResult.usage?.outputTokens || 0;
+        if (turnResult.rateLimits) {
+          lastOfficialRateLimits = turnResult.rateLimits;
+        }
+
+        if (abortController.signal.aborted || turnResult.interrupted) {
+          finalStatus = 'canceled';
+          summary = 'Codex job was canceled before completion.';
+        } else if (mode === 'review' || sandbox === 'read-only') {
+          finalStatus = 'succeeded';
+          summary = turnResult.assistantText || 'Read-only review completed.';
+          verification = { command: 'none (read-only)', passed: true, skipped: true };
+        } else {
+          // Execute mode: compute diff, run verifyCommand, evaluate guard policy
+          const runEvaluationPass = async (assistantText, alreadyNudged) => {
+            const diffInfo = await worktreeManager.getDiffSummary(cwd, worktreePath, baselineSnapshot);
+            filesChanged = diffInfo.filesChanged || [];
+            diffStat = diffInfo.diffStat || '';
+            fullDiff = diffInfo.fullDiff || '';
+            insertions = diffInfo.insertions || 0;
+            deletions = diffInfo.deletions || 0;
+            offloader.writeDiff(fullDiff);
+
+            let verifyResult = null;
+            if (filesChanged.length > 0 && contract.verifyCommand && !/^none\b/i.test(contract.verifyCommand)) {
+              job.phase = 'verifying';
+              job.liveActivity = `Running ${contract.verifyCommand.slice(0, 64)}`;
+              persistJobState(job);
+              verifyResult = await runVerifyCommand(contract.verifyCommand, execCwd, {
+                extraPath,
+                signal: abortController.signal,
+              });
+              offloader.appendEvent({ type: 'verify_result', ...verifyResult });
+            } else {
+              verifyResult = {
+                command: contract.verifyCommand || 'none',
+                passed: true,
+                skipped: true,
+                exitCode: 0,
+              };
+            }
+
+            const outcome = evaluateExecutionOutcome({
+              changedFiles: filesChanged,
+              assistantText,
+              verifyResult,
+              round: currentRound,
+              maxRounds: TASK_MAX_ROUNDS,
+              alreadyNudged,
+            });
+            return { outcome, verifyResult };
+          };
+
+          let pass = await runEvaluationPass(turnResult.assistantText, false);
+
+          // Automatic 1x same-thread nudge on no_op_refusal
+          if (pass.outcome.action === 'nudge_no_op' && !abortController.signal.aborted) {
+            job.phase = 'nudging';
+            job.liveActivity = 'Nudging Codex after 0-diff turn';
+            persistJobState(job);
+
+            const nudgePrompt = buildNoOpNudgePrompt(contract);
+            offloader.appendEvent({ type: 'no_op_nudge', jobId, threadId: job.threadId });
+
+            const nudgeResult = await driverManager.runTurn({
+              cwd: execCwd,
+              prompt: nudgePrompt,
+              threadId: job.threadId,
+              model: effectiveModel,
+              effort: effectiveEffort,
+              sandbox,
+              extraPath,
+              onEvent,
+              onActivity,
+              signal: abortController.signal,
+            });
+
+            job.threadId = nudgeResult.threadId || job.threadId;
+            driverUsed = nudgeResult.driverUsed || driverUsed;
+            totalUsage.inputTokens += nudgeResult.usage?.inputTokens || 0;
+            totalUsage.cachedInputTokens += nudgeResult.usage?.cachedInputTokens || 0;
+            totalUsage.outputTokens += nudgeResult.usage?.outputTokens || 0;
+            if (nudgeResult.rateLimits) {
+              lastOfficialRateLimits = nudgeResult.rateLimits;
+            }
+            turnResult = nudgeResult;
+            pass = await runEvaluationPass(nudgeResult.assistantText, true);
+          }
+
+          verification = pass.verifyResult;
+          finalStatus = pass.outcome.status;
+          escalation = pass.outcome.escalation;
+          if (pass.outcome.blocker) {
+            blockers = [pass.outcome.blocker];
+          }
+          summary =
+            turnResult.assistantText ||
+            (finalStatus === 'succeeded'
+              ? `Updated ${filesChanged.length} file(s).`
+              : `Codex finished with status: ${finalStatus}.`);
+
+          if (finalStatus === 'succeeded') {
+            scopeRounds.delete(scopeId);
+          } else {
+            scopeRounds.set(scopeId, currentRound);
+          }
+        }
+      } catch (err) {
+        offloader.appendEvent({ type: 'error', message: err?.message || String(err), code: err?.code || null });
+        if (isRateLimitSignal(err)) {
+          const cooldownSec = err?.retryAfterSec ? Math.max(COOLDOWN_SEC, err.retryAfterSec) : COOLDOWN_SEC;
+          stateStore.tripCooldown(cooldownSec, err?.message || 'Rate limited (429)');
+          finalStatus = 'rate_limited';
+          escalation = 'ESCALATE_TO_MASTER';
+          blockers = [{ category: 'RATE_LIMITED', reason: err?.message || 'Codex rate limit reached (429).' }];
+          summary = `Codex hit rate limit (429) and entered ${cooldownSec}s cooldown.`;
+        } else if (abortController.signal.aborted || err?.name === 'AbortError') {
+          finalStatus = 'canceled';
+          summary = 'Codex job was canceled.';
+        } else {
+          finalStatus = 'failed';
+          summary = `Codex execution error: ${err?.message || String(err)}`;
+          if (currentRound >= TASK_MAX_ROUNDS) {
+            escalation = 'ESCALATE_TO_MASTER';
+          }
+        }
+      } finally {
+        offloader.close();
+      }
+
+      job.finishedAt = Date.now();
+      job.status = finalStatus;
+      job.phase = finalStatus;
+      job.liveActivity =
+        finalStatus === 'succeeded'
+          ? `Completed (${filesChanged.length} files)`
+          : finalStatus;
+      job.filesChanged = filesChanged;
+      job.insertions = insertions;
+      job.deletions = deletions;
+
+      // Mark worktree as pending_review if isolated & edits exist (or failed with worktree still on disk)
+      if (worktreePath && fs.existsSync(worktreePath)) {
+        job.worktreeStatus = 'pending_review';
+        if (typeof worktreeManager.updateWorktreeMeta === 'function') {
+          worktreeManager.updateWorktreeMeta(jobId, {
+            scopeKey,
+            conversationId,
+            status: finalStatus,
+            filesChanged: filesChanged.length,
+            changedFileList: filesChanged,
+            insertions,
+            deletions,
+            logPath: job.logPath,
+            diffPath: job.diffPath,
+            logUri: job.logUri,
+            diffUri: job.diffUri,
+          });
+        }
+      }
+
+      // Update cached thread state
+      if (job.threadId && finalStatus !== 'canceled') {
+        const prev = rotation.rotate ? null : stateStore.getThread(workspaceHash, scopeKey);
+        const prevRuns = Array.isArray(prev?.recentRuns) ? prev.recentRuns : [];
+        const nextRuns = [
+          ...prevRuns.slice(-7),
+          { status: finalStatus, filesChanged, summary: summary.slice(0, 140) },
+        ];
+        stateStore.upsertThread({
+          workspaceHash,
+          scopeKey,
+          threadId: job.threadId,
+          model: effectiveModel || prev?.model || null,
+          turns: (prev?.turns || 0) + 1,
+          totalInputTokens: (prev?.totalInputTokens || 0) + totalUsage.inputTokens,
+          totalCachedInputTokens:
+            (prev?.totalCachedInputTokens || 0) + totalUsage.cachedInputTokens,
+          recentRuns: nextRuns,
+          lastUsedAt: new Date(job.finishedAt).toISOString(),
+        });
+      }
+
+      // Record telemetry metric
+      const elapsedSec = formatElapsedSec(job);
+      const hitRate =
+        totalUsage.inputTokens > 0
+          ? Math.min(1, Math.max(0, totalUsage.cachedInputTokens / totalUsage.inputTokens))
+          : null;
+
+      stateStore.appendMetric({
+        jobId,
+        scopeKey,
+        conversationId,
+        mode,
+        status: finalStatus,
+        driverUsed,
+        model: effectiveModel,
+        effort: effectiveEffort,
+        inputTokens: totalUsage.inputTokens,
+        cachedInputTokens: totalUsage.cachedInputTokens,
+        outputTokens: totalUsage.outputTokens,
+        hitRate,
+        elapsedSec,
+        startedAt: job.startedAtMs,
+        finishedAt: job.finishedAt,
+        logPath: job.logPath,
+        diffPath: job.diffPath,
+        logUri: job.logUri,
+        diffUri: job.diffUri,
+      });
+
+      // Build strictly <= RECEIPT_MAX_CHARS Unified Receipt
+      job.receipt = buildExecutionReceipt({
+        jobId,
+        threadId: job.threadId,
+        status: finalStatus,
+        summary,
+        filesChanged,
+        diffStat,
+        verification,
+        blockers,
+        escalation,
+        logPath: job.logPath,
+        diffPath: job.diffPath,
+        worktreePath: job.worktreePath,
+        mode,
+        maxChars: RECEIPT_MAX_CHARS,
+      });
+
+      // Persist updated job (kept while uncollected or pending worktree review)
+      if (job.collected && job.worktreeStatus !== 'pending_review') {
+        stateStore.removeActiveJob(job.conversationId, job.jobId);
+      } else {
+        persistJobState(job);
+      }
+
+      return job.receipt;
+    })();
+
+    return { rejected: false, job };
+  }
+
+  async function waitForJob(job, waitSec) {
+    const boundedSec = Math.min(MAX_WAIT_SEC, Math.max(0, Number(waitSec) || 0));
+    if (job.status !== 'running' || boundedSec === 0) {
+      return job.status !== 'running';
+    }
+    let timer = null;
+    try {
+      const done = await Promise.race([
+        job.promise.then(() => true),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(false), boundedSec * 1000);
+          timer.unref?.();
+        }),
+      ]);
+      return done || job.status !== 'running';
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  function buildHeartbeatResult(job) {
+    const text = formatHeartbeat({
+      jobId: job.jobId,
+      scopeKey: job.scopeKey,
+      status: job.status,
+      phase: job.phase,
+      liveActivity: job.liveActivity,
+      elapsedSec: formatElapsedSec(job),
+    });
+    let structured;
+    try {
+      structured = JSON.parse(text);
+    } catch {
+      structured = {
+        jobId: job.jobId,
+        scopeKey: job.scopeKey,
+        status: job.status,
+        phase: job.phase,
+        elapsedSec: formatElapsedSec(job),
+      };
+    }
+    return makeToolResult(structured, { textOverride: text });
+  }
+
+  function finalizeCollectedJob(job) {
+    job.collected = true;
+    if (job.worktreeStatus === 'pending_review') {
+      persistJobState(job);
+    } else {
+      stateStore.removeActiveJob(job.conversationId, job.jobId);
+    }
+    return makeToolResult(job.receipt);
+  }
+
+  // =========================================================================
+  // 5 MODEL-SIDE STATIC TOOLS
+  // =========================================================================
+
+  const contractSchema = z
+    .object({
+      objective: z.string().optional(),
+      targetFiles: z.array(z.string()).optional(),
+      interfaceContract: z.string().optional(),
+      nonGoals: z.array(z.string()).optional(),
+      verifyCommand: z.string().optional(),
+      replanIf: z.array(z.string()).optional(),
+    })
+    .optional();
+
+  const dispatchInputSchema = {
+    scopeKey: z.string().min(1).describe('Semantic thread scope key (e.g. "backend-sync") for cache reuse.'),
+    cwd: z.string().optional().describe('Target workspace directory inside workspacePaths.'),
+    conversationId: z.string().optional().describe('Owning master conversation ID.'),
+    contract: contractSchema.describe('Closed-world task contract.'),
+    objective: z.string().optional().describe('Shorthand objective if not nested under contract.'),
+    targetFiles: z.array(z.string()).optional().describe('Write allowlist file paths.'),
+    interfaceContract: z.string().optional().describe('Frozen interface contract (paths + line ranges).'),
+    nonGoals: z.array(z.string()).optional().describe('Forbidden scope / non-goals.'),
+    verifyCommand: z.string().optional().describe('Offline verification command.'),
+    replanIf: z.array(z.string()).optional().describe('Conditions requiring escalation back to Master.'),
+    effort: z.enum(['auto', 'low', 'medium', 'high']).optional().describe('Reasoning effort override.'),
+    model: z.string().optional().describe('Explicit model override.'),
+    isolated: z.boolean().optional().describe('Run inside an isolated git worktree.'),
+    round: z.number().int().min(1).optional().describe('Task round number (2-round stop-loss).'),
+  };
+
+  // 1. codex_run (sync up to <=45s, auto-promotes to async heartbeat)
+  mcpServer.registerTool(
+    'codex_run',
+    {
+      title: 'Run Codex Worker',
+      description:
+        'Execute an offline Codex task and wait up to 45s. If still running at the deadline, auto-promotes to async and returns a compact heartbeat with jobId for codex_collect.',
+      inputSchema: {
+        ...dispatchInputSchema,
+        waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (capped at 45).'),
+      },
+    },
+    async (args) => {
+      const started = await startJobExecution(args, { mode: 'execute' });
+      if (started.rejected) {
+        return makeToolResult(started.payload);
+      }
+      const { job } = started;
+      const waitSec = args.waitSec ?? MAX_WAIT_SEC;
+      const finished = await waitForJob(job, waitSec);
+      if (!finished) {
+        return buildHeartbeatResult(job);
+      }
+      return finalizeCollectedJob(job);
+    },
+  );
+
+  // 2. codex_dispatch (non-blocking async dispatch)
+  mcpServer.registerTool(
+    'codex_dispatch',
+    {
+      title: 'Dispatch Codex Worker',
+      description:
+        'Start an offline Codex task asynchronously in the background and return immediately (<100ms) with { jobId, threadId, worktreePath }.',
+      inputSchema: dispatchInputSchema,
+    },
+    async (args) => {
+      const started = await startJobExecution(args, { mode: 'execute' });
+      if (started.rejected) {
+        return makeToolResult(started.payload);
+      }
+      const { job } = started;
+      return makeToolResult({
+        jobId: job.jobId,
+        scopeKey: job.scopeKey,
+        status: job.status,
+        threadId: job.threadId,
+        isolated: job.isolated,
+        worktreePath: job.worktreePath,
+        logPath: job.logPath,
+        diffPath: job.diffPath,
+      });
+    },
+  );
+
+  // 3. codex_collect (bounded wait <=45s; returns heartbeat or <=3500-char Receipt)
+  mcpServer.registerTool(
+    'codex_collect',
+    {
+      title: 'Collect Codex Result',
+      description:
+        'Wait up to 45s (default 40s) for a dispatched Codex job. Returns a <=240-char heartbeat if still running, or the <=3500-char Unified Execution Receipt once finished.',
+      inputSchema: {
+        jobId: z.string().min(1).describe('Job ID returned by codex_dispatch or codex_run.'),
+        waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (default 40, max 45).'),
+      },
+    },
+    async (args) => {
+      const job = jobs.get(args.jobId);
+      if (!job) {
+        // Check persisted active-jobs fallback
+        const persisted = stateStore.getActiveJobs().find((j) => j.jobId === args.jobId);
+        if (persisted) {
+          return makeToolResult({
+            jobId: persisted.jobId,
+            scopeKey: persisted.scopeKey,
+            status: persisted.status,
+            worktreePath: persisted.worktreePath || null,
+            logPath: persisted.logPath || null,
+            diffPath: persisted.diffPath || null,
+            message: 'Job was created in a previous server process.',
+          });
+        }
+        return makeToolResult(
+          { error: `Unknown jobId: ${args.jobId}`, status: 'not_found' },
+          { isError: true },
+        );
+      }
+
+      const waitSec = args.waitSec ?? Math.min(40, MAX_WAIT_SEC);
+      const finished = await waitForJob(job, waitSec);
+      if (!finished) {
+        return buildHeartbeatResult(job);
+      }
+      return finalizeCollectedJob(job);
+    },
+  );
+
+  // 4. codex_review (read-only sandbox, default effort="high")
+  mcpServer.registerTool(
+    'codex_review',
+    {
+      title: 'Codex Read-Only Review',
+      description:
+        'Run a strictly read-only offline Codex cross-review (default effort="high") on a diff or target files.',
+      inputSchema: {
+        scopeKey: z.string().optional().describe('Review scope key (defaults to "code-review").'),
+        cwd: z.string().optional().describe('Target workspace directory.'),
+        conversationId: z.string().optional().describe('Owning master conversation ID.'),
+        objective: z.string().optional().describe('Review objective.'),
+        targetDiff: z.string().optional().describe('Unified diff text to review.'),
+        targetFiles: z.array(z.string()).optional().describe('Files to inspect in read-only mode.'),
+        criteria: z.union([z.string(), z.array(z.string())]).optional().describe('Review criteria.'),
+        interfaceContract: z.string().optional().describe('Expected contract to verify against.'),
+        effort: z.enum(['auto', 'low', 'medium', 'high']).optional().describe('Reasoning effort (default high).'),
+        model: z.string().optional().describe('Explicit model override.'),
+        waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (capped at 45).'),
+      },
+    },
+    async (args) => {
+      const started = await startJobExecution(
+        {
+          ...args,
+          scopeKey: args.scopeKey || 'code-review',
+          isolated: false,
+          sandbox: 'read-only',
+          effort: args.effort || 'high',
+        },
+        { mode: 'review' },
+      );
+      if (started.rejected) {
+        return makeToolResult(started.payload);
+      }
+      const { job } = started;
+      const waitSec = args.waitSec ?? MAX_WAIT_SEC;
+      const finished = await waitForJob(job, waitSec);
+      if (!finished) {
+        return buildHeartbeatResult(job);
+      }
+      return finalizeCollectedJob(job);
+    },
+  );
+
+  // Shared control handler used by both `codex_manage` and `app_control`
+  async function handleControlAction({ action, jobId, scopeKey, cwd, worktreePath }) {
+    if (action === 'status') {
+      const circuit = stateStore.getCircuitState();
+      const activeJobs = stateStore.getActiveJobs().map((j) => ({
+        jobId: j.jobId,
+        scopeKey: j.scopeKey,
+        status: j.status,
+        phase: j.phase,
+        worktreePath: j.worktreePath || null,
+        worktreeStatus: j.worktreeStatus || null,
+      }));
+      return {
+        ok: true,
+        driver: driverManager.getActiveDriverName(),
+        circuit,
+        runningCount: getRunningJobsCount(),
+        maxConcurrency: LOCAL_CONCURRENCY,
+        activeJobs,
+        pendingWorktrees: worktreeManager.listPendingWorktrees().map((w) => ({
+          jobId: w.jobId,
+          scopeKey: w.scopeKey || w.jobId,
+          worktreePath: w.worktreePath,
+        })),
+        threadsCount: stateStore.getThreads().length,
+      };
+    }
+
+    if (action === 'cancel' || action === 'cancel_job') {
+      if (!jobId) return { ok: false, error: 'jobId is required for cancel.' };
+      const job = jobs.get(jobId);
+      if (!job) {
+        stateStore.removeActiveJob(null, jobId);
+        return { ok: true, canceled: true, jobId, note: 'Removed stale job record.' };
+      }
+      job.abortController.abort();
+      if (job.threadId) {
+        await driverManager.interruptTurn(job.threadId).catch(() => false);
+      }
+      job.status = 'canceled';
+      job.phase = 'canceled';
+      job.finishedAt = Date.now();
+      job.collected = true;
+      if (job.worktreeStatus !== 'pending_review') {
+        stateStore.removeActiveJob(job.conversationId, job.jobId);
+      } else {
+        persistJobState(job);
+      }
+      return { ok: true, canceled: true, jobId };
+    }
+
+    if (action === 'merge_worktree') {
+      const job = jobId ? jobs.get(jobId) : null;
+      const pending = worktreeManager
+        .listPendingWorktrees()
+        .find((w) => (jobId && w.jobId === jobId) || (worktreePath && w.worktreePath === worktreePath));
+      const targetWt = worktreePath || job?.worktreePath || pending?.worktreePath;
+      const targetCwd = cwd || job?.cwd || pending?.cwd || pending?.repoRoot || process.cwd();
+      const targetJobId = jobId || pending?.jobId || null;
+
+      if (!targetWt) {
+        return { ok: false, merged: false, error: 'No pending worktree found for merge.' };
+      }
+
+      const res = await worktreeManager.mergeWorktree(targetCwd, targetWt, targetJobId);
+      if (res.merged) {
+        if (job) {
+          job.worktreeStatus = 'merged';
+          job.worktreePath = null;
+          stateStore.removeActiveJob(job.conversationId, job.jobId);
+        } else if (targetJobId) {
+          stateStore.removeActiveJob(null, targetJobId);
+        }
+      }
+      return { ok: res.merged, ...res };
+    }
+
+    if (action === 'discard_worktree') {
+      const job = jobId ? jobs.get(jobId) : null;
+      const pending = worktreeManager
+        .listPendingWorktrees()
+        .find((w) => (jobId && w.jobId === jobId) || (worktreePath && w.worktreePath === worktreePath));
+      const targetWt = worktreePath || job?.worktreePath || pending?.worktreePath;
+      const targetCwd = cwd || job?.cwd || pending?.cwd || pending?.repoRoot || process.cwd();
+      const targetJobId = jobId || pending?.jobId || null;
+
+      if (!targetWt) {
+        return { ok: false, discarded: false, error: 'No worktree found to discard.' };
+      }
+      const res = await worktreeManager.discardWorktree(targetCwd, targetWt, targetJobId);
+      if (job) {
+        job.worktreeStatus = 'discarded';
+        job.worktreePath = null;
+        if (job.status !== 'running') {
+          stateStore.removeActiveJob(job.conversationId, job.jobId);
+        } else {
+          persistJobState(job);
+        }
+      } else if (targetJobId) {
+        stateStore.removeActiveJob(null, targetJobId);
+      }
+      return { ok: true, ...res };
+    }
+
+    if (action === 'reset_thread') {
+      if (!scopeKey) return { ok: false, error: 'scopeKey is required for reset_thread.' };
+      const removed = stateStore.resetThread(scopeKey);
+      for (const k of [...scopeRounds.keys()]) {
+        if (k === scopeKey || k.endsWith(`:${scopeKey}`)) {
+          scopeRounds.delete(k);
+        }
+      }
+      return { ok: true, reset: removed > 0, removed, scopeKey };
+    }
+
+    if (action === 'clear_cooldown') {
+      const circuit = stateStore.clearCooldown();
+      return { ok: true, circuit };
+    }
+
+    if (action === 'refresh_models') {
+      const models = await refreshAvailableModels({ force: true });
+      return { ok: true, models };
+    }
+
+    return { ok: false, error: `Unsupported control action: ${action}` };
+  }
+
+  // 5. codex_manage
+  mcpServer.registerTool(
+    'codex_manage',
+    {
+      title: 'Manage Codex Workers & Worktrees',
+      description:
+        'Inspect status, cancel a running job, safely merge or discard an isolated worktree, reset a cached scopeKey thread, or clear 429 cooldown.',
+      inputSchema: {
+        action: z
+          .enum([
+            'status',
+            'cancel',
+            'merge_worktree',
+            'discard_worktree',
+            'reset_thread',
+            'clear_cooldown',
+          ])
+          .describe('Management action to execute.'),
+        jobId: z.string().optional().describe('Target jobId (for cancel / merge_worktree / discard_worktree).'),
+        scopeKey: z.string().optional().describe('Target scopeKey or "*" (for reset_thread).'),
+        cwd: z.string().optional().describe('Workspace path (optional override for worktree operations).'),
+        worktreePath: z.string().optional().describe('Explicit worktree path.'),
+      },
+    },
+    async (args) => {
+      const result = await handleControlAction(args);
+      return makeToolResult(result, { isError: result.ok === false && !result.conflict });
+    },
+  );
+
+  // =========================================================================
+  // UI ENTRYPOINT TOOL (`codex_ui_open`)
+  // =========================================================================
+
+  mcpServer.registerTool(
+    'codex_ui_open',
+    {
+      title: 'codex-orchestrator',
+      description: 'Open or refresh the codex-orchestrator side-pane console.',
+      inputSchema: {
+        focus: z.string().optional().describe('Optional section to highlight.'),
+      },
+      _meta: {
+        ui: {
+          resourceUri: UI_RESOURCE_URI,
+        },
+        'com.google.antigravity/ui': {
+          entrypoints: [{ type: 'aux_pane', title: 'codex-orchestrator' }],
+        },
+      },
+    },
+    async () => {
+      const config = stateStore.getConfig();
+      const circuit = stateStore.getCircuitState();
+      const summary = {
+        status: circuit.status || 'ready',
+        driver: driverManager.getActiveDriverName(),
+        selectedModel: config.selectedModel || null,
+        effort: config.defaultEffort || DEFAULT_EFFORT,
+        runningJobs: getRunningJobsCount(),
+        pendingWorktrees: worktreeManager.listPendingWorktrees().length,
+      };
+      return makeToolResult(summary, {
+        textOverride: `Codex console ready (${summary.status} · ${summary.driver} · ${summary.runningJobs} running).`,
+      });
+    },
+  );
+
+  // =========================================================================
+  // 4 APP-ONLY HIDDEN TOOLS (`visibility: ["app"]`)
+  // =========================================================================
+
+  const APP_ONLY_META = {
+    ui: {
+      visibility: ['app'],
+    },
+  };
+
+  // 7. app_get_state (single aggregated console query)
+  mcpServer.registerTool(
+    'app_get_state',
+    {
+      title: 'Get Codex Console State',
+      description: 'App-only single aggregated state payload for the Codex side-pane console.',
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async () => {
+      const [driverStatus, authStatus, modelsInfo, officialLimits] = await Promise.all([
+        driverManager.getStatus().catch((err) => ({
+          active: driverManager.getActiveDriverName(),
+          status: 'unavailable',
+          version: null,
+          lastError: err?.message || 'Driver status unavailable',
+        })),
+        driverManager.getAuthStatus().catch(() => ({
+          signedIn: false,
+          mode: null,
+          accountEmail: null,
+        })),
+        refreshAvailableModels({ force: false }),
+        driverManager.getRateLimits().catch(() => null),
+      ]);
+
+      if (officialLimits) {
+        lastOfficialRateLimits = officialLimits;
+      }
+
+      const config = stateStore.getConfig();
+      const circuit = stateStore.getCircuitState();
+      const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      const metrics = stateStore.readMetrics({ sinceMs: sevenDaysAgo });
+      const { localQuota, cache } = buildCacheAndLocalQuota(metrics, sessionStartMs);
+
+      const cooldownUntilMs =
+        circuit.status === 'cooldown' && circuit.cooldownUntil
+          ? typeof circuit.cooldownUntil === 'number'
+            ? circuit.cooldownUntil
+            : Date.parse(circuit.cooldownUntil) || null
+          : null;
+
+      let effectiveDriverStatus = driverStatus.status || 'ready';
+      if (circuit.status === 'cooldown' && cooldownUntilMs && cooldownUntilMs > Date.now()) {
+        effectiveDriverStatus = 'cooldown';
+      } else if (circuit.status === 'error') {
+        effectiveDriverStatus = 'error';
+      }
+
+      const rateLimits = officialLimits || lastOfficialRateLimits;
+      const hasOfficial =
+        rateLimits &&
+        rateLimits.source === 'official' &&
+        (rateLimits.fiveHour?.usedPercent != null || rateLimits.weekly?.usedPercent != null);
+
+      const quota = hasOfficial
+        ? {
+            source: 'official',
+            fiveHour: {
+              usedPercent: rateLimits.fiveHour?.usedPercent ?? null,
+              resetsInSec: rateLimits.fiveHour?.resetsInSec ?? null,
+              calls: localQuota.fiveHour.calls,
+              tokens: localQuota.fiveHour.tokens,
+            },
+            weekly: {
+              usedPercent: rateLimits.weekly?.usedPercent ?? null,
+              resetsInSec: rateLimits.weekly?.resetsInSec ?? null,
+              calls: localQuota.weekly.calls,
+              tokens: localQuota.weekly.tokens,
+            },
+          }
+        : {
+            source: 'local',
+            fiveHour: {
+              usedPercent: null,
+              resetsInSec: null,
+              calls: localQuota.fiveHour.calls,
+              tokens: localQuota.fiveHour.tokens,
+            },
+            weekly: {
+              usedPercent: null,
+              resetsInSec: null,
+              calls: localQuota.weekly.calls,
+              tokens: localQuota.weekly.tokens,
+            },
+          };
+
+      // Merge in-memory and persisted active jobs (only running or uncollected)
+      const activeJobMap = new Map();
+      for (const persisted of stateStore.getActiveJobs()) {
+        if (!persisted?.jobId) continue;
+        if (persisted.status === 'running' || persisted.collected === false) {
+          const startedMs = persisted.startedAt ? Date.parse(persisted.startedAt) : Date.now();
+          activeJobMap.set(persisted.jobId, {
+            jobId: persisted.jobId,
+            scopeKey: persisted.scopeKey || persisted.jobId,
+            status: persisted.status,
+            phase: persisted.phase || persisted.status,
+            liveActivity: persisted.liveActivity || '',
+            elapsedSec:
+              persisted.status === 'running' && Number.isFinite(startedMs)
+                ? Math.max(0, Math.round((Date.now() - startedMs) / 1000))
+                : Number(persisted.elapsedSec) || 0,
+            worktreePath: persisted.worktreePath || null,
+            logUri: persisted.logUri || (persisted.logPath ? toFileUri(persisted.logPath) : null),
+            diffUri: persisted.diffUri || (persisted.diffPath ? toFileUri(persisted.diffPath) : null),
+          });
+        }
+      }
+      for (const memJob of jobs.values()) {
+        if (memJob.status === 'running' || !memJob.collected) {
+          activeJobMap.set(memJob.jobId, {
+            jobId: memJob.jobId,
+            scopeKey: memJob.scopeKey,
+            status: memJob.status,
+            phase: memJob.phase,
+            liveActivity: memJob.liveActivity,
+            elapsedSec: formatElapsedSec(memJob),
+            worktreePath: memJob.worktreePath || null,
+            logUri: memJob.logUri,
+            diffUri: memJob.diffUri,
+          });
+        }
+      }
+
+      // Pending worktrees (only those not currently running)
+      const runningJobIds = new Set(
+        [...activeJobMap.values()].filter((j) => j.status === 'running').map((j) => j.jobId),
+      );
+      const pendingWorktrees = worktreeManager
+        .listPendingWorktrees()
+        .filter((w) => !runningJobIds.has(w.jobId))
+        .map((w) => ({
+          jobId: w.jobId,
+          scopeKey: w.scopeKey || w.jobId,
+          worktreePath: w.worktreePath,
+          filesChanged: typeof w.filesChanged === 'number' ? w.filesChanged : null,
+          insertions: w.insertions ?? null,
+          deletions: w.deletions ?? null,
+          logUri: w.logUri || (w.logPath ? toFileUri(w.logPath) : null),
+          diffUri: w.diffUri || (w.diffPath ? toFileUri(w.diffPath) : null),
+        }));
+
+      const threads = stateStore.getThreads().map((t) => ({
+        scopeKey: t.scopeKey,
+        turns: Number(t.turns) || 0,
+        maxTurns: THREAD_MAX_TURNS,
+        hitRate: t.cacheHitRate ?? t.hitRate ?? null,
+        model: t.model || null,
+      }));
+
+      const recentRuns = metrics
+        .slice(-5)
+        .reverse()
+        .map((m) => ({
+          jobId: m.jobId || '',
+          scopeKey: m.scopeKey || 'default',
+          status: m.status || 'completed',
+          elapsedSec: Number(m.elapsedSec) || 0,
+          hitRate:
+            m.hitRate != null
+              ? Number(m.hitRate)
+              : m.inputTokens > 0
+                ? Math.min(1, Math.max(0, (Number(m.cachedInputTokens) || 0) / Number(m.inputTokens)))
+                : null,
+          finishedAt:
+            typeof m.finishedAt === 'number'
+              ? m.finishedAt
+              : typeof m.timestamp === 'number'
+                ? m.timestamp
+                : Date.parse(m.isoTime || '') || Date.now(),
+          logUri: m.logUri || (m.logPath ? toFileUri(m.logPath) : null),
+          diffUri: m.diffUri || (m.diffPath ? toFileUri(m.diffPath) : null),
+        }));
+
+      if (authStatus.signedIn) {
+        lastAuthLoginHint = { pendingUrl: null, deviceCode: null };
+      }
+
+      const payload = {
+        plugin: getPluginLifecycleMetadata({ pluginRoot, env }),
+        auth: {
+          signedIn: Boolean(authStatus.signedIn),
+          mode: authStatus.mode || (authStatus.signedIn ? 'oauth' : null),
+          accountEmail: authStatus.accountEmail || null,
+          pendingUrl: lastAuthLoginHint.pendingUrl,
+          deviceCode: lastAuthLoginHint.deviceCode,
+        },
+        driver: {
+          active: driverStatus.active || driverManager.getActiveDriverName(),
+          status: effectiveDriverStatus,
+          version: driverStatus.version || null,
+          cooldownUntil: cooldownUntilMs,
+          lastError: circuit.lastError || driverStatus.lastError || null,
+        },
+        models: {
+          available: modelsInfo.available || [],
+          selected: config.selectedModel || modelsInfo.defaultModel || '',
+          effort: config.defaultEffort || DEFAULT_EFFORT,
+        },
+        quota,
+        cache,
+        activeJobs: [...activeJobMap.values()],
+        pendingWorktrees,
+        threads,
+        recentRuns,
+      };
+
+      return makeToolResult(payload);
+    },
+  );
+
+  // 8. app_set_preferences
+  mcpServer.registerTool(
+    'app_set_preferences',
+    {
+      title: 'Set Codex Preferences',
+      description: 'App-only immediate persistence for selectedModel and/or defaultEffort.',
+      inputSchema: {
+        selectedModel: z.string().nullable().optional(),
+        defaultEffort: z.enum(['auto', 'low', 'medium', 'high']).optional(),
+        effort: z.enum(['auto', 'low', 'medium', 'high']).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const patch = {};
+      if (args.selectedModel !== undefined) {
+        patch.selectedModel = args.selectedModel || null;
+      }
+      const nextEffort = args.defaultEffort ?? args.effort;
+      if (nextEffort !== undefined) {
+        patch.defaultEffort = nextEffort;
+      }
+      const updated = stateStore.updateConfig(patch);
+      return makeToolResult({ ok: true, config: updated });
+    },
+  );
+
+  // 9. app_auth_login
+  mcpServer.registerTool(
+    'app_auth_login',
+    {
+      title: 'Sign in with ChatGPT',
+      description: 'App-only trigger for official Codex CLI OAuth2 PKCE login.',
+      inputSchema: {
+        deviceCode: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const res = await driverManager.startLogin({
+        deviceCode: Boolean(args?.deviceCode),
+      });
+      if (res.authUrl || res.deviceCode) {
+        lastAuthLoginHint = {
+          pendingUrl: res.authUrl || null,
+          deviceCode: res.deviceCode || null,
+        };
+      }
+      return makeToolResult(res);
+    },
+  );
+
+  // 10. app_control
+  mcpServer.registerTool(
+    'app_control',
+    {
+      title: 'Codex Console Control',
+      description: 'App-only console control actions (cancel_job, reset_thread, discard_worktree, clear_cooldown, refresh_models).',
+      inputSchema: {
+        action: z.enum([
+          'cancel_job',
+          'reset_thread',
+          'discard_worktree',
+          'clear_cooldown',
+          'refresh_models',
+        ]),
+        jobId: z.string().optional(),
+        scopeKey: z.string().optional(),
+        worktreePath: z.string().optional(),
+        cwd: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const result = await handleControlAction(args);
+      return makeToolResult(result, { isError: result.ok === false });
+    },
+  );
+
+  async function dispose() {
+    for (const job of jobs.values()) {
+      if (job.status === 'running') {
+        job.abortController.abort();
+      }
+    }
+    await driverManager.dispose().catch(() => {});
+    await mcpServer.close().catch(() => {});
+  }
+
+  return {
+    server: mcpServer,
+    stateStore,
+    driverManager,
+    worktreeManager,
+    jobs,
+    dispose,
+  };
+}
+
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
+  const dataDir = parseDataDirArg(process.argv);
+  const bridge = createCodexBridgeServer({ dataDir, env: process.env });
+  const transport = new StdioServerTransport();
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await bridge.dispose();
+    process.exit(0);
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  bridge.server.connect(transport).catch((err) => {
+    process.stderr.write(`[codex-bridge] Fatal stdio connect error: ${err?.stack || err}\n`);
+    process.exit(1);
+  });
+}

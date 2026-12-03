@@ -1,0 +1,22 @@
+{
+  "name": "codex-orchestrator-bridge",
+  "version": "5.0.0",
+  "description": "Cross-platform Stdio MCP Bridge for the Antigravity codex-orchestrator plugin.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build:ui": "node ui/build.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.27.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

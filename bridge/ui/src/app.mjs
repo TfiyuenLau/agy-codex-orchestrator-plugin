@@ -1,0 +1,1203 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod/v4';
+
+const POLL_INTERVAL_MS = 3000;
+const SHIMMER_PERIOD_MS = 1900;
+
+const ToggleAuxPaneResultSchema = z.object({
+  isError: z.boolean().optional(),
+}).passthrough();
+
+const app = new App(
+  { name: 'codex-orchestrator-console', version: '5.0.0' },
+  {},
+);
+
+// Runtime state (zero localStorage/IndexedDB/cookie usage)
+let currentState = null;
+let hostCapabilities = {};
+let inFlight = false;
+let pollTimer = null;
+let toastTimer = null;
+let toastCopyValue = null;
+let pendingAuthUrl = null;
+let pendingDeviceCode = null;
+let authPollTimer = null;
+let pluginDrawerOpen = false;
+const copyResetTimers = new WeakMap();
+
+// DOM references
+const el = {
+  statusDot: document.getElementById('status-dot'),
+  statusLabel: document.getElementById('status-label'),
+  driverBadge: document.getElementById('driver-badge'),
+  btnClearCooldown: document.getElementById('btn-clear-cooldown'),
+  btnRefresh: document.getElementById('btn-refresh'),
+
+  viewLoading: document.getElementById('view-loading'),
+  viewAuth: document.getElementById('view-auth'),
+  viewMain: document.getElementById('view-main'),
+
+  btnSignIn: document.getElementById('btn-sign-in'),
+  authDeviceBox: document.getElementById('auth-device-box'),
+  authCodeWrap: document.getElementById('auth-code-wrap'),
+  authDeviceCode: document.getElementById('auth-device-code'),
+  btnCopyCode: document.getElementById('btn-copy-code'),
+  authUrlWrap: document.getElementById('auth-url-wrap'),
+  authUrlText: document.getElementById('auth-url-text'),
+  btnCopyUrl: document.getElementById('btn-copy-url'),
+  btnOpenUrl: document.getElementById('btn-open-url'),
+  authHint: document.getElementById('auth-hint'),
+
+  selectModel: document.getElementById('select-model'),
+  effortGroup: document.getElementById('effort-group'),
+
+  quotaSourceBadge: document.getElementById('quota-source-badge'),
+  quotaList: document.getElementById('quota-list'),
+
+  cacheSession: document.getElementById('cache-session'),
+  cache7d: document.getElementById('cache-7d'),
+  cacheSparkline: document.getElementById('cache-sparkline'),
+
+  secActive: document.getElementById('sec-active'),
+  activeTitle: document.getElementById('active-title'),
+  activeJobsList: document.getElementById('active-jobs-list'),
+  pendingWorktreesList: document.getElementById('pending-worktrees-list'),
+
+  threadsList: document.getElementById('threads-list'),
+  recentList: document.getElementById('recent-list'),
+
+  pluginFooter: document.getElementById('plugin-footer'),
+  pluginDrawer: document.getElementById('plugin-drawer'),
+  pluginDrawerMode: document.getElementById('plugin-drawer-mode'),
+  pluginDrawerRoot: document.getElementById('plugin-drawer-root'),
+  pluginDrawerSourceRow: document.getElementById('plugin-drawer-source-row'),
+  pluginDrawerSource: document.getElementById('plugin-drawer-source'),
+  pluginUpdateNote: document.getElementById('plugin-update-note'),
+  pluginVersionText: document.getElementById('plugin-version-text'),
+  pluginUpdatePill: document.getElementById('plugin-update-pill'),
+  btnPluginManage: document.getElementById('btn-plugin-manage'),
+  btnCopyCmdUpdate: document.getElementById('btn-copy-cmd-update'),
+  btnCopyCmdUninstall: document.getElementById('btn-copy-cmd-uninstall'),
+  btnCopyCmdManage: document.getElementById('btn-copy-cmd-manage'),
+
+  toast: document.getElementById('toast'),
+  toastMsg: document.getElementById('toast-msg'),
+  toastCopy: document.getElementById('toast-copy'),
+  toastClose: document.getElementById('toast-close'),
+};
+
+function isHiddenFrame() {
+  return document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
+}
+
+function applyHostContext(ctx) {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.dataset.theme = ctx.theme;
+  }
+  if (ctx.styles && ctx.styles.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+}
+
+function extractToolPayload(result) {
+  if (!result) return null;
+  if (result.structuredContent && typeof result.structuredContent === 'object') {
+    return result.structuredContent;
+  }
+  if (Array.isArray(result.content)) {
+    for (const block of result.content) {
+      if (block && block.type === 'text' && typeof block.text === 'string') {
+        try {
+          return JSON.parse(block.text);
+        } catch {
+          // ignore non-JSON text
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isFullConsoleState(obj) {
+  return Boolean(obj && typeof obj === 'object' && obj.auth && obj.driver && obj.models);
+}
+
+// Toast helper
+function showToast(message, { variant = 'neutral', copyValue = null, durationMs = 4500 } = {}) {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  toastCopyValue = copyValue;
+  el.toastMsg.textContent = message;
+  el.toast.className = 'toast' + (variant !== 'neutral' ? ` toast-${variant}` : '');
+  el.toastCopy.hidden = !copyValue;
+  el.toast.hidden = false;
+
+  if (durationMs > 0) {
+    toastTimer = setTimeout(() => {
+      el.toast.hidden = true;
+      toastTimer = null;
+    }, durationMs);
+  }
+}
+
+function hideToast() {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  el.toast.hidden = true;
+}
+
+async function copyText(text, label = 'Copied', { silent = false } = {}) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      if (!silent) showToast(label, { variant: 'success', durationMs: 2200 });
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) {
+      if (!silent) showToast(label, { variant: 'success', durationMs: 2200 });
+      return true;
+    }
+  } catch {
+    // Fall through to toast
+  }
+  showToast(text, { variant: 'warning', durationMs: 6000 });
+  return false;
+}
+
+function fileUriToPath(uri) {
+  if (!uri || typeof uri !== 'string') return '';
+  if (!uri.startsWith('file://')) return uri;
+  try {
+    const url = new URL(uri);
+    let pathname = decodeURIComponent(url.pathname);
+    if (/^\/[A-Za-z]:\//.test(pathname)) {
+      pathname = pathname.slice(1).replace(/\//g, '\\');
+    }
+    return pathname;
+  } catch {
+    return uri.replace(/^file:\/\/\/?/, '');
+  }
+}
+
+async function openFileInAuxPane(uri) {
+  if (!uri) {
+    showToast('Log file path unavailable', { variant: 'warning' });
+    return;
+  }
+  const readablePath = fileUriToPath(uri);
+  try {
+    const res = await app.request(
+      {
+        method: 'com.google.antigravity/toggle-aux-pane',
+        params: { tabType: 'fileView', uri },
+      },
+      ToggleAuxPaneResultSchema,
+    );
+    if (res && res.isError) {
+      showToast(`File view unavailable: ${readablePath}`, {
+        variant: 'warning',
+        copyValue: readablePath,
+        durationMs: 7000,
+      });
+    }
+  } catch (err) {
+    const msg = err && typeof err.message === 'string' ? err.message : '';
+    const isUnsupported = (err && err.code === -32601) || msg.includes('-32601');
+    showToast(
+      isUnsupported ? `Open locally: ${readablePath}` : `Could not open file: ${readablePath}`,
+      {
+        variant: 'warning',
+        copyValue: readablePath,
+        durationMs: 7000,
+      },
+    );
+  }
+}
+
+// Formatting helpers
+function formatDurationSec(sec) {
+  if (sec == null || Number.isNaN(Number(sec))) return '0s';
+  const total = Math.max(0, Math.round(Number(sec)));
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m < 60) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  if (h < 24) return `${h}h ${String(rm).padStart(2, '0')}m`;
+  const d = Math.floor(h / 24);
+  const rh = h % 24;
+  return `${d}d ${String(rh).padStart(2, '0')}h`;
+}
+
+function formatResetCountdown(resetsInSec) {
+  if (resetsInSec == null || Number.isNaN(Number(resetsInSec))) return '';
+  const total = Math.max(0, Math.round(Number(resetsInSec)));
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  if (h < 24) return `${h}h ${String(rm).padStart(2, '0')}m`;
+  const d = Math.floor(h / 24);
+  const rh = h % 24;
+  return `${d}d ${String(rh).padStart(2, '0')}h`;
+}
+
+function formatRelativeTime(timestampMs) {
+  if (!timestampMs) return '--';
+  const diffSec = Math.max(0, Math.floor((Date.now() - Number(timestampMs)) / 1000));
+  if (diffSec < 45) return 'just now';
+  const m = Math.floor(diffSec / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  return `${d}d ago`;
+}
+
+function formatTokens(count) {
+  const n = Number(count) || 0;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function formatHitRate(rate, decimals = 0) {
+  if (rate == null || Number.isNaN(Number(rate))) return '--';
+  const pct = Math.max(0, Math.min(100, Number(rate) * 100));
+  return `${pct.toFixed(decimals)}%`;
+}
+
+function createSvgIcon(kind) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+
+  if (kind === 'branch') {
+    svg.setAttribute('class', 'icon-14 wt-icon');
+    const paths = [
+      'M5 3.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z',
+      'M11 5.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z',
+      'M5 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z',
+      'M5 6.5v4',
+      'M11 8.5c0 2-1.5 3-6 3',
+    ];
+    for (const d of paths) {
+      const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    }
+  } else if (kind === 'close') {
+    svg.setAttribute('class', 'icon-12');
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', 'M4.5 4.5l7 7M11.5 4.5l-7 7');
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+// Rendering functions
+function renderStatusBar(state) {
+  const signedIn = Boolean(state.auth && state.auth.signedIn);
+  const driver = state.driver || {};
+  const driverStatus = driver.status || 'ready';
+  const activeDriver = driver.active || '';
+
+  let dotClass = 'dot-ready';
+  let label = 'Ready';
+  let showReset = false;
+
+  if (!signedIn) {
+    dotClass = 'dot-neutral';
+    label = 'Auth Required';
+    showReset = false;
+  } else if (driverStatus === 'cooldown') {
+    dotClass = 'dot-cooldown';
+    const remainSec = driver.cooldownUntil
+      ? Math.max(0, Math.round((Number(driver.cooldownUntil) - Date.now()) / 1000))
+      : 0;
+    label = remainSec > 0 ? `Cooldown ${formatResetCountdown(remainSec)}` : 'Cooldown';
+    showReset = true;
+  } else if (driverStatus === 'error' || driverStatus === 'unavailable') {
+    dotClass = 'dot-error';
+    label = 'Error';
+    showReset = true;
+  }
+
+  el.statusDot.className = `dot ${dotClass}`;
+  el.statusLabel.textContent = label;
+  el.statusLabel.title = driver.lastError || '';
+
+  if (signedIn && activeDriver) {
+    el.driverBadge.textContent = activeDriver;
+    el.driverBadge.hidden = false;
+  } else {
+    el.driverBadge.hidden = true;
+  }
+
+  el.btnClearCooldown.hidden = !showReset;
+}
+
+function renderAuthView(state) {
+  const auth = state.auth || {};
+  const url = auth.pendingUrl || pendingAuthUrl;
+  const code = auth.deviceCode || pendingDeviceCode;
+
+  if (url || code) {
+    el.authDeviceBox.hidden = false;
+    if (code) {
+      el.authDeviceCode.textContent = code;
+      el.authCodeWrap.hidden = false;
+    } else {
+      el.authCodeWrap.hidden = true;
+    }
+    if (url) {
+      el.authUrlText.textContent = url;
+      el.authUrlText.title = url;
+      el.authUrlWrap.hidden = false;
+      el.btnOpenUrl.hidden = !Boolean(hostCapabilities && hostCapabilities.openLinks);
+    } else {
+      el.authUrlWrap.hidden = true;
+    }
+    el.authHint.textContent = code
+      ? 'Open the URL and enter the device code, then refresh.'
+      : 'Complete sign-in in your browser; this panel refreshes automatically.';
+    el.authHint.hidden = false;
+  } else {
+    el.authDeviceBox.hidden = true;
+  }
+}
+
+function renderModelAndEffort(state) {
+  const models = state.models || {};
+  const rawList = Array.isArray(models.available) ? models.available : [];
+  const selected = models.selected || '';
+
+  const normalized = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (typeof item === 'string' && item) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        normalized.push({ id: item, label: item });
+      }
+    } else if (item && typeof item === 'object' && item.id) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        normalized.push({ id: item.id, label: item.label || item.id });
+      }
+    }
+  }
+
+  if (selected && !seen.has(selected)) {
+    normalized.unshift({ id: selected, label: selected });
+  }
+  if (normalized.length === 0) {
+    normalized.push({ id: '', label: 'Default (CLI config)' });
+  }
+
+  // Only rebuild select options if changed to avoid disrupting open native menus
+  const nextSignature = normalized.map((m) => `${m.id}=${m.label}`).join('|');
+  if (el.selectModel.dataset.sig !== nextSignature) {
+    el.selectModel.textContent = '';
+    for (const m of normalized) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = m.label;
+      el.selectModel.appendChild(opt);
+    }
+    el.selectModel.dataset.sig = nextSignature;
+  }
+  el.selectModel.value = selected || normalized[0].id;
+
+  const activeEffort = (models.effort || 'medium').toLowerCase();
+  const buttons = el.effortGroup.querySelectorAll('.seg-btn');
+  for (const btn of buttons) {
+    const isSelected = btn.dataset.effort === activeEffort;
+    btn.classList.toggle('active', isSelected);
+    btn.setAttribute('aria-checked', String(isSelected));
+  }
+}
+
+function renderQuota(state) {
+  const quota = state.quota || { source: 'local' };
+  const isLocal = quota.source !== 'official';
+  el.quotaSourceBadge.hidden = !isLocal;
+
+  const windows = [
+    { label: '5h', data: quota.fiveHour || {} },
+    { label: 'Weekly', data: quota.weekly || {} },
+  ];
+
+  el.quotaList.textContent = '';
+  for (const win of windows) {
+    const row = document.createElement('div');
+    const hasOfficialPct = !isLocal && win.data.usedPercent != null && !Number.isNaN(Number(win.data.usedPercent));
+    row.className = hasOfficialPct ? 'quota-row' : 'quota-row local-mode';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'quota-name';
+    nameEl.textContent = win.label;
+    row.appendChild(nameEl);
+
+    if (hasOfficialPct) {
+      const pct = Math.max(0, Math.min(100, Math.round(Number(win.data.usedPercent))));
+      const track = document.createElement('div');
+      track.className = 'quota-bar-track';
+
+      const fill = document.createElement('div');
+      let levelClass = 'level-info';
+      if (pct >= 90) levelClass = 'level-danger';
+      else if (pct >= 70) levelClass = 'level-warning';
+      fill.className = `quota-bar-fill ${levelClass}`;
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+      row.appendChild(track);
+
+      const meta = document.createElement('span');
+      meta.className = 'quota-meta tabular';
+      const resetStr = formatResetCountdown(win.data.resetsInSec);
+      meta.textContent = resetStr ? `${pct}% · ${resetStr}` : `${pct}%`;
+      row.appendChild(meta);
+    } else {
+      const meta = document.createElement('span');
+      meta.className = 'quota-meta tabular';
+      const calls = Number(win.data.calls) || 0;
+      const tokens = Number(win.data.tokens) || 0;
+      meta.textContent = `${calls} calls · ${formatTokens(tokens)} tok`;
+      row.appendChild(meta);
+    }
+
+    el.quotaList.appendChild(row);
+  }
+}
+
+function renderCache(state) {
+  const cache = state.cache || {};
+  el.cacheSession.textContent = formatHitRate(cache.sessionHitRate, 1);
+  el.cache7d.textContent = formatHitRate(cache.sevenDayHitRate, 1);
+
+  const rawPoints = Array.isArray(cache.dailySparkline) ? cache.dailySparkline : [];
+  const points = rawPoints.length >= 7
+    ? rawPoints.slice(-7)
+    : [...new Array(7 - rawPoints.length).fill(0), ...rawPoints];
+
+  el.cacheSparkline.textContent = '';
+  points.forEach((val, idx) => {
+    const rate = Math.max(0, Math.min(1, Number(val) || 0));
+    const bar = document.createElement('div');
+    bar.className = 'spark-bar' + (idx === points.length - 1 ? ' latest' : '');
+    const heightPx = rate > 0 ? Math.max(3, Math.round(rate * 16)) : 2;
+    bar.style.height = `${heightPx}px`;
+    bar.title = `Day ${idx + 1}: ${Math.round(rate * 100)}%`;
+    el.cacheSparkline.appendChild(bar);
+  });
+}
+
+function renderActive(state) {
+  const activeJobs = Array.isArray(state.activeJobs) ? state.activeJobs : [];
+  const pendingWorktrees = Array.isArray(state.pendingWorktrees) ? state.pendingWorktrees : [];
+  const totalCount = activeJobs.length + pendingWorktrees.length;
+
+  if (totalCount === 0) {
+    el.secActive.hidden = true;
+    el.activeJobsList.textContent = '';
+    el.pendingWorktreesList.textContent = '';
+    return;
+  }
+
+  el.secActive.hidden = false;
+  el.activeTitle.textContent = `ACTIVE (${totalCount})`;
+
+  // Render active jobs
+  el.activeJobsList.textContent = '';
+  const shimmerDelayMs = -(Date.now() % SHIMMER_PERIOD_MS);
+
+  for (const job of activeJobs) {
+    const isRunning = job.status === 'running';
+    const item = document.createElement('div');
+    item.className = 'job-item' + (isRunning ? ' running' : '');
+
+    const top = document.createElement('div');
+    top.className = 'job-top';
+
+    const head = document.createElement('div');
+    head.className = 'job-head';
+
+    if (isRunning) {
+      const spinner = document.createElement('span');
+      spinner.className = 'spinner';
+      spinner.setAttribute('aria-hidden', 'true');
+      head.appendChild(spinner);
+    } else {
+      const dot = document.createElement('span');
+      dot.className = `dot ${statusToDotClass(job.status)}`;
+      dot.setAttribute('aria-hidden', 'true');
+      head.appendChild(dot);
+    }
+
+    const scopeEl = document.createElement('span');
+    scopeEl.className = 'job-scope';
+    scopeEl.textContent = job.scopeKey || job.jobId || 'worker';
+    scopeEl.title = job.scopeKey || job.jobId || '';
+    head.appendChild(scopeEl);
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'job-meta tabular';
+    const phasePart = job.phase ? `${job.phase} · ` : '';
+    metaEl.textContent = `${phasePart}${formatDurationSec(job.elapsedSec)}`;
+    head.appendChild(metaEl);
+
+    if (job.worktreePath) {
+      const tag = document.createElement('span');
+      tag.className = 'job-tag';
+      tag.textContent = 'isolated';
+      head.appendChild(tag);
+    }
+
+    top.appendChild(head);
+
+    const actions = document.createElement('div');
+    actions.className = 'job-actions';
+
+    if (job.diffUri && !isRunning) {
+      const btnDiff = document.createElement('button');
+      btnDiff.type = 'button';
+      btnDiff.className = 'btn-ghost btn-xs';
+      btnDiff.textContent = 'Diff';
+      btnDiff.addEventListener('click', () => openFileInAuxPane(job.diffUri));
+      actions.appendChild(btnDiff);
+    }
+
+    if (job.logUri && !isRunning) {
+      const btnLog = document.createElement('button');
+      btnLog.type = 'button';
+      btnLog.className = 'btn-ghost btn-xs';
+      btnLog.textContent = 'Log';
+      btnLog.addEventListener('click', () => openFileInAuxPane(job.logUri));
+      actions.appendChild(btnLog);
+    }
+
+    if (isRunning) {
+      const btnCancel = document.createElement('button');
+      btnCancel.type = 'button';
+      btnCancel.className = 'btn-ghost btn-xs';
+      btnCancel.textContent = 'Cancel';
+      btnCancel.addEventListener('click', () => runControlAction('cancel_job', { jobId: job.jobId }, btnCancel));
+      actions.appendChild(btnCancel);
+    }
+
+    top.appendChild(actions);
+    item.appendChild(top);
+
+    if (job.liveActivity) {
+      const activity = document.createElement('div');
+      activity.className = 'job-activity' + (isRunning ? ' animate-shimmer-text' : '');
+      if (isRunning) {
+        activity.style.animationDelay = `${shimmerDelayMs}ms`;
+      }
+      activity.textContent = job.liveActivity;
+      activity.title = job.liveActivity;
+      item.appendChild(activity);
+    }
+
+    el.activeJobsList.appendChild(item);
+  }
+
+  // Render pending worktrees
+  el.pendingWorktreesList.textContent = '';
+  for (const wt of pendingWorktrees) {
+    const row = document.createElement('div');
+    row.className = 'wt-row';
+
+    const info = document.createElement('div');
+    info.className = 'wt-info';
+    info.appendChild(createSvgIcon('branch'));
+
+    const name = document.createElement('span');
+    name.className = 'job-scope';
+    name.textContent = wt.scopeKey || wt.jobId || 'worktree';
+    name.title = wt.worktreePath || wt.scopeKey || '';
+    info.appendChild(name);
+
+    const diffStat = document.createElement('span');
+    diffStat.className = 'wt-diffstat tabular';
+    if (wt.insertions != null || wt.deletions != null) {
+      const ins = document.createElement('span');
+      ins.className = 'diff-ins';
+      ins.textContent = `+${Number(wt.insertions) || 0}`;
+      const sep = document.createTextNode(' ');
+      const del = document.createElement('span');
+      del.className = 'diff-del';
+      del.textContent = `-${Number(wt.deletions) || 0}`;
+      diffStat.append(ins, sep, del);
+    } else if (wt.filesChanged != null) {
+      diffStat.textContent = `${wt.filesChanged} files`;
+    }
+    info.appendChild(diffStat);
+    row.appendChild(info);
+
+    const actions = document.createElement('div');
+    actions.className = 'job-actions';
+
+    if (wt.diffUri) {
+      const btnDiff = document.createElement('button');
+      btnDiff.type = 'button';
+      btnDiff.className = 'btn-ghost btn-xs';
+      btnDiff.textContent = 'Diff';
+      btnDiff.addEventListener('click', () => openFileInAuxPane(wt.diffUri));
+      actions.appendChild(btnDiff);
+    }
+
+    if (wt.logUri) {
+      const btnLog = document.createElement('button');
+      btnLog.type = 'button';
+      btnLog.className = 'btn-ghost btn-xs';
+      btnLog.textContent = 'Log';
+      btnLog.addEventListener('click', () => openFileInAuxPane(wt.logUri));
+      actions.appendChild(btnLog);
+    }
+
+    const btnDiscard = document.createElement('button');
+    btnDiscard.type = 'button';
+    btnDiscard.className = 'btn-icon btn-icon-xs';
+    btnDiscard.title = 'Discard worktree';
+    btnDiscard.setAttribute('aria-label', `Discard worktree ${wt.scopeKey || wt.jobId || ''}`);
+    btnDiscard.appendChild(createSvgIcon('close'));
+    btnDiscard.addEventListener('click', () =>
+      runControlAction('discard_worktree', { jobId: wt.jobId, worktreePath: wt.worktreePath }, btnDiscard),
+    );
+    actions.appendChild(btnDiscard);
+
+    row.appendChild(actions);
+    el.pendingWorktreesList.appendChild(row);
+  }
+}
+
+function renderThreads(state) {
+  const threads = Array.isArray(state.threads) ? state.threads : [];
+  el.threadsList.textContent = '';
+
+  if (threads.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-line';
+    empty.textContent = 'No active threads';
+    el.threadsList.appendChild(empty);
+    return;
+  }
+
+  for (const th of threads) {
+    const row = document.createElement('div');
+    row.className = 'thread-row';
+
+    const name = document.createElement('span');
+    name.className = 'row-name';
+    name.textContent = th.scopeKey || 'default';
+    name.title = th.scopeKey || '';
+    row.appendChild(name);
+
+    const turns = document.createElement('span');
+    turns.className = 'row-stat tabular';
+    turns.textContent = `${Number(th.turns) || 0}/${Number(th.maxTurns) || 6}`;
+    row.appendChild(turns);
+
+    const hit = document.createElement('span');
+    hit.className = 'row-stat tabular';
+    hit.textContent = formatHitRate(th.hitRate, 0);
+    row.appendChild(hit);
+
+    const btnReset = document.createElement('button');
+    btnReset.type = 'button';
+    btnReset.className = 'btn-ghost btn-xs';
+    btnReset.textContent = 'Reset';
+    btnReset.addEventListener('click', () =>
+      runControlAction('reset_thread', { scopeKey: th.scopeKey }, btnReset),
+    );
+    row.appendChild(btnReset);
+
+    el.threadsList.appendChild(row);
+  }
+}
+
+function statusToDotClass(status) {
+  switch (String(status || '').toLowerCase()) {
+    case 'completed':
+    case 'succeeded':
+    case 'ready':
+      return 'dot-success';
+    case 'failed':
+    case 'error':
+    case 'no_op_refusal':
+      return 'dot-danger';
+    case 'blocked':
+    case 'cancelled':
+    case 'canceled':
+    case 'escalated':
+    case 'cooldown':
+      return 'dot-warning';
+    case 'running':
+      return 'dot-info';
+    default:
+      return 'dot-neutral';
+  }
+}
+
+function renderRecent(state) {
+  const runs = Array.isArray(state.recentRuns) ? state.recentRuns.slice(0, 5) : [];
+  el.recentList.textContent = '';
+
+  if (runs.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-line';
+    empty.textContent = 'No recent runs';
+    el.recentList.appendChild(empty);
+    return;
+  }
+
+  for (const run of runs) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'recent-row';
+    btn.title = run.logUri ? 'Open run log' : run.scopeKey || '';
+    btn.addEventListener('click', () => openFileInAuxPane(run.logUri));
+
+    const dot = document.createElement('span');
+    dot.className = `dot ${statusToDotClass(run.status)}`;
+    dot.setAttribute('aria-hidden', 'true');
+    btn.appendChild(dot);
+
+    const name = document.createElement('span');
+    name.className = 'row-name';
+    name.textContent = run.scopeKey || run.jobId || 'run';
+    btn.appendChild(name);
+
+    const elapsed = document.createElement('span');
+    elapsed.className = 'row-stat tabular';
+    elapsed.textContent = formatDurationSec(run.elapsedSec);
+    btn.appendChild(elapsed);
+
+    const hit = document.createElement('span');
+    hit.className = 'row-stat tabular';
+    hit.textContent = formatHitRate(run.hitRate, 0);
+    btn.appendChild(hit);
+
+    const rel = document.createElement('span');
+    rel.className = 'row-time tabular';
+    rel.textContent = formatRelativeTime(run.finishedAt);
+    btn.appendChild(rel);
+
+    el.recentList.appendChild(btn);
+  }
+}
+
+function setPluginDrawerOpen(nextOpen) {
+  pluginDrawerOpen = Boolean(nextOpen);
+  el.pluginDrawer.hidden = !pluginDrawerOpen;
+  el.btnPluginManage.setAttribute('aria-expanded', String(pluginDrawerOpen));
+}
+
+function renderPluginFooter(state) {
+  const plugin = state && state.plugin;
+  if (!plugin || typeof plugin !== 'object') {
+    el.pluginFooter.hidden = true;
+    return;
+  }
+
+  el.pluginFooter.hidden = false;
+  const version = plugin.version ? `v${plugin.version}` : 'v5.0.0';
+  const mode = plugin.mode || 'repo';
+  const hasUpdate = Boolean(plugin.updateAvailable);
+
+  el.pluginVersionText.textContent = `${version} · ${mode}`;
+  el.pluginVersionText.title = plugin.pluginRoot || '';
+  el.pluginUpdatePill.hidden = !hasUpdate;
+
+  el.pluginDrawerMode.textContent = mode;
+  const rootPath = plugin.pluginRoot || '--';
+  el.pluginDrawerRoot.textContent = rootPath;
+  el.pluginDrawerRoot.title = rootPath;
+
+  const sourcePath = plugin.sourceDir || '';
+  const showSource = Boolean(sourcePath && sourcePath !== plugin.pluginRoot);
+  el.pluginDrawerSourceRow.hidden = !showSource;
+  if (showSource) {
+    el.pluginDrawerSource.textContent = sourcePath;
+    el.pluginDrawerSource.title = sourcePath;
+  }
+
+  el.pluginUpdateNote.hidden = !hasUpdate;
+
+  const cmds = plugin.commands || {};
+  const cmdButtons = [
+    [el.btnCopyCmdUpdate, cmds.update],
+    [el.btnCopyCmdUninstall, cmds.uninstall],
+    [el.btnCopyCmdManage, cmds.manage],
+  ];
+  for (const [btn, cmd] of cmdButtons) {
+    btn.disabled = !cmd;
+    btn.title = cmd || 'Command unavailable';
+  }
+}
+
+function renderState(state) {
+  currentState = state;
+  el.viewLoading.hidden = true;
+  renderStatusBar(state);
+  renderPluginFooter(state);
+
+  const signedIn = Boolean(state.auth && state.auth.signedIn);
+  if (!signedIn) {
+    el.viewMain.hidden = true;
+    el.viewAuth.hidden = false;
+    renderAuthView(state);
+    stopActivePoll();
+    return;
+  }
+
+  // Signed in — clear any pending auth hints & auth polling
+  pendingAuthUrl = null;
+  pendingDeviceCode = null;
+  stopAuthPoll();
+
+  el.viewAuth.hidden = true;
+  el.viewMain.hidden = false;
+
+  renderModelAndEffort(state);
+  renderQuota(state);
+  renderCache(state);
+  renderActive(state);
+  renderThreads(state);
+  renderRecent(state);
+
+  syncAdaptivePolling(state);
+}
+
+// Adaptive Polling (ZERO polling when idle; 3s interval ONLY while running jobs exist)
+function hasRunningJobs(state) {
+  if (!state || !state.auth || !state.auth.signedIn) return false;
+  return Array.isArray(state.activeJobs) && state.activeJobs.some((j) => j.status === 'running');
+}
+
+function stopActivePoll() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function syncAdaptivePolling(state) {
+  if (hasRunningJobs(state)) {
+    if (!pollTimer) {
+      pollTimer = setInterval(() => {
+        if (!isHiddenFrame()) {
+          refreshState({ silent: true });
+        }
+      }, POLL_INTERVAL_MS);
+    }
+  } else {
+    stopActivePoll();
+  }
+}
+
+function stopAuthPoll() {
+  if (authPollTimer) {
+    clearInterval(authPollTimer);
+    authPollTimer = null;
+  }
+}
+
+// Single Aggregated State Query with in-flight guard
+async function refreshState({ silent = false } = {}) {
+  if (inFlight) return;
+  inFlight = true;
+  if (!silent) {
+    el.btnRefresh.classList.add('spinning');
+  }
+
+  try {
+    const result = await app.callServerTool({
+      name: 'app_get_state',
+      arguments: {},
+    });
+    const payload = extractToolPayload(result);
+    if (isFullConsoleState(payload)) {
+      renderState(payload);
+    } else if (!silent) {
+      showToast('Unexpected state payload from server', { variant: 'warning' });
+    }
+  } catch (err) {
+    if (!silent) {
+      const msg = err && err.message ? err.message : 'Failed to load state';
+      showToast(msg, { variant: 'error' });
+    }
+  } finally {
+    inFlight = false;
+    el.btnRefresh.classList.remove('spinning');
+  }
+}
+
+// Immediate Persistence for Preferences (no ui/resource-teardown in AGY)
+async function persistPreferences(patch) {
+  try {
+    await app.callServerTool({
+      name: 'app_set_preferences',
+      arguments: patch,
+    });
+    await refreshState({ silent: true });
+  } catch (err) {
+    const msg = err && err.message ? err.message : 'Failed to save preference';
+    showToast(msg, { variant: 'error' });
+    await refreshState({ silent: true });
+  }
+}
+
+async function runControlAction(action, params = {}, triggerEl = null) {
+  if (triggerEl) triggerEl.disabled = true;
+  try {
+    const res = await app.callServerTool({
+      name: 'app_control',
+      arguments: { action, ...params },
+    });
+    const payload = extractToolPayload(res);
+    if (payload && payload.error) {
+      showToast(payload.error, { variant: 'error' });
+    }
+    await refreshState({ silent: true });
+  } catch (err) {
+    const msg = err && err.message ? err.message : `Action ${action} failed`;
+    showToast(msg, { variant: 'error' });
+  } finally {
+    if (triggerEl) triggerEl.disabled = false;
+  }
+}
+
+async function handleSignIn() {
+  el.btnSignIn.disabled = true;
+  const canOpenLink = Boolean(hostCapabilities && hostCapabilities.openLinks);
+  try {
+    const res = await app.callServerTool({
+      name: 'app_auth_login',
+      arguments: canOpenLink ? {} : { deviceCode: true },
+    });
+    const payload = extractToolPayload(res) || {};
+
+    if (payload.alreadySignedIn) {
+      await refreshState();
+      return;
+    }
+
+    pendingAuthUrl = payload.authUrl || payload.pendingUrl || null;
+    pendingDeviceCode = payload.deviceCode || null;
+
+    if (currentState) {
+      renderAuthView(currentState);
+    }
+
+    if (canOpenLink && pendingAuthUrl && /^https?:\/\//i.test(pendingAuthUrl)) {
+      try {
+        await app.openLink({ url: pendingAuthUrl });
+      } catch {
+        // Fallback URL box is already rendered
+      }
+    }
+
+    if (payload.message && !pendingAuthUrl && !pendingDeviceCode) {
+      showToast(payload.message, { variant: 'neutral', durationMs: 5000 });
+    }
+
+    // Briefly poll auth completion (max 2 minutes) only while waiting on interactive sign-in
+    stopAuthPoll();
+    let ticks = 0;
+    authPollTimer = setInterval(async () => {
+      ticks += 1;
+      if (ticks > 40) {
+        stopAuthPoll();
+        return;
+      }
+      if (!isHiddenFrame()) {
+        await refreshState({ silent: true });
+      }
+    }, POLL_INTERVAL_MS);
+  } catch (err) {
+    const msg = err && err.message ? err.message : 'Failed to start login';
+    showToast(msg, { variant: 'error' });
+  } finally {
+    el.btnSignIn.disabled = false;
+  }
+}
+
+// Wire DOM interactions
+el.btnRefresh.addEventListener('click', () => refreshState());
+
+el.btnClearCooldown.addEventListener('click', () =>
+  runControlAction('clear_cooldown', {}, el.btnClearCooldown),
+);
+
+el.btnSignIn.addEventListener('click', handleSignIn);
+
+el.btnCopyCode.addEventListener('click', () => {
+  const code = (currentState && currentState.auth && currentState.auth.deviceCode) || pendingDeviceCode;
+  copyText(code, 'Device code copied');
+});
+
+el.btnCopyUrl.addEventListener('click', () => {
+  const url = (currentState && currentState.auth && currentState.auth.pendingUrl) || pendingAuthUrl;
+  copyText(url, 'Sign-in URL copied');
+});
+
+el.btnOpenUrl.addEventListener('click', async () => {
+  const url = (currentState && currentState.auth && currentState.auth.pendingUrl) || pendingAuthUrl;
+  if (url && hostCapabilities && hostCapabilities.openLinks) {
+    try {
+      await app.openLink({ url });
+    } catch {
+      copyText(url, 'Sign-in URL copied');
+    }
+  }
+});
+
+el.selectModel.addEventListener('change', () => {
+  const selectedModel = el.selectModel.value;
+  if (currentState && currentState.models) {
+    currentState.models.selected = selectedModel;
+  }
+  persistPreferences({ selectedModel });
+});
+
+el.effortGroup.addEventListener('click', (event) => {
+  const btn = event.target.closest('.seg-btn');
+  if (!btn || btn.disabled) return;
+  const defaultEffort = btn.dataset.effort;
+  if (!defaultEffort) return;
+
+  // Optimistic UI update
+  const buttons = el.effortGroup.querySelectorAll('.seg-btn');
+  for (const b of buttons) {
+    const active = b === btn;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-checked', String(active));
+  }
+  if (currentState && currentState.models) {
+    currentState.models.effort = defaultEffort;
+  }
+  persistPreferences({ defaultEffort });
+});
+
+el.toastCopy.addEventListener('click', () => {
+  if (toastCopyValue) {
+    copyText(toastCopyValue, 'Path copied');
+  }
+});
+
+el.toastClose.addEventListener('click', hideToast);
+
+el.btnPluginManage.addEventListener('click', () => {
+  setPluginDrawerOpen(!pluginDrawerOpen);
+});
+
+el.pluginUpdatePill.addEventListener('click', () => {
+  setPluginDrawerOpen(true);
+});
+
+el.pluginDrawer.addEventListener('click', async (event) => {
+  const btn = event.target.closest('button[data-cmd]');
+  if (!btn || btn.disabled) return;
+  const key = btn.dataset.cmd;
+  const cmd = currentState && currentState.plugin && currentState.plugin.commands && currentState.plugin.commands[key];
+  if (!cmd) return;
+  const copied = await copyText(cmd, 'Command copied', { silent: true });
+  if (copied) {
+    const prevTimer = copyResetTimers.get(btn);
+    if (prevTimer) clearTimeout(prevTimer);
+    btn.textContent = 'Copied';
+    const nextTimer = setTimeout(() => {
+      btn.textContent = 'Copy';
+      copyResetTimers.delete(btn);
+    }, 1600);
+    copyResetTimers.set(btn, nextTimer);
+  }
+});
+
+// Visibility & resize wakeup (handles 0x0 hidden aux_pane iframe)
+document.addEventListener('visibilitychange', () => {
+  if (!isHiddenFrame() && currentState) {
+    refreshState({ silent: true });
+  }
+});
+
+let wasHidden = false;
+window.addEventListener('resize', () => {
+  const nowHidden = isHiddenFrame();
+  if (wasHidden && !nowHidden && currentState) {
+    refreshState({ silent: true });
+  }
+  wasHidden = nowHidden;
+});
+
+// Register ALL MCP App lifecycle handlers BEFORE app.connect()
+app.ontoolinput = () => {
+  if (!currentState) {
+    el.viewLoading.hidden = false;
+  }
+};
+
+app.ontoolresult = (result) => {
+  const payload = extractToolPayload(result);
+  if (isFullConsoleState(payload)) {
+    renderState(payload);
+  } else {
+    refreshState({ silent: true });
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  applyHostContext(ctx);
+};
+
+// Connect & initialize
+async function init() {
+  try {
+    await app.connect();
+    hostCapabilities = app.getHostCapabilities() || {};
+    applyHostContext(app.getHostContext());
+    await refreshState();
+  } catch (err) {
+    el.viewLoading.hidden = true;
+    el.statusDot.className = 'dot dot-error';
+    el.statusLabel.textContent = 'Error';
+    const msg = err && err.message ? err.message : 'Host connection failed';
+    showToast(msg, { variant: 'error', durationMs: 0 });
+  }
+}
+
+init();

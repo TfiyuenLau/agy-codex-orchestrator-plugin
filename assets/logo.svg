@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Codex Orchestrator">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A2033" />
+      <stop offset="100%" stop-color="#0F1320" />
+    </linearGradient>
+    <linearGradient id="accent" x1="36" y1="30" x2="92" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+  </defs>
+
+  <!-- 10% safe outer margin: badge sits inside 12..116 -->
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)" stroke="#3B4769" stroke-width="2" />
+
+  <!-- 1-hop orchestration links from master hub to dual worker nodes -->
+  <path
+    d="M64 49 V60 M64 60 L42 78 M64 60 L86 78"
+    fill="none"
+    stroke="url(#accent)"
+    stroke-width="3.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Master hub (top center) -->
+  <circle cx="64" cy="39" r="11" fill="#0F1320" stroke="#F8FAFC" stroke-width="3.2" />
+  <circle cx="64" cy="39" r="3.6" fill="#60A5FA" />
+
+  <!-- Codex offline terminal/code worker node (bottom left) -->
+  <rect x="28" y="75" width="28" height="24" rx="6.5" fill="#17223B" stroke="#38BDF8" stroke-width="2.6" />
+  <path
+    d="M36 83.5 L41 87 L36 90.5 M44.5 90.5 H49"
+    fill="none"
+    stroke="#F8FAFC"
+    stroke-width="2.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Gemini native subagent node (bottom right) -->
+  <rect x="72" y="75" width="28" height="24" rx="6.5" fill="#1E1D3A" stroke="#A5B4FC" stroke-width="2.6" />
+  <path
+    d="M86 80.5 L87.7 85.3 L92.5 87 L87.7 88.7 L86 93.5 L84.3 88.7 L79.5 87 L84.3 85.3 Z"
+    fill="#F8FAFC"
+  />
+</svg>

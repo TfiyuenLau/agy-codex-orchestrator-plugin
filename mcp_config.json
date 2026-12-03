@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "codex-bridge": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/bridge/server.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ],
+      "env": {
+        "CODEX_DEFAULT_EFFORT": "medium",
+        "CODEX_DEFAULT_SANDBOX": "workspace-write",
+        "CODEX_NETWORK_ACCESS": "false",
+        "CODEX_MAX_WAIT_SEC": "45",
+        "CODEX_RECEIPT_MAX_CHARS": "3500",
+        "CODEX_THREAD_MAX_TURNS": "6",
+        "CODEX_TASK_MAX_ROUNDS": "2",
+        "CODEX_LOCAL_CONCURRENCY": "2",
+        "CODEX_COOLDOWN_SEC": "1200"
+      }
+    }
+  }
+}

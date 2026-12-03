@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>codex-orchestrator</title>
+  <!-- INLINE_STYLES -->
+</head>
+<body>
+  <div id="app" class="console-root">
+    <!-- Top Status Bar -->
+    <header class="status-bar" id="status-bar">
+      <div class="status-left">
+        <span class="dot dot-neutral" id="status-dot" aria-hidden="true"></span>
+        <span class="status-label" id="status-label">Connecting</span>
+        <span class="driver-badge" id="driver-badge" hidden></span>
+      </div>
+      <div class="status-right">
+        <button
+          type="button"
+          class="btn-ghost btn-danger-ghost"
+          id="btn-clear-cooldown"
+          hidden
+          title="Clear cooldown or error state"
+        >Reset</button>
+        <button
+          type="button"
+          class="btn-icon"
+          id="btn-refresh"
+          title="Refresh state"
+          aria-label="Refresh state"
+        >
+          <svg class="icon-14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65" />
+            <path d="M13.5 2.5v2.75h-2.75" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Initial Loading Skeleton -->
+    <main class="content" id="view-loading" aria-busy="true">
+      <section class="section">
+        <div class="skel skel-label"></div>
+        <div class="skel skel-input"></div>
+        <div class="skel skel-label mt-8"></div>
+        <div class="skel skel-input"></div>
+      </section>
+      <section class="section">
+        <div class="skel skel-label"></div>
+        <div class="skel skel-row"></div>
+        <div class="skel skel-row"></div>
+      </section>
+      <section class="section">
+        <div class="skel skel-label"></div>
+        <div class="skel skel-row"></div>
+      </section>
+    </main>
+
+    <!-- Auth-Required Empty State -->
+    <main class="content" id="view-auth" hidden>
+      <section class="auth-card">
+        <div class="auth-icon" aria-hidden="true">
+          <svg class="icon-20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="7" width="10" height="7" rx="1.5" />
+            <path d="M5.25 7V5a2.75 2.75 0 0 1 5.5 0v2" />
+          </svg>
+        </div>
+        <p class="auth-title">Codex CLI is not signed in.</p>
+        <button type="button" class="btn-primary" id="btn-sign-in">Sign in with ChatGPT</button>
+
+        <div class="auth-device-box" id="auth-device-box" hidden>
+          <div class="auth-field" id="auth-code-wrap" hidden>
+            <span class="auth-field-label">Device Code</span>
+            <div class="auth-copy-row">
+              <code class="auth-code" id="auth-device-code"></code>
+              <button type="button" class="btn-ghost btn-xs" id="btn-copy-code">Copy</button>
+            </div>
+          </div>
+          <div class="auth-field" id="auth-url-wrap" hidden>
+            <span class="auth-field-label">Sign-in URL</span>
+            <div class="auth-copy-row">
+              <span class="auth-url-text" id="auth-url-text"></span>
+              <button type="button" class="btn-ghost btn-xs" id="btn-copy-url">Copy</button>
+              <button type="button" class="btn-ghost btn-xs" id="btn-open-url" hidden>Open</button>
+            </div>
+          </div>
+          <p class="auth-hint" id="auth-hint" hidden></p>
+        </div>
+      </section>
+    </main>
+
+    <!-- Signed-in Main Console -->
+    <main class="content" id="view-main" hidden>
+      <!-- Model & Effort -->
+      <section class="section" id="sec-controls">
+        <div class="field-group">
+          <label class="section-title" for="select-model">MODEL</label>
+          <div class="select-wrap">
+            <select id="select-model" class="select-control" aria-label="Codex model"></select>
+            <svg class="select-chevron icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+            </svg>
+          </div>
+        </div>
+
+        <div class="field-group mt-8">
+          <div class="section-title" id="effort-label">EFFORT</div>
+          <div class="segmented" role="radiogroup" aria-labelledby="effort-label" id="effort-group">
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="auto">Auto</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="low">Low</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="medium">Med</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="high">High</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Quota -->
+      <section class="section" id="sec-quota">
+        <div class="section-header">
+          <span class="section-title">QUOTA</span>
+          <span class="pill-badge" id="quota-source-badge" hidden>Local</span>
+        </div>
+        <div class="quota-list" id="quota-list"></div>
+      </section>
+
+      <!-- Prompt Cache -->
+      <section class="section" id="sec-cache">
+        <div class="section-header">
+          <span class="section-title">PROMPT CACHE</span>
+        </div>
+        <div class="cache-metrics">
+          <div class="metric-pair">
+            <span class="metric-label">Session</span>
+            <span class="metric-value tabular" id="cache-session">--</span>
+          </div>
+          <div class="metric-pair">
+            <span class="metric-label">7d Avg</span>
+            <span class="metric-value tabular" id="cache-7d">--</span>
+          </div>
+        </div>
+        <div class="sparkline" id="cache-sparkline" aria-label="7-day cache hit rate"></div>
+      </section>
+
+      <!-- Active Jobs & Pending Worktrees (Conditional) -->
+      <section class="section" id="sec-active" hidden>
+        <div class="section-header">
+          <span class="section-title" id="active-title">ACTIVE</span>
+        </div>
+        <div class="active-list" id="active-jobs-list"></div>
+        <div class="worktree-list" id="pending-worktrees-list"></div>
+      </section>
+
+      <!-- Threads -->
+      <section class="section" id="sec-threads">
+        <div class="section-header">
+          <span class="section-title">THREADS</span>
+        </div>
+        <div class="list-rows" id="threads-list"></div>
+      </section>
+
+      <!-- Recent -->
+      <section class="section" id="sec-recent">
+        <div class="section-header">
+          <span class="section-title">RECENT</span>
+        </div>
+        <div class="list-rows" id="recent-list"></div>
+      </section>
+    </main>
+
+    <!-- Plugin Version Footer & Collapsible Lifecycle Drawer -->
+    <footer class="plugin-footer" id="plugin-footer" hidden>
+      <div class="plugin-drawer" id="plugin-drawer" hidden>
+        <div class="plugin-meta-list">
+          <div class="plugin-meta-row">
+            <span class="plugin-meta-key">Mode</span>
+            <span class="plugin-meta-val tabular" id="plugin-drawer-mode"></span>
+          </div>
+          <div class="plugin-meta-row">
+            <span class="plugin-meta-key">Path</span>
+            <span class="plugin-meta-val mono-trunc" id="plugin-drawer-root"></span>
+          </div>
+          <div class="plugin-meta-row" id="plugin-drawer-source-row" hidden>
+            <span class="plugin-meta-key">Source</span>
+            <span class="plugin-meta-val mono-trunc" id="plugin-drawer-source"></span>
+          </div>
+        </div>
+        <div class="plugin-update-note" id="plugin-update-note" hidden>
+          <span class="dot dot-warning" aria-hidden="true"></span>
+          <span>Source repo has newer changes</span>
+        </div>
+        <div class="plugin-cmd-list">
+          <div class="plugin-cmd-row">
+            <span class="plugin-cmd-label">Update</span>
+            <button type="button" class="btn-ghost btn-xs" id="btn-copy-cmd-update" data-cmd="update">Copy</button>
+          </div>
+          <div class="plugin-cmd-row">
+            <span class="plugin-cmd-label">Uninstall</span>
+            <button type="button" class="btn-ghost btn-xs" id="btn-copy-cmd-uninstall" data-cmd="uninstall">Copy</button>
+          </div>
+          <div class="plugin-cmd-row">
+            <span class="plugin-cmd-label">Interactive Menu</span>
+            <button type="button" class="btn-ghost btn-xs" id="btn-copy-cmd-manage" data-cmd="manage">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="plugin-footer-bar">
+        <span class="plugin-version-text tabular" id="plugin-version-text"></span>
+        <div class="plugin-footer-right">
+          <button type="button" class="update-pill" id="plugin-update-pill" hidden title="Source repo has newer changes">
+            <span class="dot dot-warning" aria-hidden="true"></span>
+            <span>Update</span>
+          </button>
+          <button
+            type="button"
+            class="btn-ghost btn-xs plugin-toggle-btn"
+            id="btn-plugin-manage"
+            aria-expanded="false"
+            aria-controls="plugin-drawer"
+          >
+            <span>Manage</span>
+            <svg class="icon-12 plugin-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 9.75 8 6.25l3.5 3.5" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Subtle Inline Toast / Fallback Path Bar -->
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden>
+      <span class="toast-msg" id="toast-msg"></span>
+      <div class="toast-actions">
+        <button type="button" class="btn-ghost btn-xs" id="toast-copy" hidden>Copy path</button>
+        <button type="button" class="btn-icon btn-icon-xs" id="toast-close" aria-label="Dismiss">
+          <svg class="icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </div>
+  <!-- INLINE_SCRIPT -->
+</body>
+</html>

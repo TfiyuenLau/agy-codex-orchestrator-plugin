@@ -1,0 +1,20 @@
+{
+  "name": "agy-codex-orchestrator-plugin",
+  "version": "5.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone /codex dual-core and heterogeneous orchestration plugin for Antigravity.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "plugin": "node scripts/manage.mjs",
+    "plugin:install": "node scripts/manage.mjs install",
+    "plugin:update": "node scripts/manage.mjs update",
+    "plugin:uninstall": "node scripts/manage.mjs uninstall",
+    "plugin:status": "node scripts/manage.mjs status",
+    "plugin:doctor": "node scripts/manage.mjs doctor",
+    "build:ui": "node bridge/ui/build.mjs",
+    "test": "npm --prefix bridge test"
+  }
+}

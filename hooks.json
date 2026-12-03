@@ -1,0 +1,49 @@
+{
+  "codex-orchestrator-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node bridge/hooks/session-gate.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|.*codex_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node bridge/hooks/pre-guard.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|.*codex_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node bridge/hooks/post-audit.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node bridge/hooks/post-invocation.mjs",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node bridge/hooks/stop-check.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

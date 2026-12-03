@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+bridge/node_modules/
+
+# Build / Runtime artifacts (keep bridge/ui/dist/console.html tracked if desired, or ignore scratch)
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.env
+.env.*
+
+# Plugin runtime state (never commit local state if pointed into repo)
+.plugin-data/
+runs/
+worktrees/
+
+# Local benchmark sandbox
+sandbox-bench/
