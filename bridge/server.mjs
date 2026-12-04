@@ -15,8 +15,8 @@ import {
   shouldRotateThread,
 } from './guard-policy.mjs';
 import { isWindows, normalizePathForCompare, spawnSafe, toFileUri } from './platform.mjs';
-import { createStateStore } from './state-store.mjs';
-import { buildExecutionReceipt, createLogOffloader, formatHeartbeat } from './summarizer.mjs';
+import { createStateStore, DEFAULT_QUOTA_POLICY, normalizeQuotaPolicy } from './state-store.mjs';
+import { buildExecutionReceipt, buildReadableRunReport, createLogOffloader, formatHeartbeat } from './summarizer.mjs';
 import { createWorktreeManager } from './worktree-manager.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -111,15 +111,93 @@ function normalizeContractInput(args = {}) {
   };
 }
 
-function resolveEffort(requested, configured, fallback, mode = 'execute') {
-  const raw = String(requested || configured || fallback || 'medium').toLowerCase().trim();
-  if (raw === 'auto') {
-    return mode === 'review' ? 'high' : 'medium';
+function resolveEffort({
+  requested, configured, mode, supportedEfforts = [], quotaPressure, defaultReasoningEffort, policy,
+}) {
+  const pinned = configured?.trim().toLowerCase();
+  const override = requested?.trim().toLowerCase();
+  const supported = (id) => !supportedEfforts.length || supportedEfforts.some((effort) => effort.id === id);
+  const fallback = defaultReasoningEffort || 'medium';
+  if (pinned && pinned !== 'auto') return supported(pinned) ? pinned : fallback;
+  if (override && override !== 'auto') return supported(override) ? override : fallback;
+
+  const constrained = quotaPressure === 'low' || quotaPressure === 'critical';
+  const automaticDefault = mode === 'review'
+    ? (constrained ? 'medium' : 'high')
+    : (constrained ? 'low' : 'medium');
+  const automatic = mode === 'execute' && constrained ? policy.codexFallbackEffort || 'low' : automaticDefault;
+  return [automatic, automaticDefault, fallback].find(supported) ?? supportedEfforts[0]?.id;
+}
+
+function quotaWindow(window) {
+  const usedPercent = window?.usedPercent ?? null;
+  return {
+    usedPercent,
+    remainingPercent: usedPercent == null ? null : Math.max(0, Math.min(100, 100 - usedPercent)),
+    resetsInSec: window?.resetsInSec ?? null,
+  };
+}
+
+function quotaSnapshot(rateLimits) {
+  const official = rateLimits?.source === 'official'
+    && (rateLimits.fiveHour?.usedPercent != null || rateLimits.weekly?.usedPercent != null);
+  return {
+    source: official ? 'official' : 'local',
+    fiveHour: quotaWindow(official ? rateLimits.fiveHour : null),
+    weekly: quotaWindow(official ? rateLimits.weekly : null),
+  };
+}
+
+function computeQuotaAdvisory({ quota, circuit, supportedEfforts = [], policy = DEFAULT_QUOTA_POLICY }) {
+  const fiveHourRemainingPct = quota.fiveHour.remainingPercent;
+  const weeklyRemainingPct = quota.weekly.remainingPercent;
+  const minRemaining = Math.min(fiveHourRemainingPct ?? Infinity, weeklyRemainingPct ?? Infinity);
+  const cooldown = circuit.status === 'cooldown';
+  const { codexLowQuotaPct, codexCriticalQuotaPct, codexFallbackModel } = policy;
+  const pressure = cooldown || minRemaining <= codexCriticalQuotaPct
+    ? 'critical'
+    : minRemaining <= codexLowQuotaPct ? 'low' : 'normal';
+  const candidates = pressure === 'normal' ? [] : ['low', 'minimal', 'none'];
+  if (pressure === 'low') candidates.unshift('medium');
+  const recommendedMaxEffort = candidates.find((id) =>
+    !supportedEfforts.length || supportedEfforts.some((effort) => effort.id === id),
+  ) ?? null;
+  let advisory = quota.source === 'official'
+    ? `Quota remaining is above ${codexLowQuotaPct}% in the reported windows.`
+    : 'Official quota is unavailable.';
+  if (cooldown) {
+    advisory = 'Rate-limit cooldown is active. Wait for it to clear before starting a new run.';
+  } else if (pressure !== 'normal') {
+    advisory = `Quota remaining is ${minRemaining.toFixed(1)}% in the tightest window.`;
+    if (pressure === 'low' && codexFallbackModel) advisory += ` Configured fallback model is ${codexFallbackModel}.`;
+    if (recommendedMaxEffort) advisory += ` Prefer ${recommendedMaxEffort} effort or lower.`;
   }
-  if (raw === 'low' || raw === 'medium' || raw === 'high') {
-    return raw;
-  }
-  return mode === 'review' ? 'high' : 'medium';
+  return {
+    source: quota.source,
+    fiveHourRemainingPct,
+    weeklyRemainingPct,
+    fiveHourResetsInSec: quota.fiveHour.resetsInSec,
+    weeklyResetsInSec: quota.weekly.resetsInSec,
+    pressure,
+    recommendedMaxEffort,
+    advisory,
+    policy,
+  };
+}
+
+function receiptQuota({ pressure, advisory }) {
+  return pressure === 'normal' ? {} : { quotaPressure: pressure, quotaAdvisory: advisory };
+}
+
+function runArtifacts({ logPath = null, diffPath = null, reportPath = null, logUri, diffUri, reportUri }) {
+  return {
+    logPath,
+    diffPath,
+    reportPath,
+    logUri: logUri || (logPath ? toFileUri(logPath) : null),
+    diffUri: diffUri || (diffPath ? toFileUri(diffPath) : null),
+    reportUri: reportUri || (reportPath ? toFileUri(reportPath) : null),
+  };
 }
 
 function runVerifyCommand(command, cwd, { extraPath = null, timeoutMs = 60000, signal = null } = {}) {
@@ -360,7 +438,7 @@ export function getPluginLifecycleMetadata({ pluginRoot = null, env = process.en
   const meta = readJsonFileQuiet(path.join(resolvedRoot, '.install-meta.json'));
 
   const name = String(meta?.name || manifest.name || 'codex-orchestrator');
-  const version = String(manifest.version || meta?.version || '5.0.0');
+  const version = String(manifest.version || meta?.version || '1.0.0');
   const installedAt =
     typeof meta?.installedAt === 'string' && meta.installedAt.trim() ? meta.installedAt : null;
 
@@ -438,7 +516,7 @@ export function createCodexBridgeServer({
   const TASK_MAX_ROUNDS = parseIntEnv(env, 'CODEX_TASK_MAX_ROUNDS', 2, { min: 1, max: 10 });
   const LOCAL_CONCURRENCY = parseIntEnv(env, 'CODEX_LOCAL_CONCURRENCY', 2, { min: 1, max: 16 });
   const COOLDOWN_SEC = parseIntEnv(env, 'CODEX_COOLDOWN_SEC', 1200, { min: 5, max: 86400 });
-  const DEFAULT_EFFORT = String(env.CODEX_DEFAULT_EFFORT || 'medium').toLowerCase();
+  const DEFAULT_EFFORT = String(env.CODEX_DEFAULT_EFFORT || 'auto').toLowerCase();
   const DEFAULT_SANDBOX = String(env.CODEX_DEFAULT_SANDBOX || 'workspace-write');
   const THREAD_IDLE_MS = 30 * 60 * 1000;
 
@@ -457,7 +535,7 @@ export function createCodexBridgeServer({
   const mcpServer = new McpServer(
     {
       name: 'codex-bridge',
-      version: '5.0.0',
+      version: '1.0.0',
     },
     {
       capabilities: {
@@ -552,10 +630,7 @@ export function createCodexBridgeServer({
       isolated: job.isolated,
       worktreePath: job.worktreePath,
       worktreeStatus: job.worktreeStatus,
-      logPath: job.logPath,
-      diffPath: job.diffPath,
-      logUri: job.logUri,
-      diffUri: job.diffUri,
+      ...runArtifacts(job),
       filesChanged: job.filesChanged || [],
       insertions: job.insertions ?? 0,
       deletions: job.deletions ?? 0,
@@ -607,8 +682,31 @@ export function createCodexBridgeServer({
     return cachedModels;
   }
 
+  async function refreshQuota() {
+    try {
+      const limits = await driverManager.getRateLimits();
+      if (limits) lastOfficialRateLimits = limits;
+    } catch {
+      // Keep the last official snapshot when the driver cannot refresh quota.
+    }
+    return quotaSnapshot(lastOfficialRateLimits);
+  }
+
+  function getQuotaAdvisory(supportedEfforts, policy = normalizeQuotaPolicy(stateStore.getConfig().quotaPolicy)) {
+    return computeQuotaAdvisory({
+      quota: quotaSnapshot(lastOfficialRateLimits),
+      circuit: stateStore.getCircuitState(),
+      supportedEfforts,
+      policy,
+    });
+  }
+
   async function startJobExecution(args, { mode = 'execute' } = {}) {
     // 1. Circuit breaker check
+    let modelsInfo = cachedModels;
+    if (!checkCircuitBreaker().blocked) {
+      [modelsInfo] = await Promise.all([refreshAvailableModels(), refreshQuota()]);
+    }
     const cb = checkCircuitBreaker();
     if (cb.blocked) {
       const receipt = buildExecutionReceipt({
@@ -617,6 +715,7 @@ export function createCodexBridgeServer({
         summary: `Codex is in 429 cooldown for ${cb.remainingSec}s (${cb.lastError}). Take over via Gemini subagent or Master.`,
         blockers: [{ category: 'RATE_LIMITED', reason: cb.lastError }],
         escalation: 'ESCALATE_TO_MASTER',
+        ...receiptQuota(getQuotaAdvisory()),
         maxChars: RECEIPT_MAX_CHARS,
       });
       return { rejected: true, payload: receipt };
@@ -644,13 +743,27 @@ export function createCodexBridgeServer({
     const conversationId = String(args.conversationId || 'default').trim();
     const contract = normalizeContractInput(args);
     const config = stateStore.getConfig();
-    const effectiveModel = args.model || config?.selectedModel || null;
-    const effectiveEffort = resolveEffort(
-      args.effort,
-      mode === 'review' ? null : config?.defaultEffort,
-      mode === 'review' ? 'high' : DEFAULT_EFFORT,
+    const policy = normalizeQuotaPolicy(config.quotaPolicy);
+    const initialAdvisory = getQuotaAdvisory(undefined, policy);
+    let effectiveModel = args.model || config.selectedModel || modelsInfo.defaultModel || null;
+    const fallbackModel = policy.codexFallbackModel;
+    if (
+      !args.model && initialAdvisory.pressure === 'low' && fallbackModel &&
+      (modelsInfo.available.length === 0 || modelsInfo.available.some((model) => model.id === fallbackModel))
+    ) {
+      effectiveModel = fallbackModel;
+    }
+    const modelInfo = modelsInfo.available.find((model) => model.id === effectiveModel);
+    const supportedEfforts = modelInfo?.supportedEfforts;
+    const effectiveEffort = resolveEffort({
+      requested: args.effort,
+      configured: config.defaultEffort,
       mode,
-    );
+      supportedEfforts,
+      quotaPressure: initialAdvisory.pressure,
+      defaultReasoningEffort: modelInfo?.defaultReasoningEffort,
+      policy,
+    });
     const sandbox = mode === 'review' ? 'read-only' : String(args.sandbox || DEFAULT_SANDBOX);
     const isolated = mode === 'review' ? false : Boolean(args.isolated);
 
@@ -724,10 +837,7 @@ export function createCodexBridgeServer({
       startedAtMs: Date.now(),
       finishedAt: null,
       collected: false,
-      logPath: offloader.logPath,
-      diffPath: offloader.diffPath,
-      logUri: offloader.logUri,
-      diffUri: offloader.diffUri,
+      ...runArtifacts(offloader),
       filesChanged: [],
       insertions: 0,
       deletions: 0,
@@ -740,10 +850,7 @@ export function createCodexBridgeServer({
       worktreeManager.updateWorktreeMeta(jobId, {
         scopeKey,
         conversationId,
-        logPath: offloader.logPath,
-        diffPath: offloader.diffPath,
-        logUri: offloader.logUri,
-        diffUri: offloader.diffUri,
+        ...runArtifacts(offloader),
       });
     }
 
@@ -962,6 +1069,34 @@ export function createCodexBridgeServer({
       job.insertions = insertions;
       job.deletions = deletions;
 
+      const elapsedSec = formatElapsedSec(job);
+      const hitRate = totalUsage.inputTokens > 0
+        ? Math.min(1, Math.max(0, totalUsage.cachedInputTokens / totalUsage.inputTokens))
+        : null;
+      try {
+        offloader.writeReport(buildReadableRunReport({
+          jobId,
+          status: finalStatus,
+          model: effectiveModel,
+          effort: effectiveEffort,
+          elapsedSec,
+          usage: totalUsage,
+          hitRate,
+          objective: contract.objective,
+          summary,
+          filesChanged,
+          diffStat,
+          verification,
+          timeline: offloader.getTimeline(),
+          logPath: job.logPath,
+          diffPath: fs.existsSync(job.diffPath) ? job.diffPath : null,
+        }));
+      } catch (err) {
+        job.reportPath = null;
+        job.reportUri = null;
+        process.stderr.write(`[codex-bridge] writeReport error: ${err?.message || err}\n`);
+      }
+
       // Mark worktree as pending_review if isolated & edits exist (or failed with worktree still on disk)
       if (worktreePath && fs.existsSync(worktreePath)) {
         job.worktreeStatus = 'pending_review';
@@ -974,10 +1109,7 @@ export function createCodexBridgeServer({
             changedFileList: filesChanged,
             insertions,
             deletions,
-            logPath: job.logPath,
-            diffPath: job.diffPath,
-            logUri: job.logUri,
-            diffUri: job.diffUri,
+            ...runArtifacts(job),
           });
         }
       }
@@ -988,7 +1120,7 @@ export function createCodexBridgeServer({
         const prevRuns = Array.isArray(prev?.recentRuns) ? prev.recentRuns : [];
         const nextRuns = [
           ...prevRuns.slice(-7),
-          { status: finalStatus, filesChanged, summary: summary.slice(0, 140) },
+          { status: finalStatus, filesChanged, summary: summary.slice(0, 140), ...runArtifacts(job) },
         ];
         stateStore.upsertThread({
           workspaceHash,
@@ -1005,12 +1137,6 @@ export function createCodexBridgeServer({
       }
 
       // Record telemetry metric
-      const elapsedSec = formatElapsedSec(job);
-      const hitRate =
-        totalUsage.inputTokens > 0
-          ? Math.min(1, Math.max(0, totalUsage.cachedInputTokens / totalUsage.inputTokens))
-          : null;
-
       stateStore.appendMetric({
         jobId,
         scopeKey,
@@ -1027,10 +1153,7 @@ export function createCodexBridgeServer({
         elapsedSec,
         startedAt: job.startedAtMs,
         finishedAt: job.finishedAt,
-        logPath: job.logPath,
-        diffPath: job.diffPath,
-        logUri: job.logUri,
-        diffUri: job.diffUri,
+        ...runArtifacts(job),
       });
 
       // Build strictly <= RECEIPT_MAX_CHARS Unified Receipt
@@ -1044,8 +1167,8 @@ export function createCodexBridgeServer({
         verification,
         blockers,
         escalation,
-        logPath: job.logPath,
-        diffPath: job.diffPath,
+        ...runArtifacts(job),
+        ...receiptQuota(getQuotaAdvisory(supportedEfforts, policy)),
         worktreePath: job.worktreePath,
         mode,
         maxChars: RECEIPT_MAX_CHARS,
@@ -1135,6 +1258,8 @@ export function createCodexBridgeServer({
     })
     .optional();
 
+  const effortSchema = z.string().trim().min(1).max(32).regex(/^[a-z0-9_-]+$/i).optional();
+
   const dispatchInputSchema = {
     scopeKey: z.string().min(1).describe('Semantic thread scope key (e.g. "backend-sync") for cache reuse.'),
     cwd: z.string().optional().describe('Target workspace directory inside workspacePaths.'),
@@ -1146,7 +1271,7 @@ export function createCodexBridgeServer({
     nonGoals: z.array(z.string()).optional().describe('Forbidden scope / non-goals.'),
     verifyCommand: z.string().optional().describe('Offline verification command.'),
     replanIf: z.array(z.string()).optional().describe('Conditions requiring escalation back to Master.'),
-    effort: z.enum(['auto', 'low', 'medium', 'high']).optional().describe('Reasoning effort override.'),
+    effort: effortSchema.describe('Requested reasoning effort when preferences are set to Auto.'),
     model: z.string().optional().describe('Explicit model override.'),
     isolated: z.boolean().optional().describe('Run inside an isolated git worktree.'),
     round: z.number().int().min(1).optional().describe('Task round number (2-round stop-loss).'),
@@ -1185,7 +1310,7 @@ export function createCodexBridgeServer({
     {
       title: 'Dispatch Codex Worker',
       description:
-        'Start an offline Codex task asynchronously in the background and return immediately (<100ms) with { jobId, threadId, worktreePath }.',
+        'Start an offline Codex task in the background and return its job ID, thread ID, and worktree path without waiting for completion.',
       inputSchema: dispatchInputSchema,
     },
     async (args) => {
@@ -1201,8 +1326,7 @@ export function createCodexBridgeServer({
         threadId: job.threadId,
         isolated: job.isolated,
         worktreePath: job.worktreePath,
-        logPath: job.logPath,
-        diffPath: job.diffPath,
+        ...runArtifacts(job),
       });
     },
   );
@@ -1213,10 +1337,10 @@ export function createCodexBridgeServer({
     {
       title: 'Collect Codex Result',
       description:
-        'Wait up to 45s (default 40s) for a dispatched Codex job. Returns a <=240-char heartbeat if still running, or the <=3500-char Unified Execution Receipt once finished.',
+        'Wait up to 45s (default 45s) for a dispatched Codex job. Returns a <=240-char heartbeat if still running, or the <=3500-char Unified Execution Receipt once finished.',
       inputSchema: {
         jobId: z.string().min(1).describe('Job ID returned by codex_dispatch or codex_run.'),
-        waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (default 40, max 45).'),
+        waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (default 45, max 45).'),
       },
     },
     async (args) => {
@@ -1230,8 +1354,8 @@ export function createCodexBridgeServer({
             scopeKey: persisted.scopeKey,
             status: persisted.status,
             worktreePath: persisted.worktreePath || null,
-            logPath: persisted.logPath || null,
-            diffPath: persisted.diffPath || null,
+            ...runArtifacts(persisted),
+            ...receiptQuota(getQuotaAdvisory()),
             message: 'Job was created in a previous server process.',
           });
         }
@@ -1241,7 +1365,7 @@ export function createCodexBridgeServer({
         );
       }
 
-      const waitSec = args.waitSec ?? Math.min(40, MAX_WAIT_SEC);
+      const waitSec = args.waitSec ?? Math.min(45, MAX_WAIT_SEC);
       const finished = await waitForJob(job, waitSec);
       if (!finished) {
         return buildHeartbeatResult(job);
@@ -1250,13 +1374,13 @@ export function createCodexBridgeServer({
     },
   );
 
-  // 4. codex_review (read-only sandbox, default effort="high")
+  // 4. codex_review (read-only sandbox)
   mcpServer.registerTool(
     'codex_review',
     {
       title: 'Codex Read-Only Review',
       description:
-        'Run a strictly read-only offline Codex cross-review (default effort="high") on a diff or target files.',
+        'Run a strictly read-only offline Codex cross-review on a diff or target files.',
       inputSchema: {
         scopeKey: z.string().optional().describe('Review scope key (defaults to "code-review").'),
         cwd: z.string().optional().describe('Target workspace directory.'),
@@ -1266,7 +1390,7 @@ export function createCodexBridgeServer({
         targetFiles: z.array(z.string()).optional().describe('Files to inspect in read-only mode.'),
         criteria: z.union([z.string(), z.array(z.string())]).optional().describe('Review criteria.'),
         interfaceContract: z.string().optional().describe('Expected contract to verify against.'),
-        effort: z.enum(['auto', 'low', 'medium', 'high']).optional().describe('Reasoning effort (default high).'),
+        effort: effortSchema.describe('Requested reasoning effort when preferences are set to Auto.'),
         model: z.string().optional().describe('Explicit model override.'),
         waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (capped at 45).'),
       },
@@ -1278,7 +1402,6 @@ export function createCodexBridgeServer({
           scopeKey: args.scopeKey || 'code-review',
           isolated: false,
           sandbox: 'read-only',
-          effort: args.effort || 'high',
         },
         { mode: 'review' },
       );
@@ -1298,6 +1421,10 @@ export function createCodexBridgeServer({
   // Shared control handler used by both `codex_manage` and `app_control`
   async function handleControlAction({ action, jobId, scopeKey, cwd, worktreePath }) {
     if (action === 'status') {
+      const [modelsInfo, quota] = await Promise.all([refreshAvailableModels(), refreshQuota()]);
+      const config = stateStore.getConfig();
+      const selected = config.selectedModel || modelsInfo.defaultModel;
+      const supportedEfforts = modelsInfo.available.find((model) => model.id === selected)?.supportedEfforts;
       const circuit = stateStore.getCircuitState();
       const activeJobs = stateStore.getActiveJobs().map((j) => ({
         jobId: j.jobId,
@@ -1306,11 +1433,13 @@ export function createCodexBridgeServer({
         phase: j.phase,
         worktreePath: j.worktreePath || null,
         worktreeStatus: j.worktreeStatus || null,
+        ...runArtifacts(j),
       }));
       return {
         ok: true,
         driver: driverManager.getActiveDriverName(),
         circuit,
+        quota: computeQuotaAdvisory({ quota, circuit, supportedEfforts, policy: normalizeQuotaPolicy(config.quotaPolicy) }),
         runningCount: getRunningJobsCount(),
         maxConcurrency: LOCAL_CONCURRENCY,
         activeJobs,
@@ -1318,6 +1447,7 @@ export function createCodexBridgeServer({
           jobId: w.jobId,
           scopeKey: w.scopeKey || w.jobId,
           worktreePath: w.worktreePath,
+          ...runArtifacts(w),
         })),
         threadsCount: stateStore.getThreads().length,
       };
@@ -1511,7 +1641,7 @@ export function createCodexBridgeServer({
       _meta: APP_ONLY_META,
     },
     async () => {
-      const [driverStatus, authStatus, modelsInfo, officialLimits] = await Promise.all([
+      const [driverStatus, authStatus, modelsInfo, quota] = await Promise.all([
         driverManager.getStatus().catch((err) => ({
           active: driverManager.getActiveDriverName(),
           status: 'unavailable',
@@ -1524,14 +1654,11 @@ export function createCodexBridgeServer({
           accountEmail: null,
         })),
         refreshAvailableModels({ force: false }),
-        driverManager.getRateLimits().catch(() => null),
+        refreshQuota(),
       ]);
 
-      if (officialLimits) {
-        lastOfficialRateLimits = officialLimits;
-      }
-
       const config = stateStore.getConfig();
+      const selected = config.selectedModel || modelsInfo.defaultModel || '';
       const circuit = stateStore.getCircuitState();
       const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
       const metrics = stateStore.readMetrics({ sinceMs: sevenDaysAgo });
@@ -1551,44 +1678,6 @@ export function createCodexBridgeServer({
         effectiveDriverStatus = 'error';
       }
 
-      const rateLimits = officialLimits || lastOfficialRateLimits;
-      const hasOfficial =
-        rateLimits &&
-        rateLimits.source === 'official' &&
-        (rateLimits.fiveHour?.usedPercent != null || rateLimits.weekly?.usedPercent != null);
-
-      const quota = hasOfficial
-        ? {
-            source: 'official',
-            fiveHour: {
-              usedPercent: rateLimits.fiveHour?.usedPercent ?? null,
-              resetsInSec: rateLimits.fiveHour?.resetsInSec ?? null,
-              calls: localQuota.fiveHour.calls,
-              tokens: localQuota.fiveHour.tokens,
-            },
-            weekly: {
-              usedPercent: rateLimits.weekly?.usedPercent ?? null,
-              resetsInSec: rateLimits.weekly?.resetsInSec ?? null,
-              calls: localQuota.weekly.calls,
-              tokens: localQuota.weekly.tokens,
-            },
-          }
-        : {
-            source: 'local',
-            fiveHour: {
-              usedPercent: null,
-              resetsInSec: null,
-              calls: localQuota.fiveHour.calls,
-              tokens: localQuota.fiveHour.tokens,
-            },
-            weekly: {
-              usedPercent: null,
-              resetsInSec: null,
-              calls: localQuota.weekly.calls,
-              tokens: localQuota.weekly.tokens,
-            },
-          };
-
       // Merge in-memory and persisted active jobs (only running or uncollected)
       const activeJobMap = new Map();
       for (const persisted of stateStore.getActiveJobs()) {
@@ -1606,8 +1695,7 @@ export function createCodexBridgeServer({
                 ? Math.max(0, Math.round((Date.now() - startedMs) / 1000))
                 : Number(persisted.elapsedSec) || 0,
             worktreePath: persisted.worktreePath || null,
-            logUri: persisted.logUri || (persisted.logPath ? toFileUri(persisted.logPath) : null),
-            diffUri: persisted.diffUri || (persisted.diffPath ? toFileUri(persisted.diffPath) : null),
+            ...runArtifacts(persisted),
           });
         }
       }
@@ -1621,8 +1709,7 @@ export function createCodexBridgeServer({
             liveActivity: memJob.liveActivity,
             elapsedSec: formatElapsedSec(memJob),
             worktreePath: memJob.worktreePath || null,
-            logUri: memJob.logUri,
-            diffUri: memJob.diffUri,
+            ...runArtifacts(memJob),
           });
         }
       }
@@ -1641,8 +1728,7 @@ export function createCodexBridgeServer({
           filesChanged: typeof w.filesChanged === 'number' ? w.filesChanged : null,
           insertions: w.insertions ?? null,
           deletions: w.deletions ?? null,
-          logUri: w.logUri || (w.logPath ? toFileUri(w.logPath) : null),
-          diffUri: w.diffUri || (w.diffPath ? toFileUri(w.diffPath) : null),
+          ...runArtifacts(w),
         }));
 
       const threads = stateStore.getThreads().map((t) => ({
@@ -1673,8 +1759,7 @@ export function createCodexBridgeServer({
               : typeof m.timestamp === 'number'
                 ? m.timestamp
                 : Date.parse(m.isoTime || '') || Date.now(),
-          logUri: m.logUri || (m.logPath ? toFileUri(m.logPath) : null),
-          diffUri: m.diffUri || (m.diffPath ? toFileUri(m.diffPath) : null),
+          ...runArtifacts(m),
         }));
 
       if (authStatus.signedIn) {
@@ -1699,10 +1784,16 @@ export function createCodexBridgeServer({
         },
         models: {
           available: modelsInfo.available || [],
-          selected: config.selectedModel || modelsInfo.defaultModel || '',
+          selected,
           effort: config.defaultEffort || DEFAULT_EFFORT,
+          supportedEfforts: modelsInfo.available.find((model) => model.id === selected)?.supportedEfforts ?? [],
         },
-        quota,
+        quota: {
+          source: quota.source,
+          fiveHour: { ...quota.fiveHour, ...localQuota.fiveHour },
+          weekly: { ...quota.weekly, ...localQuota.weekly },
+          policy: normalizeQuotaPolicy(config.quotaPolicy),
+        },
         cache,
         activeJobs: [...activeJobMap.values()],
         pendingWorktrees,
@@ -1719,11 +1810,19 @@ export function createCodexBridgeServer({
     'app_set_preferences',
     {
       title: 'Set Codex Preferences',
-      description: 'App-only immediate persistence for selectedModel and/or defaultEffort.',
+      description: 'App-only immediate persistence for the selected model, default effort, and quota policy.',
       inputSchema: {
         selectedModel: z.string().nullable().optional(),
-        defaultEffort: z.enum(['auto', 'low', 'medium', 'high']).optional(),
-        effort: z.enum(['auto', 'low', 'medium', 'high']).optional(),
+        defaultEffort: effortSchema,
+        effort: effortSchema,
+        quotaPolicy: z.object({
+          codexLowQuotaPct: z.number().optional(),
+          codexCriticalQuotaPct: z.number().optional(),
+          codexFallbackModel: z.string().nullable().optional(),
+          codexFallbackEffort: effortSchema,
+          agyLowQuotaPct: z.number().optional(),
+          agyFallbackSubagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+        }).optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -1735,6 +1834,9 @@ export function createCodexBridgeServer({
       const nextEffort = args.defaultEffort ?? args.effort;
       if (nextEffort !== undefined) {
         patch.defaultEffort = nextEffort;
+      }
+      if (args.quotaPolicy !== undefined) {
+        patch.quotaPolicy = args.quotaPolicy;
       }
       const updated = stateStore.updateConfig(patch);
       return makeToolResult({ ok: true, config: updated });

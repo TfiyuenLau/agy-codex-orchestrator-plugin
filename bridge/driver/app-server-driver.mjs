@@ -3,6 +3,7 @@ import {
   DriverUnavailableError,
   ProtocolIncompatibleError,
   RateLimitError,
+  describeEfforts,
   isRateLimitSignal,
   normalizeRateLimits,
   normalizeUsage,
@@ -692,6 +693,8 @@ export class AppServerDriver {
           id,
           label: m.displayName || id,
           isDefault: Boolean(m.isDefault),
+          defaultReasoningEffort: typeof m.defaultReasoningEffort === 'string' ? m.defaultReasoningEffort : null,
+          supportedEfforts: describeEfforts(m.supportedReasoningEfforts),
         });
       }
       cursor = res?.nextCursor || null;

@@ -11,6 +11,29 @@ function truncateText(text, maxLen) {
   return `${str.slice(0, maxLen - 3)}...`;
 }
 
+function timelineEvent(event) {
+  if (/output[_.\/-]?delta/i.test(event?.type ?? '')) return '';
+  const item = event?.item ?? event?.params?.item ?? event;
+  switch (item?.type) {
+    case 'command_execution':
+    case 'commandExecution':
+      return item.command ? `Command: ${item.command}` : 'Ran a command';
+    case 'file_change':
+    case 'fileChange': {
+      const files = item.changes?.map((change) => change.path).filter(Boolean);
+      return files?.length ? `Edited ${files.join(', ')}` : 'Edited files';
+    }
+    case 'verify_result':
+      return `Verification ${item.skipped ? 'skipped' : item.passed ? 'passed' : 'failed'}${item.command ? `: ${item.command}` : ''}`;
+    case 'no_op_nudge':
+      return 'Retried after the initial turn made no changes';
+    case 'error':
+      return `Error: ${item.message ?? item.error?.message ?? item.params?.message ?? item.params?.error?.message ?? 'Unknown error'}`;
+    default:
+      return '';
+  }
+}
+
 /**
  * Offloads full raw execution event logs and unified diffs to `$PLUGIN_DATA/runs/`.
  *
@@ -22,8 +45,11 @@ export function createLogOffloader(runsDir, jobId) {
   const safeId = sanitizeId(jobId);
   const logPath = path.join(runsDir, `${safeId}.log`);
   const diffPath = path.join(runsDir, `${safeId}.diff`);
+  const reportPath = path.join(runsDir, `${safeId}.md`);
   const logUri = toFileUri(logPath);
   const diffUri = toFileUri(diffPath);
+  const reportUri = toFileUri(reportPath);
+  const timeline = new Set();
 
   let closed = false;
 
@@ -40,10 +66,18 @@ export function createLogOffloader(runsDir, jobId) {
         ? event
         : JSON.stringify(event);
     fs.appendFileSync(logPath, `[${ts}] ${payload}\n`, 'utf8');
+    if (timeline.size < 80) {
+      const entry = truncateText(timelineEvent(event).replace(/\s+/g, ' ').trim(), 200);
+      if (entry) timeline.add(entry);
+    }
   }
 
   function writeDiff(diffText) {
     fs.writeFileSync(diffPath, diffText ? String(diffText) : '', 'utf8');
+  }
+
+  function writeReport(markdown) {
+    fs.writeFileSync(reportPath, markdown, 'utf8');
   }
 
   function close() {
@@ -55,10 +89,78 @@ export function createLogOffloader(runsDir, jobId) {
     diffPath,
     logUri,
     diffUri,
+    reportPath,
+    reportUri,
     appendEvent,
     writeDiff,
+    writeReport,
+    getTimeline: () => [...timeline],
     close,
   };
+}
+
+export function buildReadableRunReport({
+  jobId = '',
+  status = 'completed',
+  model = null,
+  effort = null,
+  elapsedSec = 0,
+  usage = {},
+  hitRate = null,
+  objective = '',
+  summary = '',
+  filesChanged = [],
+  diffStat = '',
+  verification = null,
+  timeline = [],
+  logPath = null,
+  diffPath = null,
+} = {}) {
+  const escape = (value) => String(value).replace(/[\\`*_\[\]<>|]/g, '\\$&');
+  const block = (value) => String(value).trim().split(/\r?\n/).map((line) => `    ${line}`).join('\n');
+  const result = verification?.skipped ? 'Skipped' : verification?.passed ? 'Passed' : 'Failed';
+  return [
+    '# Codex Run Report',
+    '',
+    '| Field | Value |',
+    '| --- | --- |',
+    `| Job | ${escape(jobId)} |`,
+    `| Status | ${escape(status)} |`,
+    `| Model | ${escape(model || 'CLI default')} |`,
+    `| Effort | ${escape(effort || 'CLI default')} |`,
+    `| Duration | ${elapsedSec} s |`,
+    `| Input tokens | ${usage.inputTokens ?? 0} |`,
+    `| Cached input tokens | ${usage.cachedInputTokens ?? 0} |`,
+    `| Output tokens | ${usage.outputTokens ?? 0} |`,
+    `| Cache hit | ${hitRate == null ? 'Unavailable' : `${(hitRate * 100).toFixed(1)}%`} |`,
+    '',
+    '## Objective & Summary',
+    '',
+    objective || 'No objective provided.',
+    '',
+    summary || 'No summary available.',
+    '',
+    '## Files Changed & Diff Stat',
+    '',
+    ...(filesChanged.length ? filesChanged.map((file) => `- ${escape(file)}`) : ['No files changed.']),
+    ...(diffStat ? ['', block(diffStat)] : []),
+    '',
+    '## Verification',
+    '',
+    verification ? `**${result}**${verification.exitCode == null ? '' : ` (exit ${verification.exitCode})`}` : 'No verification result.',
+    ...(verification?.command ? ['', block(verification.command)] : []),
+    ...(verification?.output?.trim() ? ['', block(truncateText(verification.output.trim(), 2000))] : []),
+    '',
+    '## Execution Timeline',
+    '',
+    ...(timeline.length ? timeline.map((entry) => `- ${escape(entry)}`) : ['No timeline events recorded.']),
+    '',
+    '## Raw Log & Diff',
+    '',
+    `- Log: ${logPath ? escape(logPath) : 'Unavailable'}`,
+    `- Diff: ${diffPath ? escape(diffPath) : 'Unavailable'}`,
+    '',
+  ].join('\n');
 }
 
 /**
@@ -156,6 +258,12 @@ export function formatHeartbeat({
  *   escalation?: string | null,
  *   logPath?: string | null,
  *   diffPath?: string | null,
+ *   logUri?: string | null,
+ *   diffUri?: string | null,
+ *   reportPath?: string | null,
+ *   reportUri?: string | null,
+ *   quotaPressure?: 'normal' | 'low' | 'critical' | null,
+ *   quotaAdvisory?: string | null,
  *   worktreePath?: string | null,
  *   mode?: 'execute' | 'review',
  *   maxChars?: number,
@@ -174,6 +282,12 @@ export function buildExecutionReceipt({
   escalation = null,
   logPath = null,
   diffPath = null,
+  logUri = null,
+  diffUri = null,
+  reportPath = null,
+  reportUri = null,
+  quotaPressure = null,
+  quotaAdvisory = null,
   worktreePath = null,
   mode = 'execute',
   maxChars = 3500,
@@ -227,6 +341,13 @@ export function buildExecutionReceipt({
     escalation: escalation ?? null,
     logPath: logPath ?? null,
     diffPath: diffPath ?? null,
+    ...(logUri ? { logUri } : {}),
+    ...(diffUri ? { diffUri } : {}),
+    ...(reportPath ? { reportPath } : {}),
+    ...(reportUri ? { reportUri } : {}),
+    ...(quotaPressure === 'low' || quotaPressure === 'critical'
+      ? { quotaPressure, quotaAdvisory: truncateText(quotaAdvisory, 200) }
+      : {}),
     worktreePath: worktreePath ?? null,
     truncated: false,
   };
@@ -301,8 +422,21 @@ export function buildExecutionReceipt({
     receipt.worktreePath = null;
   }
   if (!fits()) {
+    delete receipt.logUri;
+    delete receipt.diffUri;
+  }
+  if (!fits()) {
+    delete receipt.reportPath;
+  }
+  if (!fits()) {
+    delete receipt.reportUri;
+  }
+  if (!fits()) {
     receipt.jobId = '';
     receipt.status = '';
+  }
+  if (!fits() && receipt.quotaAdvisory) {
+    receipt.quotaAdvisory = '';
   }
 
   return receipt;

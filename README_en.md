@@ -4,11 +4,11 @@
 
 # codex-orchestrator
 
-**Standalone `/codex` Heterogeneous 1-Hop Orchestration Mode for Antigravity (v5.0)**
+**Standalone `/codex` Heterogeneous 1-Hop Orchestration Mode for Antigravity**
 
 Pair a single **Antigravity Master model** (Gemini AI Pro) with **offline Codex CLI workers** (ChatGPT Plus via official `@openai/codex`) and **native Gemini subagents** — zero always-on rules, zero HTTP ports, zero background daemons.
 
-[![Version](https://img.shields.io/badge/version-5.0.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.0.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#installation--lifecycle-management)
 [![Tests](https://img.shields.io/badge/tests-57%20passing-16a34a?style=flat-square)](#development-build--testing)
@@ -51,14 +51,14 @@ If you subscribe to both **Gemini AI Pro** (Antigravity) and **ChatGPT Plus** (C
 - **Heterogeneous 1-Hop Star Orchestration**
   - **Master (Gemini AI Pro)**: Clarification, adaptive planning, hotspot boundary files, diff review, and safe merging.
   - **Offline Execution & Cross-Review (Codex CLI / Sol 6.2)**: Multi-file backend logic, algorithms, mechanical refactors, offline test healing, and high-effort read-only cross-review (`codex_review`).
-  - **Native Gemini Subagents**: Fast read-only codebase research (`repo-researcher`, Flash) and frontend/UI/CSS implementation (`define_subagent` with write tools, Neon).
+  - **Native Gemini Subagents**: Fast read-only codebase research (`repo-researcher`, Flash) and frontend/UI/CSS implementation (`define_subagent` with write tools, Neon / Flash), with user-configurable low-quota thresholds (`Low / Crit %`) and fallback subagent models for both Codex and AGY right inside the side-pane `QUOTA -> Policy` drawer (while the Master model remains selected directly in AGY).
 - **Sol 6.2 Guardrails & Dual-End Prompt Caching**
   - Byte-identical anti-defensive prefix + Closed-World Task Contracts (paths and line ranges instead of pasting large source files).
   - `workspaceHash + scopeKey` thread reuse (automatic lossless rotation at 6 turns, 30 min idle, or model switch with `<= 10`-line handoff cards), routinely achieving **95%+** prompt cache hit rates on follow-up turns.
   - `no_op_refusal` auto-detection (at most 1 same-thread nudge), **2-round `ESCALATE_TO_MASTER` stop-loss**, and automatic 429 cooldown fallback to Gemini.
 - **Native Side-Pane Console (`aux_pane` · MCP App)**
   - Open **`codex-orchestrator`** directly from Antigravity's right side-pane `+ / Plugins` menu (self-contained SEP-1865 single-file HTML, compliant with `default-src 'none'` CSP and live light/dark host theming).
-  - One-click ChatGPT OAuth / Device Code sign-in, instant model & reasoning effort persistence, 5h/weekly quota & cache sparkline telemetry, live shimmer activity, native `fileView` `[Diff]`/`[Log]` links via `com.google.antigravity/toggle-aux-pane`, and a collapsible lifecycle drawer with copyable update/uninstall commands.
+  - One-click ChatGPT OAuth / Device Code sign-in, dynamic model-probed reasoning effort selector (`Auto` lets the Master choose per task, or pin `Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`), remaining-percentage 5h/weekly quota bars (`100% -> 80%`), hover tooltips across controls, readable Markdown run reports (`RECENT` -> `.md`) & native `fileView` `[Diff]` links, and a collapsible lifecycle drawer.
 - **Cross-Platform, Zero-Port Lifecycle Manager**
   - Pure ESM Node.js (`>= 20`) with zero native C++ addons, zero listening HTTP ports, and zero background daemons across **Windows, WSL, Linux, and macOS**.
   - Ships an interactive TUI menu (`npm run plugin`) plus non-interactive CLI commands for clean install, fast incremental updates, diagnostics, and safe uninstall.
@@ -123,7 +123,7 @@ The interactive menu inspects your local environment (Node, Git, Codex CLI auth,
 ### 1. Sign In & Open the Side-Pane Console
 1. Open Antigravity's right side-pane **`+` / Plugins** menu and select **`codex-orchestrator`**.
 2. If the status bar shows `Auth Required`, click **`Sign in with ChatGPT`** to complete the official OAuth2 PKCE flow (or device code in headless environments; terminal `codex login` works too).
-3. Choose your preferred Codex model (e.g., `gpt-6.2-sol`) and default reasoning effort (`Auto` / `Low` / `Med` / `High`); preferences persist immediately to `$PLUGIN_DATA/config.json`.
+3. Choose your preferred Codex model (e.g., `gpt-6.2-sol`) and reasoning effort: default **`Auto`** lets the Master choose effort per task based on complexity and remaining quota, or pin any tier supported by the selected model (`Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`); preferences persist immediately to `$PLUGIN_DATA/config.json`.
 
 ### 2. Activate `/codex` in a Single-Model Conversation
 1. Open a **single-model** conversation (e.g., Gemini Neon / Carbon / Claude Opus — never inside native Orchestrator or an active `/swarm` session).
@@ -229,10 +229,10 @@ codex-orchestrator/
 ├── scripts/
 │   ├── manage.mjs                     # Cross-platform zero-dep TUI & CLI lifecycle manager
 │   ├── install.ps1 / install.sh       # PowerShell / POSIX wrappers
-├── skills/codex/SKILL.md              # On-demand v5.0 orchestration SOP (zero rules/)
+├── skills/codex/SKILL.md              # On-demand orchestration SOP (zero rules/)
 ├── agents/                            # Static Gemini subagent templates (repo-researcher / frontend-ui)
 ├── bridge/                            # Pure ESM Node.js >=20 MCP server, drivers, hooks & UI
-└── docs/                              # v4.1 -> v5.0 blueprints & native AGY analyses
+└── docs/                              # Architecture blueprints & native AGY analyses
 ```
 
 <details>
@@ -240,8 +240,8 @@ codex-orchestrator/
 
 | Document | Description |
 | :--- | :--- |
-| [`docs/codex_orchestrator_blueprint.md`](docs/codex_orchestrator_blueprint.md) | Core v4.1 engineering blueprint: third-mode positioning, 9 locked decisions, hooks isolation, and dual-driver spec |
-| [`docs/00-architecture-synthesis-and-transplant-plan.md`](docs/00-architecture-synthesis-and-transplant-plan.md) | Top-level v4.1 -> v5.0 synthesis and Orchestrator / `/swarm` transplant matrix |
+| [`docs/codex_orchestrator_blueprint.md`](docs/codex_orchestrator_blueprint.md) | Initial engineering blueprint: third-mode positioning, 9 locked decisions, hooks isolation, and dual-driver spec |
+| [`docs/00-architecture-synthesis-and-transplant-plan.md`](docs/00-architecture-synthesis-and-transplant-plan.md) | Top-level architecture synthesis and Orchestrator / `/swarm` transplant matrix |
 | [`docs/01-agy-swarm-analysis.md`](docs/01-agy-swarm-analysis.md) | Analysis of native `/swarm` protocol, state machine, and `swarm_board` |
 | [`docs/02-agy-orchestrator-and-subagent-analysis.md`](docs/02-agy-orchestrator-and-subagent-analysis.md) | Analysis of native Orchestrator planning, subagent reactive wakeup, and hook gating |
 | [`docs/03-agy-ui-and-subagent-ux-analysis.md`](docs/03-agy-ui-and-subagent-ux-analysis.md) | Sidecar vs. MCP App trade-offs, 5-layer observability, and side-pane UI refinements |

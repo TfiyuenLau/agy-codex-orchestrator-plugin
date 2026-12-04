@@ -19,6 +19,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const MANAGE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'manage.mjs');
+const skipPackageInstall = process.env.CODEX_TEST_OFFLINE === '1' && 'Requires installing packages';
 
 function runManageCli(args, envOverrides = {}) {
   const res = spawnSync(process.execPath, [MANAGE_SCRIPT, ...args], {
@@ -48,7 +49,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it('install --mode=copy stages only runtime files, installs prod node_modules, writes .install-meta.json, and validates with agy', () => {
+  it('install --mode=copy stages only runtime files, installs prod node_modules, writes .install-meta.json, and validates with agy', { skip: skipPackageInstall }, () => {
     const targetDir = path.join(tmpRoot, 'copy-install', 'codex-orchestrator');
     const pluginsJson = path.join(tmpRoot, 'copy-install', 'plugins.json');
 
@@ -132,7 +133,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     assert.equal(st.parsed?.depsUpToDate, true);
   });
 
-  it('fast incremental update syncs modified runtime file, prunes stale files, and skips npm ci when lockHash matches', async () => {
+  it('fast incremental update syncs modified runtime file, prunes stale files, and skips npm ci when lockHash matches', { skip: skipPackageInstall }, async () => {
     // Create a lightweight cloned source repo in tmp so we can mutate a runtime file safely
     const mockSource = path.join(tmpRoot, 'mock-source');
     const targetDir = path.join(tmpRoot, 'update-target', 'codex-orchestrator');
@@ -221,7 +222,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     const fakeDataDir = path.join(tmpRoot, 'uninstall-test', 'plugin-data');
 
     fs.mkdirSync(targetDir, { recursive: true });
-    fs.writeFileSync(path.join(targetDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '5.0.0' }));
+    fs.writeFileSync(path.join(targetDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '1.0.0' }));
     fs.mkdirSync(fakeDataDir, { recursive: true });
     fs.writeFileSync(path.join(fakeDataDir, 'config.json'), JSON.stringify({ selectedModel: 'gpt-6.2-sol' }));
 
@@ -243,7 +244,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
 
     // 2. Uninstall with --purge-data removes both installed dir and data dir
     fs.mkdirSync(targetDir, { recursive: true });
-    fs.writeFileSync(path.join(targetDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '5.0.0' }));
+    fs.writeFileSync(path.join(targetDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '1.0.0' }));
 
     const un2 = runManageCli([
       'uninstall',

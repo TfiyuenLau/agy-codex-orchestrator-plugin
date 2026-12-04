@@ -3,6 +3,7 @@ import {
   DriverUnavailableError,
   RateLimitError,
   buildEnvWithExtraPath,
+  describeEfforts,
   isRateLimitSignal,
   normalizeRateLimits,
   normalizeUsage,
@@ -333,7 +334,10 @@ export class ExecJsonDriver {
   async listModels() {
     const defaultModel = readConfiguredDefaultModel(this.env);
     return {
-      available: defaultModel ? [{ id: defaultModel, label: defaultModel, isDefault: true }] : [],
+      available: defaultModel ? [{
+        id: defaultModel, label: defaultModel, isDefault: true,
+        defaultReasoningEffort: null, supportedEfforts: describeEfforts(),
+      }] : [],
       defaultModel,
     };
   }

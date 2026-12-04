@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -17,6 +17,7 @@ import {
   UI_MIME_TYPE,
 } from '../server.mjs';
 import { RateLimitError } from '../driver/interface.mjs';
+import { DEFAULT_QUOTA_POLICY } from '../state-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,7 +40,11 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
     transport = new StdioClientTransport({
       command: process.execPath,
       args: [SERVER_PATH, `--data-dir=${dataDir}`],
-      env: { ...process.env, PLUGIN_DATA: dataDir },
+      env: {
+        ...process.env, PLUGIN_DATA: dataDir,
+        CODEX_CLI_PATH: path.join(tmpDir, 'unavailable-codex'),
+        CODEX_HOME: path.join(tmpDir, 'codex-config'),
+      },
       stderr: 'pipe',
     });
 
@@ -54,6 +59,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
   });
 
   it('maintains pure JSON-RPC stdout and exposes exact 5 model tools + codex_ui_open + 4 app_* tools', async () => {
+    assert.equal(client.getServerVersion()?.version, '1.0.0');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
@@ -127,6 +133,8 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
     assert.ok(Array.isArray(state.pendingWorktrees));
     assert.ok(Array.isArray(state.threads));
     assert.ok(Array.isArray(state.recentRuns));
+    assert.equal(state.quota.fiveHour.remainingPercent, null);
+    assert.equal(state.quota.weekly.remainingPercent, null);
     assert.equal(state.cache.dailySparkline.length, 7);
 
     // Verify plugin lifecycle metadata slice
@@ -151,15 +159,15 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
       fs.mkdirSync(srcDir, { recursive: true });
       fs.mkdirSync(copyDir, { recursive: true });
 
-      fs.writeFileSync(path.join(srcDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '5.0.0' }));
-      fs.writeFileSync(path.join(copyDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '5.0.0' }));
+      fs.writeFileSync(path.join(srcDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '1.0.0' }));
+      fs.writeFileSync(path.join(copyDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '1.0.0' }));
 
       // 1. Copy mode up-to-date (installedAt in the future relative to file mtime)
       fs.writeFileSync(
         path.join(copyDir, '.install-meta.json'),
         JSON.stringify({
           name: 'codex-orchestrator',
-          version: '5.0.0',
+          version: '1.0.0',
           mode: 'copy',
           sourceDir: srcDir,
           installedAt: new Date(Date.now() + 60_000).toISOString(),
@@ -174,7 +182,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
         path.join(copyDir, '.install-meta.json'),
         JSON.stringify({
           name: 'codex-orchestrator',
-          version: '5.0.0',
+          version: '1.0.0',
           mode: 'copy',
           sourceDir: srcDir,
           installedAt: new Date(Date.now() - 60_000).toISOString(),
@@ -184,12 +192,12 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
       assert.equal(staleMtime.updateAvailable, true);
 
       // 3. Copy mode with version bump -> updateAvailable: true even with future installedAt
-      fs.writeFileSync(path.join(srcDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '5.1.0' }));
+      fs.writeFileSync(path.join(srcDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '1.1.0' }));
       fs.writeFileSync(
         path.join(copyDir, '.install-meta.json'),
         JSON.stringify({
           name: 'codex-orchestrator',
-          version: '5.0.0',
+          version: '1.0.0',
           mode: 'copy',
           sourceDir: srcDir,
           installedAt: new Date(Date.now() + 60_000).toISOString(),
@@ -219,6 +227,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
   let bridge;
   let client;
   let turnBehavior;
+  let usedQuota;
 
   before(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-mcp-e2e-'));
@@ -237,7 +246,9 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
       'utf8',
     );
     git(['add', '.'], repoDir);
-    git(['commit', '-m', 'init'], repoDir);
+    const tree = git(['write-tree'], repoDir).trim();
+    const initialHead = git(['-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'init'], repoDir).trim();
+    git(['update-ref', 'HEAD', initialHead], repoDir);
 
     turnBehavior = async () => ({
       threadId: 'thr_default',
@@ -249,18 +260,30 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
       driverUsed: 'app-server',
     });
 
+    usedQuota = 25;
+    const supportedEfforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+      .map((id) => ({ id, label: id, description: '' }));
     const mockDriver = {
       getActiveDriverName: () => 'app-server',
       getStatus: async () => ({ active: 'app-server', status: 'ready', version: '0.173.0', lastError: null }),
       getAuthStatus: async () => ({ signedIn: true, mode: 'chatgpt', accountEmail: 'dev@example.com' }),
       startLogin: async () => ({ started: false, alreadySignedIn: true, authUrl: null, deviceCode: null, message: 'Signed in' }),
       listModels: async () => ({
-        available: [{ id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', isDefault: true }],
+        available: [
+          {
+            id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', isDefault: true,
+            defaultReasoningEffort: 'high', supportedEfforts,
+          },
+          {
+            id: 'gpt-6-luna', label: 'GPT-6 Luna', isDefault: false,
+            defaultReasoningEffort: 'medium', supportedEfforts: supportedEfforts.slice(0, 2),
+          },
+        ],
         defaultModel: 'gpt-6.2-sol',
       }),
       getRateLimits: async () => ({
         source: 'official',
-        fiveHour: { usedPercent: 25, resetsInSec: 3600 },
+        fiveHour: { usedPercent: usedQuota, resetsInSec: 3600 },
         weekly: { usedPercent: 10, resetsInSec: 86400 },
       }),
       runTurn: async (params) => turnBehavior(params),
@@ -273,6 +296,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
       driverManager: mockDriver,
       env: { ...process.env, CODEX_COOLDOWN_SEC: '600', CODEX_TASK_MAX_ROUNDS: '2' },
     });
+    bridge.stateStore.updateConfig({ defaultEffort: 'auto' });
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await bridge.server.connect(serverTransport);
@@ -323,10 +347,12 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     const jobId = disp.structuredContent.jobId;
     assert.ok(jobId);
     assert.ok(disp.structuredContent.worktreePath);
+    const active = (await client.callTool({ name: 'app_get_state', arguments: {} })).structuredContent.activeJobs;
+    assert.equal(active.find((job) => job.jobId === jobId)?.reportUri, disp.structuredContent.reportUri);
 
     const coll = await client.callTool({
       name: 'codex_collect',
-      arguments: { jobId, waitSec: 15 },
+      arguments: { jobId },
     });
     const receipt = coll.structuredContent;
     assert.equal(receipt.status, 'succeeded');
@@ -335,15 +361,24 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.ok(JSON.stringify(receipt).length <= 3500);
     assert.ok(fs.existsSync(receipt.logPath));
     assert.ok(fs.existsSync(receipt.diffPath));
+    assert.equal(receipt.reportUri, pathToFileURL(receipt.reportPath).href);
+    assert.match(fs.readFileSync(receipt.reportPath, 'utf8'), /Add mul\(a, b\) export/);
+    assert.equal(receipt.quotaPressure, undefined);
+    assert.equal(bridge.stateStore.getActiveJobs().find((job) => job.jobId === jobId)?.reportPath, receipt.reportPath);
+    assert.equal(bridge.stateStore.readMetrics().find((metric) => metric.jobId === jobId)?.reportUri, receipt.reportUri);
 
     // Before merge: main repo should still not have mul(), and app_get_state shows pending worktree
     assert.equal(fs.readFileSync(path.join(repoDir, 'math.mjs'), 'utf8').includes('mul'), false);
     const stateBefore = (await client.callTool({ name: 'app_get_state', arguments: {} })).structuredContent;
-    assert.equal(stateBefore.pendingWorktrees.some((w) => w.jobId === jobId), true);
+    assert.equal(stateBefore.pendingWorktrees.find((w) => w.jobId === jobId)?.reportUri, receipt.reportUri);
     assert.equal(stateBefore.threads.some((t) => t.scopeKey === 'math-ops'), true);
-    assert.equal(stateBefore.recentRuns.some((r) => r.jobId === jobId), true);
+    assert.equal(stateBefore.recentRuns.find((r) => r.jobId === jobId)?.reportUri, receipt.reportUri);
     assert.equal(stateBefore.quota.source, 'official');
     assert.equal(stateBefore.quota.fiveHour.usedPercent, 25);
+    assert.equal(stateBefore.quota.fiveHour.remainingPercent, 75);
+    assert.equal(stateBefore.quota.weekly.remainingPercent, 90);
+    assert.deepEqual(stateBefore.models.supportedEfforts.map((effort) => effort.id),
+      ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 
     // Merge worktree back into main repo
     const merged = await client.callTool({
@@ -422,6 +457,10 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     });
     assert.equal(rlRes.structuredContent.status, 'rate_limited');
     assert.equal(rlRes.structuredContent.escalation, 'ESCALATE_TO_MASTER');
+    assert.equal(rlRes.structuredContent.quotaPressure, 'critical');
+    const status = await client.callTool({ name: 'codex_manage', arguments: { action: 'status' } });
+    assert.equal(status.structuredContent.quota.pressure, 'critical');
+    assert.match(status.structuredContent.quota.advisory, /cooldown/);
 
     const blockedDisp = await client.callTool({
       name: 'codex_dispatch',
@@ -435,5 +474,107 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     });
     assert.equal(clearRes.structuredContent.ok, true);
     assert.equal(clearRes.structuredContent.circuit.status, 'ready');
+  });
+
+  it('honors model efforts and pins, and lowers Auto effort when quota is low', async () => {
+    let effortUsed;
+    turnBehavior = async ({ effort }) => {
+      effortUsed = effort;
+      return { threadId: 'thr_effort', assistantText: 'Finished.' };
+    };
+    const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).structuredContent;
+    const review = (effort) => call('codex_review', { cwd: repoDir, effort });
+    const setEffort = (defaultEffort) => call('app_set_preferences', { defaultEffort });
+
+    await review(' XHigh ');
+    assert.equal(effortUsed, 'xhigh');
+    await review('unknown_effort');
+    assert.equal(effortUsed, 'high');
+    assert.equal((await setEffort('max')).config.defaultEffort, 'max');
+    await review('ultra');
+    assert.equal(effortUsed, 'max');
+    await setEffort('missing');
+    await review('xhigh');
+    assert.equal(effortUsed, 'high');
+
+    await setEffort('auto');
+    usedQuota = 75;
+    const reviewReceipt = await review();
+    assert.equal(effortUsed, 'medium');
+    assert.equal(reviewReceipt.quotaPressure, 'low');
+    assert.match(reviewReceipt.quotaAdvisory, /25\.0%/);
+    const { quota } = await call('codex_manage', { action: 'status' });
+    assert.deepEqual(quota, {
+      source: 'official',
+      fiveHourRemainingPct: 25,
+      weeklyRemainingPct: 90,
+      fiveHourResetsInSec: 3600,
+      weeklyResetsInSec: 86400,
+      pressure: 'low',
+      recommendedMaxEffort: 'medium',
+      advisory: reviewReceipt.quotaAdvisory,
+      policy: DEFAULT_QUOTA_POLICY,
+    });
+
+    usedQuota = 90;
+    const job = await call('codex_dispatch', { scopeKey: 'quota-execute', cwd: repoDir });
+    const collected = await call('codex_collect', { jobId: job.jobId });
+    assert.equal(effortUsed, 'low');
+    assert.equal(collected.quotaPressure, 'critical');
+    await review('ultra');
+    assert.equal(effortUsed, 'ultra');
+  });
+
+  it('persists a custom quota policy and routes Auto dispatches to the configured model under low quota', async () => {
+    const policy = {
+      codexLowQuotaPct: 40,
+      codexCriticalQuotaPct: 15,
+      codexFallbackModel: 'gpt-6-luna',
+      codexFallbackEffort: 'low',
+      agyLowQuotaPct: 30,
+      agyFallbackSubagentModel: 'flash_lite',
+    };
+    const calls = [];
+    turnBehavior = async ({ model, effort, threadId }) => {
+      calls.push({ model, effort, threadId });
+      return { threadId: threadId || `thread_${model}`, assistantText: 'Finished.' };
+    };
+    const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).structuredContent;
+    const dispatch = async (args = {}) => {
+      const { jobId } = await call('codex_dispatch', { scopeKey: 'quota-policy', cwd: repoDir, effort: 'auto', ...args });
+      return call('codex_collect', { jobId });
+    };
+    const prefs = await call('app_set_preferences', { quotaPolicy: policy });
+    assert.deepEqual(prefs.config.quotaPolicy, policy);
+
+    usedQuota = 25;
+    const original = await dispatch();
+    assert.equal(original.threadId, 'thread_gpt-6.2-sol');
+    assert.deepEqual(calls.at(-1), { model: 'gpt-6.2-sol', effort: 'medium', threadId: null });
+
+    usedQuota = 65;
+    const state = await call('app_get_state');
+    assert.equal(state.quota.fiveHour.remainingPercent, 35);
+    assert.deepEqual(state.quota.policy, policy);
+    assert.equal(state.models.selected, 'gpt-6.2-sol');
+    const status = await call('codex_manage', { action: 'status' });
+    assert.equal(status.quota.pressure, 'low');
+    assert.deepEqual(status.quota.policy, policy);
+    assert.match(status.quota.advisory, /gpt-6-luna/);
+
+    const routed = await dispatch();
+    assert.deepEqual(calls.at(-1), { model: 'gpt-6-luna', effort: 'low', threadId: null });
+    assert.equal(routed.quotaPressure, 'low');
+    assert.match(routed.quotaAdvisory, /gpt-6-luna/);
+
+    await dispatch({ model: 'gpt-6.2-sol' });
+    assert.equal(calls.at(-1).model, 'gpt-6.2-sol');
+
+    await call('app_set_preferences', { quotaPolicy: { codexFallbackEffort: 'medium' } });
+    usedQuota = 85;
+    const critical = await dispatch();
+    assert.equal(critical.quotaPressure, 'critical');
+    assert.equal(calls.at(-1).model, 'gpt-6.2-sol');
+    assert.equal(calls.at(-1).effort, 'medium');
   });
 });

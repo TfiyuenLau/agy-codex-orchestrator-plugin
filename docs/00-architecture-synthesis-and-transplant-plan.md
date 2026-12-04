@@ -1,4 +1,4 @@
-# `/codex` v4.1 → v5.0 架构综合蓝图与移植演进方案
+# `/codex` 异构架构综合蓝图与移植演进方案
 
 > [!NOTE]
 > 本文档是对本项目四份专项分析报告的顶层综合与演进收敛，严格对照 [`codex_orchestrator_blueprint.md`](file:///D:/Project/agy-codex-orchestrator-plugin/codex_orchestrator_blueprint.md)（v4.1 基线）与 [`plugin.json`](file:///D:/Project/agy-codex-orchestrator-plugin/plugin.json) 撰写：
@@ -9,11 +9,11 @@
 
 ---
 
-## 1. 演进总览：从 v4.1 双核模式走向 v5.0 异构单跳编排平面
+## 1. 演进总览：从初版双核蓝图走向异构单跳编排平面
 
 在 v4.1 蓝图中，`/codex` 已确立与 Antigravity（AGY）原生 **Orchestrator**、原生 **`/swarm`** 并列的**第三独立工作模式**：平时 **0 常驻 Rules Token**，通过 `hooks.json` 物理隔离，仅在单模型主控下输入 `/codex` 解锁。然而 v4.1 将前端 UI、跨目录只读调研与后端开发以外的工作几乎全部压在主控单模型自身串行处理，尚未释放 AGY 原生子代理体系与 MCP App 实时可观测能力的全部潜力。
 
-**v5.0 架构升级目标**是在**绝不破坏“1-Hop 低损耗边界、零常驻 Rules、零端口零后台守护”三大基石**的前提下，完成三项核心跃迁：
+**异构架构演进目标**是在**绝不破坏“1-Hop 低损耗边界、零常驻 Rules、零端口零后台守护”三大基石**的前提下，完成三项核心跃迁：
 
 1. **编排器基因吸收（Orchestrator + `/swarm` 精准移植）**：吸收原生 Orchestrator 的“自适应规划深度 + `"Re-plan if:"` + 失败 2 次回退”与 `/swarm` 的“协调者不做重活 + 自包含契约 + Author/Verifier 写权分离 + 引用卸载 + 暖线程延续”，同时**坚决砍掉多方留言板、频道广播与常驻守护 Agent**。
 2. **异构子代理协同（Codex CLI + Gemini Native Subagents）**：主控以单一 1-Hop 星型拓扑统一调度 **Codex 离线执行族**（GPT Sol 6.2 · ChatGPT Plus 额度，重后端/算法/重构/离线单测/高危终审）与 **Gemini 原生子代理族**（Neon/Pro 前端 UI/交互 + Flash/Flash-Lite 只读调研 · Gemini AI Pro 额度）。
@@ -68,7 +68,7 @@ flowchart TB
 
 ### 2.1 采纳与工程化升级清单（Adopt & Harden）
 
-| 源系统 | 原生机制 | v5.0 `/codex` 移植形态 | 缓存 / 低耗 / 高可用收益 |
+| 源系统 | 原生机制 | `/codex` 异构移植形态 | 缓存 / 低耗 / 高可用收益 |
 | :--- | :--- | :--- | :--- |
 | **`/swarm`** | 协调者“不做重活”（只读、判、派，短回合保活） | **量化三向分工律**：Master 只管澄清、规划、`<40 LOC` 小改、热点边界文件、终审与合入；调研/UI 派 Gemini；`>=2` 文件/`>50 LOC`/后端/重构/单测派 Codex | 防止主控在海量读盘与长链试错中膨胀上下文 |
 | **Orchestrator** | 自适应规划深度（直答 / 快切 / 深度计划） | **`SKILL.md` 三档规划流**：问答与小改直办；中改简报即派；复杂跨端任务输出极简执行单（边界/分工/验收命令）待拍板 | 避免轻量任务被冗长文档拖慢，兼顾复杂任务边界对齐 |
@@ -82,7 +82,7 @@ flowchart TB
 
 ### 2.2 刻意舍弃与物理拦截清单（Intentional Omissions）
 
-| 舍弃/拦截对象 | 原生所属 | 为什么在 `/codex` v5.0 中必须裁剪 | 替代保障方案 |
+| 舍弃/拦截对象 | 原生所属 | 为什么在 `/codex` 异构架构中必须裁剪 | 替代保障方案 |
 | :--- | :--- | :--- | :--- |
 | **嵌套激活原生 Orchestrator** | Orchestrator | 原生 Orchestrator 已自带 Planner→Executor 内部切换；叠加 `/codex` 会导致双层调度套娃与思考档位/缓存前缀错乱 | `session-gate.mjs` 在 `PreInvocation` 检测 `modelName` 硬拦截 |
 | **嵌套激活 `/swarm` 与子代理二次派发 `codex_*`** | `/swarm` & Subagent | 会破坏 1-Hop 星型拓扑，引发跨 Worker 缓存失效、留言板串扰与 `scopeKey` 竞态 | `session-gate.mjs` 检测 `/swarm` 拒绝解锁；`pre-guard.mjs` 仅认 Master `conversationId`，物理阻断 Gemini 子代理调 `codex_*` |
@@ -95,7 +95,7 @@ flowchart TB
 
 ## 3. 异构子代理编排总结：Codex 离线家族 × Gemini 原生家族
 
-基于 [`04-heterogeneous-subagent-architecture.md`](file:///D:/Project/agy-codex-orchestrator-plugin/docs/04-heterogeneous-subagent-architecture.md) 与 [`02-agy-orchestrator-and-subagent-analysis.md`](file:///D:/Project/agy-codex-orchestrator-plugin/docs/02-agy-orchestrator-and-subagent-analysis.md)，v5.0 把所有子代理抽象为同构契约驱动的两大执行族，由单模型 Master 统一按“任务属性 × 沙箱边界 × 双订阅配额”路由：
+基于 [`04-heterogeneous-subagent-architecture.md`](file:///D:/Project/agy-codex-orchestrator-plugin/docs/04-heterogeneous-subagent-architecture.md) 与 [`02-agy-orchestrator-and-subagent-analysis.md`](file:///D:/Project/agy-codex-orchestrator-plugin/docs/02-agy-orchestrator-and-subagent-analysis.md)，异构单跳架构把所有子代理抽象为同构契约驱动的两大执行族，由单模型 Master 统一按“任务属性 × 沙箱边界 × 双订阅配额”路由：
 
 ### 3.1 统一路由与双家族特征对照
 
@@ -108,9 +108,9 @@ flowchart TB
 | **隔离与合入策略** | 直接操作主工作区（改动前可留底） | 只读或不重叠前端目录用 `workspace: "inherit"`；并发写冲突风险用 `"share"` / `"branch"` | 无冲突 `isolated=false`（`git stash create`）；并行/高危 `isolated=true`（`$PLUGIN_DATA/worktrees/<jobId>` + 先审后 `git apply --3way`） |
 | **回执与止损红线** | 直接汇报用户 | **契约约束回执 `<= 3.5KB`**；连续 2 次验证失败或触发 `replanIf` 立即停手回报 | **`summarizer.mjs` 硬截断 `<= 3.5KB`** + 全量落盘 `.log`；`no_op_refusal` 最多 1 次轻推 + **2 轮 `ESCALATE_TO_MASTER`** |
 
-### 3.2 统一 Closed-World 任务契约（v5.0 收敛规范）
+### 3.2 统一 Closed-World 任务契约（收敛规范）
 
-综合 `02` 与 `04`，v5.0 向下游（无论 Codex MCP 还是 Gemini Subagent）派单均采用统一的 11 字段契约结构：
+综合 `02` 与 `04`，向下游（无论 Codex MCP 还是 Gemini Subagent）派单均采用统一的 11 字段契约结构：
 
 ```text
 {
@@ -142,7 +142,7 @@ flowchart TB
 
 ## 4. 原生级 `"await subagent"` UX 与 MCP App（`aux_pane`）可观测路线图
 
-基于 [`03-agy-ui-and-subagent-ux-analysis.md`](file:///D:/Project/agy-codex-orchestrator-plugin/docs/03-agy-ui-and-subagent-ux-analysis.md) 对 AGY 运行时与 MCP Apps（SEP-1865）的源码核验，v5.0 明确区分**原生可直得能力**与**需混合原语弥补的封闭边界**，并给出可立即落地的侧栏与对话流升级路线。
+基于 [`03-agy-ui-and-subagent-ux-analysis.md`](file:///D:/Project/agy-codex-orchestrator-plugin/docs/03-agy-ui-and-subagent-ux-analysis.md) 对 AGY 运行时与 MCP Apps（SEP-1865）的源码核验，本文明确区分**原生可直得能力**与**需混合原语弥补的封闭边界**，并给出可立即落地的侧栏与对话流升级路线。
 
 ### 4.1 能力边界与五层混合可观测架构
 
@@ -154,7 +154,7 @@ flowchart TB
 | **L4：秒级内部动作流** | AGY `Overview > Subagents` | **MCP App `aux_pane`**（有 `Running` 任务时每 **3s** 调单次 `app_get_state`） | 从 `app-server` 事件流提取 `liveActivity`，用 `1900ms` 墙钟相位对齐的 `.animate-shimmer-text` 连续渲染（0 主模型 Token） |
 | **L5：原生文件直达** | 点击原生子代理对话 | 侧栏 `[Diff]` / `[Log]` / `Recent` 整行调用 **`com.google.antigravity/toggle-aux-pane`**（`fileView`） | 直接在右侧栏原生只读页签高亮打开 `.diff` 与 `.log`（不支持 `-32601` 时降级复制路径） |
 
-### 4.2 v4.1 → v4.1+ / v5.0 侧栏 UI 规范五项精炼升级
+### 4.2 侧栏 UI 规范五项精炼升级
 
 针对 v4.1 蓝图第 4 节，[`03-agy-ui-and-subagent-ux-analysis.md`](file:///D:/Project/agy-codex-orchestrator-plugin/docs/03-agy-ui-and-subagent-ux-analysis.md#L275-L359) 核验并补强了五项关键工程升级：
 
@@ -166,11 +166,11 @@ flowchart TB
 
 ---
 
-## 5. v4.1 → v5.0 蓝图演进实施清单（Evolution Checklist）
+## 5. 蓝图演进实施清单（Evolution Checklist）
 
-下表将四份分析报告的全部增量要求映射为面向 [`codex_orchestrator_blueprint.md`](file:///D:/Project/agy-codex-orchestrator-plugin/codex_orchestrator_blueprint.md) 与未来插件实现的具体变更清单：
+下表将四份分析报告的全部增量要求映射为面向 [`codex_orchestrator_blueprint.md`](file:///D:/Project/agy-codex-orchestrator-plugin/codex_orchestrator_blueprint.md) 与插件实现的具体变更清单：
 
-| 演进域 | 目标文件 / 构件 | v4.1 基线状态 | v5.0 必选升级动作 | 来源依据 |
+| 演进域 | 目标文件 / 构件 | 早期基线状态 | 目标必选升级动作 | 来源依据 |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. 插件清单** | `plugin.json` | 单核 + Codex 描述 | **已完成**：更新 `description` 覆盖异构离线 Codex CLI 与原生 Gemini Subagent 编排，保持 `"name": "codex-orchestrator"` | `04` §8 |
 | **2. 编排技能** | `skills/codex/SKILL.md` | Master 与 `codex_*` 二分路由；5 要素契约 | 1. 升级为**三向路由矩阵**（Master 直办 vs Gemini 原生子代理 vs Codex 离线执行）<br>2. 扩展统一 Closed-World 契约（合入 `family`、`replanIf`、`isolation`、`budget`、`receiptLimitChars: 3500`）<br>3. 增加**写集互斥校验**（`WriteSet` 不相交）与先后端后前端顺序合入律<br>4. 强制要求在 `codex_dispatch`/`codex_collect` 时并行调用 `update_focus` / `update_steps`；同域 Gemini 迭代走 `send_message` | `02` §4<br>`03` §2.3<br>`04` §3~7 |

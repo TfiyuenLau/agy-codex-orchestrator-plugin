@@ -2,6 +2,9 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import {
   createDriverManager,
@@ -68,7 +71,12 @@ describe('AppServerDriver (mock NDJSON JSON-RPC)', () => {
           id: msg.id,
           result: {
             data: [
-              { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', isDefault: true },
+              {
+                id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', isDefault: true,
+                defaultReasoningEffort: 'xhigh',
+                supportedReasoningEfforts: ['xhigh', 'max', 'ultra', 'minimal', 'none', 'custom']
+                  .map((reasoningEffort) => ({ reasoningEffort, description: `Description for ${reasoningEffort}` })),
+              },
               { id: 'gpt-5.4-codex', model: 'gpt-5.4-codex', displayName: 'GPT-5.4 Codex', isDefault: false },
             ],
             nextCursor: null,
@@ -155,6 +163,19 @@ describe('AppServerDriver (mock NDJSON JSON-RPC)', () => {
       const models = await driver.listModels();
       assert.equal(models.defaultModel, 'gpt-6.2-sol');
       assert.equal(models.available.length, 2);
+      assert.deepEqual(models.available[0], {
+        id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', isDefault: true, defaultReasoningEffort: 'xhigh',
+        supportedEfforts: [
+          { id: 'xhigh', label: 'XHigh', description: 'Description for xhigh' },
+          { id: 'max', label: 'Max', description: 'Description for max' },
+          { id: 'ultra', label: 'Ultra', description: 'Description for ultra' },
+          { id: 'minimal', label: 'Min', description: 'Description for minimal' },
+          { id: 'none', label: 'None', description: 'Description for none' },
+          { id: 'custom', label: 'Custom', description: 'Description for custom' },
+        ],
+      });
+      assert.equal(models.available[1].defaultReasoningEffort, null);
+      assert.deepEqual(models.available[1].supportedEfforts.map(({ label }) => label), ['Low', 'Med', 'High']);
 
       const auth = await driver.getAuthStatus();
       assert.deepEqual(auth, { signedIn: true, mode: 'chatgpt', accountEmail: 'dev@example.com' });
@@ -213,6 +234,17 @@ describe('AppServerDriver (mock NDJSON JSON-RPC)', () => {
 });
 
 describe('ExecJsonDriver (mock JSONL fresh & resume)', () => {
+  it('supplies standard effort metadata for the configured model', async (t) => {
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-driver-config-'));
+    t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(configDir, 'config.toml'), 'model = "test-model"\n');
+    const driver = createExecJsonDriver({ env: { CODEX_HOME: configDir } });
+    const { available, defaultModel } = await driver.listModels();
+    assert.equal(defaultModel, 'test-model');
+    assert.equal(available[0].defaultReasoningEffort, null);
+    assert.deepEqual(available[0].supportedEfforts.map(({ id }) => id), ['low', 'medium', 'high']);
+  });
+
   it('parses JSONL events, passes offline flags for fresh and resume runs, and detects 429', async () => {
     const spawnCalls = [];
 
@@ -358,6 +390,10 @@ describe('Live read-only smoke test against local codex app-server', () => {
   });
 
   it('performs read-only initialize, model/list, and account/read cleanly if codex CLI is installed', async (t) => {
+    if (process.env.CODEX_TEST_OFFLINE === '1') {
+      t.skip('Offline verification skips live Codex calls');
+      return;
+    }
     const resolved = resolveCodexCommand(process.env);
     if (!resolved.command) {
       t.skip('codex CLI not found in PATH');

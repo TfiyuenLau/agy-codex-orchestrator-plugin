@@ -21,13 +21,14 @@
           class="btn-ghost btn-danger-ghost"
           id="btn-clear-cooldown"
           hidden
-          title="Clear cooldown or error state"
+          title="Clear active cooldown or error state so Codex workers can run immediately"
+          aria-label="Reset driver cooldown or error state"
         >Reset</button>
         <button
           type="button"
           class="btn-icon"
           id="btn-refresh"
-          title="Refresh state"
+          title="Refresh console state from Codex bridge"
           aria-label="Refresh state"
         >
           <svg class="icon-14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -67,22 +68,22 @@
           </svg>
         </div>
         <p class="auth-title">Codex CLI is not signed in.</p>
-        <button type="button" class="btn-primary" id="btn-sign-in">Sign in with ChatGPT</button>
+        <button type="button" class="btn-primary" id="btn-sign-in" title="Start ChatGPT OAuth / device-code login for Codex CLI">Sign in with ChatGPT</button>
 
         <div class="auth-device-box" id="auth-device-box" hidden>
           <div class="auth-field" id="auth-code-wrap" hidden>
             <span class="auth-field-label">Device Code</span>
             <div class="auth-copy-row">
               <code class="auth-code" id="auth-device-code"></code>
-              <button type="button" class="btn-ghost btn-xs" id="btn-copy-code">Copy</button>
+              <button type="button" class="btn-ghost btn-xs" id="btn-copy-code" title="Copy device code to clipboard" aria-label="Copy device code">Copy</button>
             </div>
           </div>
           <div class="auth-field" id="auth-url-wrap" hidden>
             <span class="auth-field-label">Sign-in URL</span>
             <div class="auth-copy-row">
               <span class="auth-url-text" id="auth-url-text"></span>
-              <button type="button" class="btn-ghost btn-xs" id="btn-copy-url">Copy</button>
-              <button type="button" class="btn-ghost btn-xs" id="btn-open-url" hidden>Open</button>
+              <button type="button" class="btn-ghost btn-xs" id="btn-copy-url" title="Copy sign-in URL to clipboard" aria-label="Copy sign-in URL">Copy</button>
+              <button type="button" class="btn-ghost btn-xs" id="btn-open-url" hidden title="Open sign-in URL in browser" aria-label="Open sign-in URL">Open</button>
             </div>
           </div>
           <p class="auth-hint" id="auth-hint" hidden></p>
@@ -95,9 +96,18 @@
       <!-- Model & Effort -->
       <section class="section" id="sec-controls">
         <div class="field-group">
-          <label class="section-title" for="select-model">MODEL</label>
+          <label
+            class="section-title"
+            for="select-model"
+            title="Default Codex CLI model used for delegated worker tasks"
+          >MODEL</label>
           <div class="select-wrap">
-            <select id="select-model" class="select-control" aria-label="Codex model"></select>
+            <select
+              id="select-model"
+              class="select-control"
+              aria-label="Codex model"
+              title="Select the Codex model for new tasks"
+            ></select>
             <svg class="select-chevron icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4.5 6.25 8 9.75l3.5-3.5" />
             </svg>
@@ -105,12 +115,16 @@
         </div>
 
         <div class="field-group mt-8">
-          <div class="section-title" id="effort-label">EFFORT</div>
+          <div
+            class="section-title"
+            id="effort-label"
+            title="Reasoning depth for Codex workers. Auto uses the selected model's default effort."
+          >EFFORT</div>
           <div class="segmented" role="radiogroup" aria-labelledby="effort-label" id="effort-group">
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="auto">Auto</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="low">Low</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="medium">Med</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="high">High</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="auto" title="Auto: Use the selected model's default reasoning effort">Auto</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="low" title="Low: Fast responses with minimal reasoning">Low</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="medium" title="Med: Balanced speed and reasoning depth">Med</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="high" title="High: Deeper reasoning for complex tasks">High</button>
           </div>
         </div>
       </section>
@@ -118,23 +132,154 @@
       <!-- Quota -->
       <section class="section" id="sec-quota">
         <div class="section-header">
-          <span class="section-title">QUOTA</span>
-          <span class="pill-badge" id="quota-source-badge" hidden>Local</span>
+          <span
+            class="section-title"
+            title="Remaining Codex usage allowance across 5-hour and weekly rolling windows (or local call/token counts when offline)"
+          >QUOTA</span>
+          <div class="section-header-right">
+            <span
+              class="pill-badge"
+              id="quota-source-badge"
+              hidden
+              title="Estimated from local bridge logs because official Codex quota telemetry is unavailable"
+            >Local</span>
+            <button
+              type="button"
+              class="btn-ghost btn-xs policy-toggle-btn"
+              id="btn-quota-policy"
+              aria-expanded="false"
+              aria-controls="quota-policy-drawer"
+              title="Configure low-quota thresholds and fallback subagent models for Codex and AGY"
+            >
+              <span>Policy</span>
+              <svg class="icon-12 policy-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+              </svg>
+            </button>
+          </div>
         </div>
         <div class="quota-list" id="quota-list"></div>
+        <div class="policy-drawer" id="quota-policy-drawer" hidden>
+          <div class="policy-row">
+            <span class="policy-row-label">Codex</span>
+            <div class="policy-fields">
+              <label class="policy-inline-field" for="input-codex-low">
+                <span class="policy-op">Low &lt;=</span>
+                <input
+                  type="number"
+                  id="input-codex-low"
+                  class="policy-num tabular"
+                  min="1"
+                  max="80"
+                  step="1"
+                  inputmode="numeric"
+                  aria-label="Codex low quota threshold percent"
+                  title="Codex low-quota threshold % (1-80)"
+                />
+                <span class="policy-unit">%</span>
+              </label>
+              <span class="policy-sep" aria-hidden="true">·</span>
+              <label class="policy-inline-field" for="input-codex-crit">
+                <span class="policy-op">Crit &lt;=</span>
+                <input
+                  type="number"
+                  id="input-codex-crit"
+                  class="policy-num tabular"
+                  min="1"
+                  max="50"
+                  step="1"
+                  inputmode="numeric"
+                  aria-label="Codex critical quota threshold percent"
+                  title="Codex critical-quota threshold % (1-50)"
+                />
+                <span class="policy-unit">%</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="policy-row policy-row-stack">
+            <span class="policy-row-label">Codex Fallback</span>
+            <div class="policy-select-pair">
+              <div class="select-wrap policy-select-main">
+                <select
+                  id="select-codex-fallback-model"
+                  class="select-control select-sm"
+                  aria-label="Codex fallback model"
+                  title="Fallback Codex model when Codex quota is low"
+                ></select>
+                <svg class="select-chevron icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+                </svg>
+              </div>
+              <div class="select-wrap policy-select-effort">
+                <select
+                  id="select-codex-fallback-effort"
+                  class="select-control select-sm"
+                  aria-label="Codex fallback reasoning effort"
+                  title="Reasoning effort for Codex fallback model"
+                ></select>
+                <svg class="select-chevron icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+                </svg>
+              </div>
+            </div>
+          </div>
+
+          <div class="policy-row policy-row-stack">
+            <span class="policy-row-label">AGY Subagent</span>
+            <div class="policy-agy-pair">
+              <label class="policy-inline-field" for="input-agy-low">
+                <span class="policy-op">Low &lt;=</span>
+                <input
+                  type="number"
+                  id="input-agy-low"
+                  class="policy-num tabular"
+                  min="1"
+                  max="80"
+                  step="1"
+                  inputmode="numeric"
+                  aria-label="AGY low quota threshold percent"
+                  title="AGY low-quota threshold % (1-80)"
+                />
+                <span class="policy-unit">%</span>
+              </label>
+              <div class="select-wrap policy-select-main">
+                <select
+                  id="select-agy-fallback"
+                  class="select-control select-sm"
+                  aria-label="AGY fallback subagent model"
+                  title="Fallback AGY subagent model tier when AGY quota is low"
+                >
+                  <option value="flash">Flash (Hydrogen / Fast)</option>
+                  <option value="flash_lite">Flash Lite (Lightest)</option>
+                  <option value="pro">Pro</option>
+                  <option value="inherit">Inherit (Master)</option>
+                </select>
+                <svg class="select-chevron icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+                </svg>
+              </div>
+            </div>
+          </div>
+
+          <p class="policy-hint tabular">Master model is chosen directly in AGY.</p>
+        </div>
       </section>
 
       <!-- Prompt Cache -->
       <section class="section" id="sec-cache">
         <div class="section-header">
-          <span class="section-title">PROMPT CACHE</span>
+          <span
+            class="section-title"
+            title="Share of prompt tokens served from Codex prompt cache (reduces latency and token cost). Bars show the last 7 days."
+          >PROMPT CACHE</span>
         </div>
         <div class="cache-metrics">
-          <div class="metric-pair">
+          <div class="metric-pair" title="Prompt cache hit rate across Codex calls in this session">
             <span class="metric-label">Session</span>
             <span class="metric-value tabular" id="cache-session">--</span>
           </div>
-          <div class="metric-pair">
+          <div class="metric-pair" title="Average prompt cache hit rate over the last 7 days">
             <span class="metric-label">7d Avg</span>
             <span class="metric-value tabular" id="cache-7d">--</span>
           </div>
@@ -145,7 +290,11 @@
       <!-- Active Jobs & Pending Worktrees (Conditional) -->
       <section class="section" id="sec-active" hidden>
         <div class="section-header">
-          <span class="section-title" id="active-title">ACTIVE</span>
+          <span
+            class="section-title"
+            id="active-title"
+            title="Currently running Codex workers and isolated git worktrees awaiting review or cleanup"
+          >ACTIVE</span>
         </div>
         <div class="active-list" id="active-jobs-list"></div>
         <div class="worktree-list" id="pending-worktrees-list"></div>
@@ -154,7 +303,10 @@
       <!-- Threads -->
       <section class="section" id="sec-threads">
         <div class="section-header">
-          <span class="section-title">THREADS</span>
+          <span
+            class="section-title"
+            title="Persistent Codex conversation threads per scope key. Turns show current/max turns; % shows cache hit rate; Reset clears history."
+          >THREADS</span>
         </div>
         <div class="list-rows" id="threads-list"></div>
       </section>
@@ -162,7 +314,10 @@
       <!-- Recent -->
       <section class="section" id="sec-recent">
         <div class="section-header">
-          <span class="section-title">RECENT</span>
+          <span
+            class="section-title"
+            title="Latest completed, failed, or cancelled Codex runs. Click a row to open its readable Markdown report (or raw log)."
+          >RECENT</span>
         </div>
         <div class="list-rows" id="recent-list"></div>
       </section>
@@ -218,6 +373,7 @@
             id="btn-plugin-manage"
             aria-expanded="false"
             aria-controls="plugin-drawer"
+            title="Show plugin paths, version details, and lifecycle commands"
           >
             <span>Manage</span>
             <svg class="icon-12 plugin-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -233,7 +389,7 @@
       <span class="toast-msg" id="toast-msg"></span>
       <div class="toast-actions">
         <button type="button" class="btn-ghost btn-xs" id="toast-copy" hidden>Copy path</button>
-        <button type="button" class="btn-icon btn-icon-xs" id="toast-close" aria-label="Dismiss">
+        <button type="button" class="btn-icon btn-icon-xs" id="toast-close" title="Dismiss notification" aria-label="Dismiss">
           <svg class="icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
             <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
           </svg>

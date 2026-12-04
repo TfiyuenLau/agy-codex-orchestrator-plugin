@@ -4,6 +4,28 @@ import path from 'node:path';
 import { createAppServerDriver } from './app-server-driver.mjs';
 import { createExecJsonDriver } from './exec-json-driver.mjs';
 
+export function describeEfforts(supportedReasoningEfforts) {
+  const labels = new Map([
+    ['low', 'Low'],
+    ['medium', 'Med'],
+    ['high', 'High'],
+    ['xhigh', 'XHigh'],
+    ['max', 'Max'],
+    ['ultra', 'Ultra'],
+    ['minimal', 'Min'],
+    ['none', 'None'],
+  ]);
+  const efforts = Array.isArray(supportedReasoningEfforts)
+    ? supportedReasoningEfforts.filter((entry) => typeof entry?.reasoningEffort === 'string' && entry.reasoningEffort)
+    : [];
+  return (efforts.length ? efforts : ['low', 'medium', 'high'].map((reasoningEffort) => ({ reasoningEffort })))
+    .map(({ reasoningEffort: id, description }) => ({
+      id,
+      label: labels.get(id) ?? (id[0].toUpperCase() + id.slice(1)),
+      description: typeof description === 'string' ? description : '',
+    }));
+}
+
 export class RateLimitError extends Error {
   constructor(message = 'Codex CLI rate limit reached (429).', options = {}) {
     super(message);
@@ -509,7 +531,10 @@ export function createDriverManager({
     } catch {
       const configured = readConfiguredDefaultModel(env);
       return {
-        available: configured ? [{ id: configured, label: configured, isDefault: true }] : [],
+        available: configured ? [{
+          id: configured, label: configured, isDefault: true,
+          defaultReasoningEffort: null, supportedEfforts: describeEfforts(),
+        }] : [],
         defaultModel: configured,
       };
     }

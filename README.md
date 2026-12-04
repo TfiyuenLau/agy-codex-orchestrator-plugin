@@ -4,11 +4,11 @@
 
 # codex-orchestrator
 
-**Antigravity（AGY）原生第三独立工作模式 `/codex`（v5.0）**
+**Antigravity（AGY）原生第三独立工作模式 `/codex`**
 
 将 **Gemini AI Pro（单模型主控 + 原生子代理）** 与 **ChatGPT Plus（离线 `@openai/codex` CLI）** 合二为一的异构单跳编排插件。
 
-[![Version](https://img.shields.io/badge/version-5.0.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.0.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#安装与生命周期管理)
 [![Tests](https://img.shields.io/badge/tests-57%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
@@ -51,14 +51,14 @@
 - **双订阅异构单跳（1-Hop）编排**
   - **主控（Gemini AI Pro）**：需求澄清、自适应规划、写集互斥校验、热点文件维护与最终合入。
   - **离线执行与终审（Codex CLI / Sol 6.2）**：多文件后端逻辑、算法、跨文件重构、离线单测自愈与只读高推理交叉终审（`codex_review`）。
-  - **原生辅助子代理（Gemini Subagents）**：只读代码库调研（Flash）与前端/UI/CSS 交互实现（Neon）。
+  - **原生辅助子代理（Gemini Subagents）**：只读代码库调研（Flash）与前端/UI/CSS 交互实现（Neon / Flash）；支持在侧栏 `QUOTA → Policy` 中自由配置 Codex 与 AGY 的低额度百分比阈值（`Low / Crit %`）及各自对应的低额度降级子代理模型（Master 主控模型仍由用户在 AGY 内自主切换）。
 - **驯服 Sol 6.2 与双端高缓存**
   - 字节级恒定反防御前缀 + Closed-World 任务契约（基于文件路径与行号）。
   - `workspaceHash + scopeKey` 线程复用（6 轮 / 30 分钟 / 切模自动无损轮转并附交接卡），典型同域续跑缓存命中率可达 **95%+**。
   - `no_op_refusal` 自动识别（最多同线程轻推 1 次）+ 单任务 **2 轮止损**（`ESCALATE_TO_MASTER`）+ 429 自动熔断降级。
 - **原生侧栏控制台（`aux_pane` · MCP App）**
   - 右侧边栏 `+ / Plugins` 菜单直接打开 **`codex-orchestrator`** 面板（SEP-1865 单文件 HTML，兼容 `default-src 'none'` CSP 与明暗主题切换）。
-  - 支持一键 ChatGPT OAuth / Device Code 登录、模型与思考档位即时落盘切换、5h/周额度与 Prompt Cache 命中率监控、实时运行阶段与 `[Diff]` / `[Log]` 原生 `fileView` 直达、以及底部折叠式插件版本更新/卸载命令复制抽屉。
+  - 支持一键 ChatGPT OAuth / Device Code 登录、自动探测各模型真实思考强度（`Auto` 由主控按任务自动决策，或手动锁定 `Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`）、剩余百分比 5h/周额度条（`100% → 80%`）与 Prompt Cache 命中率监控、全控件悬浮提示、可读 Markdown 运行报告（点击 `RECENT` 直达 `.md` 报告）与 `[Diff]` 原生 `fileView`、以及底部折叠式插件更新/卸载命令复制抽屉。
 - **跨平台零端口 & 一键生命周期管理**
   - 纯 ESM Node.js（`>= 20`），零原生 C++ 依赖、零 HTTP 监听端口、零常驻守护进程，Windows / WSL / Linux / macOS 行为一致。
   - 内置交互式终端菜单（`npm run plugin`）与全自动命令行工具（支持安装、毫秒级增量更新、状态诊断与安全卸载）。
@@ -123,7 +123,7 @@ npm run plugin
 ### 第一步：登录 Codex 与打开侧栏控制台
 1. 在 Antigravity 右侧边栏点击 **`+` / Plugins** 菜单，选择 **`codex-orchestrator`** 打开控制台。
 2. 若状态栏显示 `Auth Required`，点击 **`Sign in with ChatGPT`** 完成官方 OAuth2 PKCE 授权（无桌面浏览器环境会自动展示 Device Code；也可提前在终端运行 `codex login`）。
-3. 在面板中选择期望的 Codex 模型（如 `gpt-6.2-sol`）与默认思考档位（`Auto` / `Low` / `Med` / `High`），修改即刻落盘至 `$PLUGIN_DATA/config.json`。
+3. 在面板中选择期望的 Codex 模型（如 `gpt-6.2-sol`）与思考档位：默认 **`Auto`** 由主控代理按任务复杂度与剩余额度自动选择档位，也可手动锁定模型支持的任意档位（如 `Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`），修改即刻落盘至 `$PLUGIN_DATA/config.json`。
 
 ### 第二步：在单模型对话中启用 `/codex`
 1. 新建或打开一个 **单模型对话**（例如 Gemini Neon / Carbon / Claude Opus — **切勿**在原生 Orchestrator 或活跃 `/swarm` 会话中使用）。
@@ -230,10 +230,10 @@ codex-orchestrator/
 ├── scripts/
 │   ├── manage.mjs                     # 跨平台零依赖 TUI / CLI 生命周期管理器
 │   ├── install.ps1 / install.sh       # PowerShell / POSIX 一键入口
-├── skills/codex/SKILL.md              # 按需加载的 v5.0 异构编排规范（无常驻 rules/）
+├── skills/codex/SKILL.md              # 按需加载的异构编排规范（无常驻 rules/）
 ├── agents/                            # 静态 Gemini 子代理模板（repo-researcher / frontend-ui）
 ├── bridge/                            # 纯 ESM Node.js >=20 MCP 服务、双驱动、Hook 与 UI
-└── docs/                              # v4.1 → v5.0 架构蓝图与原生机制研究文档
+└── docs/                              # 架构设计蓝图与原生机制研究文档
 ```
 
 <details>
@@ -241,8 +241,8 @@ codex-orchestrator/
 
 | 文档 | 说明 |
 | :--- | :--- |
-| [`docs/codex_orchestrator_blueprint.md`](docs/codex_orchestrator_blueprint.md) | v4.1 核心工程蓝图：三足鼎立定位、9 项锁定决策、Hooks 隔离与双驱动规范 |
-| [`docs/00-architecture-synthesis-and-transplant-plan.md`](docs/00-architecture-synthesis-and-transplant-plan.md) | v4.1 → v5.0 顶层综合与 Orchestrator / `/swarm` 移植舍弃矩阵 |
+| [`docs/codex_orchestrator_blueprint.md`](docs/codex_orchestrator_blueprint.md) | 早期架构工程蓝图：三足鼎立定位、9 项锁定决策、Hooks 隔离与双驱动规范 |
+| [`docs/00-architecture-synthesis-and-transplant-plan.md`](docs/00-architecture-synthesis-and-transplant-plan.md) | 架构综合与演进总纲：Orchestrator / `/swarm` 移植舍弃矩阵与异构编排方案 |
 | [`docs/01-agy-swarm-analysis.md`](docs/01-agy-swarm-analysis.md) | AGY 原生 `/swarm` 协议、状态机与 `swarm_board` 源码机制拆解 |
 | [`docs/02-agy-orchestrator-and-subagent-analysis.md`](docs/02-agy-orchestrator-and-subagent-analysis.md) | AGY 原生 Orchestrator-Executor 两阶段协同与 Subagent 响应式唤醒解析 |
 | [`docs/03-agy-ui-and-subagent-ux-analysis.md`](docs/03-agy-ui-and-subagent-ux-analysis.md) | Sidecar vs. MCP App 对比、5 层混合可观测性与侧栏精炼规范 |

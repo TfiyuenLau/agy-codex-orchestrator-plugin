@@ -14,13 +14,56 @@ const cssPath = path.join(srcDir, 'styles.css');
 const entryJsPath = path.join(srcDir, 'app.mjs');
 const outHtmlPath = path.join(distDir, 'console.html');
 
+function stripDescribeLiterals(code) {
+  let out = '';
+  let i = 0;
+  while (i < code.length) {
+    if (code.startsWith('.describe(', i)) {
+      const qIdx = i + 10;
+      const q = code[qIdx];
+      if (q === '"' || q === "'" || q === '`') {
+        let j = qIdx + 1;
+        while (j < code.length) {
+          if (code[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (code[j] === q) {
+            j += 1;
+            break;
+          }
+          j += 1;
+        }
+        if (code[j] === ')') {
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+    out += code[i];
+    i += 1;
+  }
+  return out;
+}
+
 const trimUnusedZodPlugin = {
   name: 'trim-unused-zod',
   setup(buildApi) {
     // Zod v4 re-exports ~40 non-English locale packs (~150KB) from locales/index.js.
-    // Keep English error messages intact while stripping unused locale bundles.
+    // Strip unused locale packs and keep a minimal English error map (~2.3KB saved).
     buildApi.onLoad({ filter: /[\\/]zod[\\/]v4[\\/]locales[\\/]index\.js$/ }, () => ({
       contents: 'export { default as en } from "./en.js";\n',
+      loader: 'js',
+    }));
+    buildApi.onLoad({ filter: /[\\/]zod[\\/]v4[\\/]locales[\\/]en\.js$/ }, () => ({
+      contents:
+        'export const parsedType = (d) => (d === null ? "null" : Array.isArray(d) ? "array" : typeof d);\n' +
+        'export default function () { return { localeError: (i) => `Invalid ${i?.code || "input"}` }; }\n',
+      loader: 'js',
+    }));
+    // Strip unused schema .describe("...") docstrings from ext-apps (~6.7KB saved).
+    buildApi.onLoad({ filter: /[\\/]@modelcontextprotocol[\\/]ext-apps[\\/]dist[\\/]src[\\/]app\.js$/ }, async (args) => ({
+      contents: stripDescribeLiterals(await fs.readFile(args.path, 'utf8')),
       loader: 'js',
     }));
     // Both @modelcontextprotocol/ext-apps and @modelcontextprotocol/sdk/types.js
@@ -33,6 +76,15 @@ const trimUnusedZodPlugin = {
       contents:
         'export const ZodFirstPartyTypeKind = {};\n' +
         'export const object = () => { throw new Error("zod/v3 unused"); };\n',
+      loader: 'js',
+    }));
+    // Unused in browser UI iframe (jitless: true under CSP; no z.function() schemas).
+    buildApi.onLoad({ filter: /[\\/]zod[\\/]v4[\\/]core[\\/]function\.js$/ }, () => ({
+      contents: 'export class $ZodFunction {}\nexport function _function() { return {}; }\nexport { _function as function };\n',
+      loader: 'js',
+    }));
+    buildApi.onLoad({ filter: /[\\/]zod[\\/]v4[\\/]core[\\/]doc\.js$/ }, () => ({
+      contents: 'export class Doc { constructor() {} write() {} indented() {} compile() { return () => {}; } }\n',
       loader: 'js',
     }));
     // Server-side JSON Schema export is never used in the browser UI iframe.
@@ -67,6 +119,7 @@ async function build() {
       target: ['es2022'],
       write: false,
       legalComments: 'none',
+      pure: ['console.debug'],
       plugins: [trimUnusedZodPlugin],
     }),
   ]);
@@ -78,7 +131,17 @@ async function build() {
   });
 
   const bundledJs = jsResult.outputFiles[0]?.text ?? '';
-  const minifiedCss = cssResult.code.trim();
+  // Shorten private CSS fallback variables (--fb-*) without touching public SEP-1865 tokens (--color-*, --font-*).
+  let fbIdx = 0;
+  const fbMap = new Map();
+  const minifiedCss = cssResult.code.trim().replace(/--fb-[a-z-]+/g, (m) => {
+    let short = fbMap.get(m);
+    if (!short) {
+      short = `--f${(fbIdx++).toString(36)}`;
+      fbMap.set(m, short);
+    }
+    return short;
+  });
 
   // Escape any accidental closing script/style sequences inside bundled content
   const safeJs = bundledJs.replace(/<\/script/gi, '<\\/script');
@@ -86,6 +149,7 @@ async function build() {
 
   const compactTemplate = htmlTemplate
     .replace(/<!--(?!\s*INLINE_(?:STYLES|SCRIPT)\s*-->)[\s\S]*?-->/g, '')
+    .replace(/\s*\n\s*/g, ' ')
     .replace(/>\s+</g, '><')
     .trim();
 

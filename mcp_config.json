@@ -7,7 +7,7 @@
         "--data-dir=${PLUGIN_DATA}"
       ],
       "env": {
-        "CODEX_DEFAULT_EFFORT": "medium",
+        "CODEX_DEFAULT_EFFORT": "auto",
         "CODEX_DEFAULT_SANDBOX": "workspace-write",
         "CODEX_NETWORK_ACCESS": "false",
         "CODEX_MAX_WAIT_SEC": "45",

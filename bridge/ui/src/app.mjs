@@ -13,7 +13,7 @@ const ToggleAuxPaneResultSchema = z.object({
 }).passthrough();
 
 const app = new App(
-  { name: 'codex-orchestrator-console', version: '5.0.0' },
+  { name: 'codex-orchestrator-console', version: '1.0.0' },
   {},
 );
 
@@ -28,6 +28,7 @@ let pendingAuthUrl = null;
 let pendingDeviceCode = null;
 let authPollTimer = null;
 let pluginDrawerOpen = false;
+let quotaPolicyDrawerOpen = false;
 const copyResetTimers = new WeakMap();
 
 // DOM references
@@ -57,6 +58,14 @@ const el = {
   effortGroup: document.getElementById('effort-group'),
 
   quotaSourceBadge: document.getElementById('quota-source-badge'),
+  btnQuotaPolicy: document.getElementById('btn-quota-policy'),
+  quotaPolicyDrawer: document.getElementById('quota-policy-drawer'),
+  inputCodexLow: document.getElementById('input-codex-low'),
+  inputCodexCrit: document.getElementById('input-codex-crit'),
+  selectCodexFallbackModel: document.getElementById('select-codex-fallback-model'),
+  selectCodexFallbackEffort: document.getElementById('select-codex-fallback-effort'),
+  inputAgyLow: document.getElementById('input-agy-low'),
+  selectAgyFallback: document.getElementById('select-agy-fallback'),
   quotaList: document.getElementById('quota-list'),
 
   cacheSession: document.getElementById('cache-session'),
@@ -205,7 +214,7 @@ function fileUriToPath(uri) {
 
 async function openFileInAuxPane(uri) {
   if (!uri) {
-    showToast('Log file path unavailable', { variant: 'warning' });
+    showToast('Report or log file path unavailable', { variant: 'warning' });
     return;
   }
   const readablePath = fileUriToPath(uri);
@@ -356,10 +365,11 @@ function renderStatusBar(state) {
 
   el.statusDot.className = `dot ${dotClass}`;
   el.statusLabel.textContent = label;
-  el.statusLabel.title = driver.lastError || '';
+  el.statusLabel.title = driver.lastError || `Driver status: ${label}`;
 
   if (signedIn && activeDriver) {
     el.driverBadge.textContent = activeDriver;
+    el.driverBadge.title = `Active Codex execution driver: ${activeDriver}`;
     el.driverBadge.hidden = false;
   } else {
     el.driverBadge.hidden = true;
@@ -398,33 +408,153 @@ function renderAuthView(state) {
   }
 }
 
-function renderModelAndEffort(state) {
-  const models = state.models || {};
-  const rawList = Array.isArray(models.available) ? models.available : [];
-  const selected = models.selected || '';
+const DEFAULT_EFFORT_TIERS = [
+  { id: 'low', label: 'Low', description: 'Low: Fast responses with minimal reasoning' },
+  { id: 'medium', label: 'Med', description: 'Med: Balanced speed and reasoning depth' },
+  { id: 'high', label: 'High', description: 'High: Deeper reasoning for complex tasks' },
+];
 
+const DEFAULT_EFFORT_DESCRIPTIONS = {
+  auto: "Auto: Let the selected model use its default reasoning effort",
+  low: 'Low: Fast responses with minimal reasoning',
+  medium: 'Med: Balanced speed and reasoning depth',
+  high: 'High: Deeper reasoning for complex tasks',
+  xhigh: 'XHigh: Extra-high reasoning for hard debugging and architecture',
+  max: 'Max: Maximum reasoning depth for complex problems',
+  ultra: 'Ultra: Highest available reasoning tier',
+};
+
+function formatEffortLabel(id, explicitLabel) {
+  if (explicitLabel && typeof explicitLabel === 'string') return explicitLabel;
+  const key = String(id || '').toLowerCase();
+  switch (key) {
+    case 'auto': return 'Auto';
+    case 'low': return 'Low';
+    case 'medium': return 'Med';
+    case 'high': return 'High';
+    case 'xhigh': return 'XHigh';
+    case 'max': return 'Max';
+    case 'ultra': return 'Ultra';
+    default: return key ? key.charAt(0).toUpperCase() + key.slice(1) : '';
+  }
+}
+
+function normalizeModels(models) {
+  const rawList = Array.isArray(models && models.available) ? models.available : [];
+  const selected = (models && models.selected) || '';
   const normalized = [];
   const seen = new Set();
+
   for (const item of rawList) {
     if (typeof item === 'string' && item) {
       if (!seen.has(item)) {
         seen.add(item);
-        normalized.push({ id: item, label: item });
+        normalized.push({ id: item, label: item, defaultReasoningEffort: null, supportedEfforts: null });
       }
     } else if (item && typeof item === 'object' && item.id) {
       if (!seen.has(item.id)) {
         seen.add(item.id);
-        normalized.push({ id: item.id, label: item.label || item.id });
+        normalized.push({
+          id: item.id,
+          label: item.label || item.id,
+          defaultReasoningEffort: item.defaultReasoningEffort || null,
+          supportedEfforts: Array.isArray(item.supportedEfforts) ? item.supportedEfforts : null,
+        });
       }
     }
   }
 
   if (selected && !seen.has(selected)) {
-    normalized.unshift({ id: selected, label: selected });
+    normalized.unshift({ id: selected, label: selected, defaultReasoningEffort: null, supportedEfforts: null });
   }
   if (normalized.length === 0) {
-    normalized.push({ id: '', label: 'Default (CLI config)' });
+    normalized.push({ id: '', label: 'Default (CLI config)', defaultReasoningEffort: null, supportedEfforts: null });
   }
+  return normalized;
+}
+
+function resolveSupportedEfforts(models, selectedModelId, normalizedModels) {
+  const selectedObj = normalizedModels.find((m) => m.id === selectedModelId) || null;
+  const rawEfforts =
+    (selectedObj && Array.isArray(selectedObj.supportedEfforts) && selectedObj.supportedEfforts.length > 0
+      ? selectedObj.supportedEfforts
+      : null) ||
+    (models && Array.isArray(models.supportedEfforts) && models.supportedEfforts.length > 0
+      ? models.supportedEfforts
+      : null) ||
+    DEFAULT_EFFORT_TIERS;
+
+  const defaultEffortNote = selectedObj && selectedObj.defaultReasoningEffort
+    ? ` (model default: ${formatEffortLabel(selectedObj.defaultReasoningEffort)})`
+    : '';
+
+  let autoEntry = {
+    id: 'auto',
+    label: 'Auto',
+    description: `${DEFAULT_EFFORT_DESCRIPTIONS.auto}${defaultEffortNote}`,
+  };
+  const rest = [];
+  const seen = new Set(['auto']);
+
+  for (const item of rawEfforts) {
+    const rawId = typeof item === 'string' ? item : item && item.id;
+    if (!rawId || typeof rawId !== 'string') continue;
+    const id = rawId.toLowerCase();
+    const explicitLabel = typeof item === 'object' ? item.label : null;
+    const explicitDesc = typeof item === 'object' ? item.description : null;
+    const label = formatEffortLabel(id, explicitLabel);
+    const description = explicitDesc || DEFAULT_EFFORT_DESCRIPTIONS[id] || `${label} reasoning effort`;
+
+    if (id === 'auto') {
+      autoEntry = {
+        id: 'auto',
+        label,
+        description: explicitDesc ? `${explicitDesc}${defaultEffortNote}` : autoEntry.description,
+      };
+      continue;
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    rest.push({ id, label, description });
+  }
+
+  return [autoEntry, ...rest];
+}
+
+function renderEffortControl(models, selectedModelId, normalizedModels = null) {
+  const modelList = normalizedModels || normalizeModels(models);
+  const efforts = resolveSupportedEfforts(models, selectedModelId, modelList);
+  const activeEffort = String((models && models.effort) || 'auto').toLowerCase();
+
+  const nextSig = efforts.map((e) => `${e.id}=${e.label}=${e.description}`).join('|');
+  if (el.effortGroup.dataset.sig !== nextSig) {
+    el.effortGroup.textContent = '';
+    for (const effort of efforts) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'seg-btn';
+      btn.setAttribute('role', 'radio');
+      btn.setAttribute('aria-checked', 'false');
+      btn.dataset.effort = effort.id;
+      btn.textContent = effort.label;
+      btn.title = effort.description;
+      el.effortGroup.appendChild(btn);
+    }
+    el.effortGroup.dataset.sig = nextSig;
+  }
+
+  const buttons = el.effortGroup.querySelectorAll('.seg-btn');
+  for (const btn of buttons) {
+    const isSelected = btn.dataset.effort === activeEffort;
+    btn.classList.toggle('active', isSelected);
+    btn.setAttribute('aria-checked', String(isSelected));
+  }
+}
+
+function renderModelAndEffort(state) {
+  const models = state.models || {};
+  const normalized = normalizeModels(models);
+  const selected = models.selected || normalized[0].id;
 
   // Only rebuild select options if changed to avoid disrupting open native menus
   const nextSignature = normalized.map((m) => `${m.id}=${m.label}`).join('|');
@@ -438,19 +568,117 @@ function renderModelAndEffort(state) {
     }
     el.selectModel.dataset.sig = nextSignature;
   }
-  el.selectModel.value = selected || normalized[0].id;
+  el.selectModel.value = selected;
 
-  const activeEffort = (models.effort || 'medium').toLowerCase();
-  const buttons = el.effortGroup.querySelectorAll('.seg-btn');
-  for (const btn of buttons) {
-    const isSelected = btn.dataset.effort === activeEffort;
-    btn.classList.toggle('active', isSelected);
-    btn.setAttribute('aria-checked', String(isSelected));
+  renderEffortControl(models, el.selectModel.value, normalized);
+}
+
+const DEFAULT_QUOTA_POLICY = {
+  codexLowQuotaPct: 30,
+  codexCriticalQuotaPct: 15,
+  codexFallbackModel: null,
+  codexFallbackEffort: 'low',
+  agyLowQuotaPct: 30,
+  agyFallbackSubagentModel: 'flash',
+};
+
+function clampInt(val, min, max, fallback) {
+  if (val === '' || val == null) return fallback;
+  const n = Math.round(Number(val));
+  if (Number.isNaN(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function normalizeQuotaPolicy(raw) {
+  const p = raw && typeof raw === 'object' ? raw : {};
+  const agyModel = ['flash', 'flash_lite', 'pro', 'inherit'].includes(p.agyFallbackSubagentModel)
+    ? p.agyFallbackSubagentModel
+    : DEFAULT_QUOTA_POLICY.agyFallbackSubagentModel;
+  return {
+    codexLowQuotaPct: clampInt(p.codexLowQuotaPct, 1, 80, DEFAULT_QUOTA_POLICY.codexLowQuotaPct),
+    codexCriticalQuotaPct: clampInt(p.codexCriticalQuotaPct, 1, 50, DEFAULT_QUOTA_POLICY.codexCriticalQuotaPct),
+    codexFallbackModel: typeof p.codexFallbackModel === 'string' && p.codexFallbackModel ? p.codexFallbackModel : null,
+    codexFallbackEffort: typeof p.codexFallbackEffort === 'string' && p.codexFallbackEffort
+      ? p.codexFallbackEffort.toLowerCase()
+      : DEFAULT_QUOTA_POLICY.codexFallbackEffort,
+    agyLowQuotaPct: clampInt(p.agyLowQuotaPct, 1, 80, DEFAULT_QUOTA_POLICY.agyLowQuotaPct),
+    agyFallbackSubagentModel: agyModel,
+  };
+}
+
+function setQuotaPolicyDrawerOpen(nextOpen) {
+  quotaPolicyDrawerOpen = Boolean(nextOpen);
+  el.quotaPolicyDrawer.hidden = !quotaPolicyDrawerOpen;
+  el.btnQuotaPolicy.setAttribute('aria-expanded', String(quotaPolicyDrawerOpen));
+}
+
+function syncSelectOptions(selectEl, options, desiredValue) {
+  const sig = options.map((o) => `${o.value}=${o.label}`).join('|');
+  if (selectEl.dataset.sig !== sig) {
+    selectEl.textContent = '';
+    for (const o of options) {
+      const opt = document.createElement('option');
+      opt.value = o.value;
+      opt.textContent = o.label;
+      selectEl.appendChild(opt);
+    }
+    selectEl.dataset.sig = sig;
+  }
+  if (document.activeElement !== selectEl) {
+    selectEl.value = desiredValue;
+  }
+}
+
+function renderQuotaPolicy(state) {
+  const policy = normalizeQuotaPolicy(state.quota && state.quota.policy);
+  const models = state.models || {};
+  const rawAvailable = Array.isArray(models.available) ? models.available : [];
+  const normalizedAvailable = normalizeModels({ available: rawAvailable }).filter((m) => m.id);
+
+  const modelOptions = [{ value: '', label: 'Keep current' }];
+  const seenModels = new Set(['']);
+  for (const m of normalizedAvailable) {
+    if (!seenModels.has(m.id)) {
+      seenModels.add(m.id);
+      modelOptions.push({ value: m.id, label: m.label });
+    }
+  }
+  if (policy.codexFallbackModel && !seenModels.has(policy.codexFallbackModel)) {
+    modelOptions.push({ value: policy.codexFallbackModel, label: policy.codexFallbackModel });
+  }
+  syncSelectOptions(el.selectCodexFallbackModel, modelOptions, policy.codexFallbackModel || '');
+
+  const effortTargetModel = policy.codexFallbackModel || models.selected || '';
+  const efforts = resolveSupportedEfforts(models, effortTargetModel, normalizedAvailable).filter((e) => e.id !== 'auto');
+  const effortOptions = (efforts.length > 0 ? efforts : DEFAULT_EFFORT_TIERS).map((e) => ({
+    value: e.id,
+    label: e.label,
+  }));
+  if (policy.codexFallbackEffort && !effortOptions.some((e) => e.value === policy.codexFallbackEffort)) {
+    effortOptions.push({
+      value: policy.codexFallbackEffort,
+      label: formatEffortLabel(policy.codexFallbackEffort),
+    });
+  }
+  syncSelectOptions(el.selectCodexFallbackEffort, effortOptions, policy.codexFallbackEffort);
+
+  if (document.activeElement !== el.inputCodexLow) {
+    el.inputCodexLow.value = String(policy.codexLowQuotaPct);
+  }
+  if (document.activeElement !== el.inputCodexCrit) {
+    el.inputCodexCrit.value = String(policy.codexCriticalQuotaPct);
+  }
+  if (document.activeElement !== el.inputAgyLow) {
+    el.inputAgyLow.value = String(policy.agyLowQuotaPct);
+  }
+  if (document.activeElement !== el.selectAgyFallback) {
+    el.selectAgyFallback.value = policy.agyFallbackSubagentModel;
   }
 }
 
 function renderQuota(state) {
   const quota = state.quota || { source: 'local' };
+  const policy = normalizeQuotaPolicy(quota.policy);
   const isLocal = quota.source !== 'official';
   el.quotaSourceBadge.hidden = !isLocal;
 
@@ -462,7 +690,9 @@ function renderQuota(state) {
   el.quotaList.textContent = '';
   for (const win of windows) {
     const row = document.createElement('div');
-    const hasOfficialPct = !isLocal && win.data.usedPercent != null && !Number.isNaN(Number(win.data.usedPercent));
+    const hasRemaining = win.data.remainingPercent != null && !Number.isNaN(Number(win.data.remainingPercent));
+    const hasUsed = win.data.usedPercent != null && !Number.isNaN(Number(win.data.usedPercent));
+    const hasOfficialPct = !isLocal && (hasRemaining || hasUsed);
     row.className = hasOfficialPct ? 'quota-row' : 'quota-row local-mode';
 
     const nameEl = document.createElement('span');
@@ -471,24 +701,38 @@ function renderQuota(state) {
     row.appendChild(nameEl);
 
     if (hasOfficialPct) {
-      const pct = Math.max(0, Math.min(100, Math.round(Number(win.data.usedPercent))));
+      const remainingPct = hasRemaining
+        ? Math.max(0, Math.min(100, Math.round(Number(win.data.remainingPercent))))
+        : Math.max(0, Math.min(100, 100 - Math.round(Number(win.data.usedPercent))));
+      const usedPct = hasUsed
+        ? Math.max(0, Math.min(100, Math.round(Number(win.data.usedPercent))))
+        : Math.max(0, Math.min(100, 100 - remainingPct));
+
       const track = document.createElement('div');
       track.className = 'quota-bar-track';
+      track.setAttribute('role', 'progressbar');
+      track.setAttribute('aria-label', `${win.label} quota remaining`);
+      track.setAttribute('aria-valuemin', '0');
+      track.setAttribute('aria-valuemax', '100');
+      track.setAttribute('aria-valuenow', String(remainingPct));
 
       const fill = document.createElement('div');
       let levelClass = 'level-info';
-      if (pct >= 90) levelClass = 'level-danger';
-      else if (pct >= 70) levelClass = 'level-warning';
+      if (remainingPct <= policy.codexCriticalQuotaPct) levelClass = 'level-danger';
+      else if (remainingPct <= policy.codexLowQuotaPct) levelClass = 'level-warning';
       fill.className = `quota-bar-fill ${levelClass}`;
-      fill.style.width = `${pct}%`;
+      fill.style.width = `${remainingPct}%`;
       track.appendChild(fill);
       row.appendChild(track);
 
       const meta = document.createElement('span');
       meta.className = 'quota-meta tabular';
       const resetStr = formatResetCountdown(win.data.resetsInSec);
-      meta.textContent = resetStr ? `${pct}% · ${resetStr}` : `${pct}%`;
+      meta.textContent = resetStr ? `${remainingPct}% left · ${resetStr}` : `${remainingPct}% left`;
       row.appendChild(meta);
+
+      const resetDetail = resetStr ? `, resets in ${resetStr}` : '';
+      row.title = `${win.label} quota: ${remainingPct}% remaining (${usedPct}% used)${resetDetail}`;
     } else {
       const meta = document.createElement('span');
       meta.className = 'quota-meta tabular';
@@ -496,10 +740,13 @@ function renderQuota(state) {
       const tokens = Number(win.data.tokens) || 0;
       meta.textContent = `${calls} calls · ${formatTokens(tokens)} tok`;
       row.appendChild(meta);
+      row.title = `${win.label} local usage: ${calls} calls, ${formatTokens(tokens)} tokens (official quota telemetry unavailable)`;
     }
 
     el.quotaList.appendChild(row);
   }
+
+  renderQuotaPolicy(state);
 }
 
 function renderCache(state) {
@@ -522,6 +769,30 @@ function renderCache(state) {
     bar.title = `Day ${idx + 1}: ${Math.round(rate * 100)}%`;
     el.cacheSparkline.appendChild(bar);
   });
+}
+
+function createActionButton(text, title, ariaLabel, onClick) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn-ghost btn-xs';
+  btn.textContent = text;
+  btn.title = title;
+  btn.setAttribute('aria-label', ariaLabel);
+  btn.addEventListener('click', () => onClick(btn));
+  return btn;
+}
+
+function appendFileActionButtons(container, item, scopeLabel) {
+  const specs = [
+    [item.reportUri, 'Report', 'Open readable Markdown run report'],
+    [item.diffUri, 'Diff', 'Open git diff patch for changes'],
+    [item.logUri, 'Log', 'Open raw worker execution log'],
+  ];
+  for (const [uri, label, tip] of specs) {
+    if (uri) {
+      container.appendChild(createActionButton(label, tip, `${label} for ${scopeLabel}`, () => openFileInAuxPane(uri)));
+    }
+  }
 }
 
 function renderActive(state) {
@@ -582,6 +853,7 @@ function renderActive(state) {
       const tag = document.createElement('span');
       tag.className = 'job-tag';
       tag.textContent = 'isolated';
+      tag.title = `Running in isolated git worktree: ${job.worktreePath}`;
       head.appendChild(tag);
     }
 
@@ -589,32 +861,19 @@ function renderActive(state) {
 
     const actions = document.createElement('div');
     actions.className = 'job-actions';
-
-    if (job.diffUri && !isRunning) {
-      const btnDiff = document.createElement('button');
-      btnDiff.type = 'button';
-      btnDiff.className = 'btn-ghost btn-xs';
-      btnDiff.textContent = 'Diff';
-      btnDiff.addEventListener('click', () => openFileInAuxPane(job.diffUri));
-      actions.appendChild(btnDiff);
-    }
-
-    if (job.logUri && !isRunning) {
-      const btnLog = document.createElement('button');
-      btnLog.type = 'button';
-      btnLog.className = 'btn-ghost btn-xs';
-      btnLog.textContent = 'Log';
-      btnLog.addEventListener('click', () => openFileInAuxPane(job.logUri));
-      actions.appendChild(btnLog);
-    }
+    const jobScopeLabel = job.scopeKey || job.jobId || 'worker';
 
     if (isRunning) {
-      const btnCancel = document.createElement('button');
-      btnCancel.type = 'button';
-      btnCancel.className = 'btn-ghost btn-xs';
-      btnCancel.textContent = 'Cancel';
-      btnCancel.addEventListener('click', () => runControlAction('cancel_job', { jobId: job.jobId }, btnCancel));
-      actions.appendChild(btnCancel);
+      actions.appendChild(
+        createActionButton(
+          'Cancel',
+          'Cancel this running Codex worker',
+          `Cancel ${jobScopeLabel}`,
+          (btn) => runControlAction('cancel_job', { jobId: job.jobId }, btn),
+        ),
+      );
+    } else {
+      appendFileActionButtons(actions, job, jobScopeLabel);
     }
 
     top.appendChild(actions);
@@ -669,30 +928,15 @@ function renderActive(state) {
 
     const actions = document.createElement('div');
     actions.className = 'job-actions';
+    const wtScopeLabel = wt.scopeKey || wt.jobId || 'worktree';
 
-    if (wt.diffUri) {
-      const btnDiff = document.createElement('button');
-      btnDiff.type = 'button';
-      btnDiff.className = 'btn-ghost btn-xs';
-      btnDiff.textContent = 'Diff';
-      btnDiff.addEventListener('click', () => openFileInAuxPane(wt.diffUri));
-      actions.appendChild(btnDiff);
-    }
-
-    if (wt.logUri) {
-      const btnLog = document.createElement('button');
-      btnLog.type = 'button';
-      btnLog.className = 'btn-ghost btn-xs';
-      btnLog.textContent = 'Log';
-      btnLog.addEventListener('click', () => openFileInAuxPane(wt.logUri));
-      actions.appendChild(btnLog);
-    }
+    appendFileActionButtons(actions, wt, wtScopeLabel);
 
     const btnDiscard = document.createElement('button');
     btnDiscard.type = 'button';
     btnDiscard.className = 'btn-icon btn-icon-xs';
-    btnDiscard.title = 'Discard worktree';
-    btnDiscard.setAttribute('aria-label', `Discard worktree ${wt.scopeKey || wt.jobId || ''}`);
+    btnDiscard.title = 'Discard this isolated worktree and delete its uncommitted changes';
+    btnDiscard.setAttribute('aria-label', `Discard worktree ${wtScopeLabel}`);
     btnDiscard.appendChild(createSvgIcon('close'));
     btnDiscard.addEventListener('click', () =>
       runControlAction('discard_worktree', { jobId: wt.jobId, worktreePath: wt.worktreePath }, btnDiscard),
@@ -717,29 +961,38 @@ function renderThreads(state) {
   }
 
   for (const th of threads) {
+    const scopeLabel = th.scopeKey || 'default';
+    const turnCount = Number(th.turns) || 0;
+    const maxTurns = Number(th.maxTurns) || 6;
+    const hitRateStr = formatHitRate(th.hitRate, 0);
+
     const row = document.createElement('div');
     row.className = 'thread-row';
 
     const name = document.createElement('span');
     name.className = 'row-name';
-    name.textContent = th.scopeKey || 'default';
-    name.title = th.scopeKey || '';
+    name.textContent = scopeLabel;
+    name.title = `Thread scope: ${scopeLabel}`;
     row.appendChild(name);
 
     const turns = document.createElement('span');
     turns.className = 'row-stat tabular';
-    turns.textContent = `${Number(th.turns) || 0}/${Number(th.maxTurns) || 6}`;
+    turns.textContent = `${turnCount}/${maxTurns}`;
+    turns.title = `Conversation turns used (${turnCount} of ${maxTurns} max before rollover)`;
     row.appendChild(turns);
 
     const hit = document.createElement('span');
     hit.className = 'row-stat tabular';
-    hit.textContent = formatHitRate(th.hitRate, 0);
+    hit.textContent = hitRateStr;
+    hit.title = `Prompt cache hit rate for ${scopeLabel}: ${hitRateStr}`;
     row.appendChild(hit);
 
     const btnReset = document.createElement('button');
     btnReset.type = 'button';
     btnReset.className = 'btn-ghost btn-xs';
     btnReset.textContent = 'Reset';
+    btnReset.title = `Reset conversation thread for ${scopeLabel} (clears Codex thread history)`;
+    btnReset.setAttribute('aria-label', `Reset thread ${scopeLabel}`);
     btnReset.addEventListener('click', () =>
       runControlAction('reset_thread', { scopeKey: th.scopeKey }, btnReset),
     );
@@ -785,11 +1038,25 @@ function renderRecent(state) {
   }
 
   for (const run of runs) {
+    const runLabel = run.scopeKey || run.jobId || 'run';
+    const statusLabel = run.status || 'completed';
+    const targetUri = run.reportUri || run.logUri || null;
+    const isReport = Boolean(run.reportUri);
+
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'recent-row';
-    btn.title = run.logUri ? 'Open run log' : run.scopeKey || '';
-    btn.addEventListener('click', () => openFileInAuxPane(run.logUri));
+    btn.disabled = !targetUri;
+    btn.title = isReport
+      ? `Open readable Markdown report for ${runLabel} (${statusLabel})`
+      : targetUri
+        ? `Open raw run log for ${runLabel} (${statusLabel})`
+        : `${runLabel} (${statusLabel}) — no report or log available`;
+    btn.setAttribute(
+      'aria-label',
+      `${runLabel}, ${statusLabel}, ${isReport ? 'open Markdown report' : targetUri ? 'open log' : 'no file available'}`,
+    );
+    btn.addEventListener('click', () => openFileInAuxPane(targetUri));
 
     const dot = document.createElement('span');
     dot.className = `dot ${statusToDotClass(run.status)}`;
@@ -798,7 +1065,7 @@ function renderRecent(state) {
 
     const name = document.createElement('span');
     name.className = 'row-name';
-    name.textContent = run.scopeKey || run.jobId || 'run';
+    name.textContent = runLabel;
     btn.appendChild(name);
 
     const elapsed = document.createElement('span');
@@ -815,6 +1082,18 @@ function renderRecent(state) {
     rel.className = 'row-time tabular';
     rel.textContent = formatRelativeTime(run.finishedAt);
     btn.appendChild(rel);
+
+    const kind = document.createElement('span');
+    kind.className = 'row-kind';
+    kind.setAttribute('aria-hidden', 'true');
+    if (isReport) {
+      kind.textContent = 'MD';
+    } else if (targetUri) {
+      kind.textContent = 'LOG';
+    } else {
+      kind.hidden = true;
+    }
+    btn.appendChild(kind);
 
     el.recentList.appendChild(btn);
   }
@@ -834,7 +1113,7 @@ function renderPluginFooter(state) {
   }
 
   el.pluginFooter.hidden = false;
-  const version = plugin.version ? `v${plugin.version}` : 'v5.0.0';
+  const version = plugin.version ? `v${plugin.version}` : 'v1.0.0';
   const mode = plugin.mode || 'repo';
   const hasUpdate = Boolean(plugin.updateAvailable);
 
@@ -1090,8 +1369,22 @@ el.selectModel.addEventListener('change', () => {
   const selectedModel = el.selectModel.value;
   if (currentState && currentState.models) {
     currentState.models.selected = selectedModel;
+    renderEffortControl(currentState.models, selectedModel);
   }
   persistPreferences({ selectedModel });
+});
+
+el.effortGroup.addEventListener('keydown', (event) => {
+  const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
+  if (!keys.includes(event.key)) return;
+  const buttons = [...el.effortGroup.querySelectorAll('.seg-btn:not(:disabled)')];
+  if (buttons.length === 0) return;
+  const idx = buttons.indexOf(document.activeElement);
+  if (idx === -1) return;
+  event.preventDefault();
+  const delta = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1;
+  const next = buttons[(idx + delta + buttons.length) % buttons.length];
+  next.focus();
 });
 
 el.effortGroup.addEventListener('click', (event) => {
@@ -1112,6 +1405,51 @@ el.effortGroup.addEventListener('click', (event) => {
   }
   persistPreferences({ defaultEffort });
 });
+
+el.btnQuotaPolicy.addEventListener('click', () => {
+  setQuotaPolicyDrawerOpen(!quotaPolicyDrawerOpen);
+});
+
+function readQuotaPolicyFromInputs() {
+  const prev = normalizeQuotaPolicy(currentState && currentState.quota && currentState.quota.policy);
+  const codexLowQuotaPct = clampInt(el.inputCodexLow.value, 1, 80, prev.codexLowQuotaPct);
+  const codexCriticalQuotaPct = clampInt(el.inputCodexCrit.value, 1, 50, prev.codexCriticalQuotaPct);
+  const agyLowQuotaPct = clampInt(el.inputAgyLow.value, 1, 80, prev.agyLowQuotaPct);
+
+  el.inputCodexLow.value = String(codexLowQuotaPct);
+  el.inputCodexCrit.value = String(codexCriticalQuotaPct);
+  el.inputAgyLow.value = String(agyLowQuotaPct);
+
+  return {
+    codexLowQuotaPct,
+    codexCriticalQuotaPct,
+    codexFallbackModel: el.selectCodexFallbackModel.value || null,
+    codexFallbackEffort: el.selectCodexFallbackEffort.value || prev.codexFallbackEffort,
+    agyLowQuotaPct,
+    agyFallbackSubagentModel: el.selectAgyFallback.value || prev.agyFallbackSubagentModel,
+  };
+}
+
+function handleQuotaPolicyChange() {
+  const quotaPolicy = readQuotaPolicyFromInputs();
+  if (currentState) {
+    currentState.quota = currentState.quota || {};
+    currentState.quota.policy = quotaPolicy;
+    renderQuota(currentState);
+  }
+  persistPreferences({ quotaPolicy });
+}
+
+for (const ctrl of [
+  el.inputCodexLow,
+  el.inputCodexCrit,
+  el.selectCodexFallbackModel,
+  el.selectCodexFallbackEffort,
+  el.inputAgyLow,
+  el.selectAgyFallback,
+]) {
+  ctrl.addEventListener('change', handleQuotaPolicyChange);
+}
 
 el.toastCopy.addEventListener('click', () => {
   if (toastCopyValue) {

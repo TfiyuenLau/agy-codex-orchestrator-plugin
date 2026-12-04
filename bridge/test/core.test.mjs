@@ -13,7 +13,7 @@ import {
   normalizePathForCompare,
   isPathInsideWorkspace,
 } from '../platform.mjs';
-import { createStateStore, writeAtomicJson } from '../state-store.mjs';
+import { createStateStore, DEFAULT_QUOTA_POLICY, normalizeQuotaPolicy, writeAtomicJson } from '../state-store.mjs';
 import {
   ANTI_DEFENSIVE_PREFIX,
   buildClosedWorldPrompt,
@@ -27,6 +27,7 @@ import {
   createLogOffloader,
   formatHeartbeat,
   buildExecutionReceipt,
+  buildReadableRunReport,
 } from '../summarizer.mjs';
 
 describe('platform.mjs', () => {
@@ -163,6 +164,7 @@ describe('state-store.mjs', () => {
     const def = store.getConfig();
     assert.equal(def.selectedModel, null);
     assert.equal(typeof def.defaultEffort, 'string');
+    assert.deepEqual(def.quotaPolicy, DEFAULT_QUOTA_POLICY);
 
     const updated = store.updateConfig({ selectedModel: 'gpt-6.2-sol', defaultEffort: 'high' });
     assert.equal(updated.selectedModel, 'gpt-6.2-sol');
@@ -172,6 +174,67 @@ describe('state-store.mjs', () => {
     const reloaded = store.getConfig();
     assert.equal(reloaded.selectedModel, 'gpt-6.2-sol');
     assert.equal(reloaded.defaultEffort, 'high');
+  });
+
+  it('normalizes quota thresholds and falls back to valid policy values', () => {
+    assert.deepEqual(normalizeQuotaPolicy(), DEFAULT_QUOTA_POLICY);
+    assert.deepEqual(normalizeQuotaPolicy({
+      codexLowQuotaPct: 12.6,
+      codexCriticalQuotaPct: 55,
+      codexFallbackModel: ' gpt-6-luna ',
+      codexFallbackEffort: ' Medium ',
+      agyLowQuotaPct: -2,
+      agyFallbackSubagentModel: 'pro',
+    }), {
+      codexLowQuotaPct: 13,
+      codexCriticalQuotaPct: 13,
+      codexFallbackModel: 'gpt-6-luna',
+      codexFallbackEffort: 'medium',
+      agyLowQuotaPct: 1,
+      agyFallbackSubagentModel: 'pro',
+    });
+    assert.deepEqual(normalizeQuotaPolicy({
+      codexLowQuotaPct: 100,
+      codexCriticalQuotaPct: 100,
+      codexFallbackModel: 7,
+      codexFallbackEffort: 'invalid effort',
+      agyLowQuotaPct: NaN,
+      agyFallbackSubagentModel: 'unsupported',
+    }, { agyLowQuotaPct: 30, agyFallbackSubagentModel: 'flash_lite' }), {
+      ...DEFAULT_QUOTA_POLICY,
+      codexLowQuotaPct: 80,
+      codexCriticalQuotaPct: 50,
+      agyLowQuotaPct: 30,
+      agyFallbackSubagentModel: 'flash_lite',
+    });
+  });
+
+  it('fills missing policy fields and preserves siblings across partial preference updates', () => {
+    const policyDir = path.join(tmpDir, 'quota-policy');
+    writeAtomicJson(path.join(policyDir, 'config.json'), {
+      selectedModel: 'gpt-6.2-sol',
+      quotaPolicy: { codexFallbackModel: 'gpt-6-luna', codexCriticalQuotaPct: 18 },
+    });
+    const policyStore = createStateStore(policyDir);
+    assert.deepEqual(policyStore.getConfig().quotaPolicy, {
+      ...DEFAULT_QUOTA_POLICY,
+      codexFallbackModel: 'gpt-6-luna',
+      codexCriticalQuotaPct: 18,
+    });
+    const updated = policyStore.updateConfig({
+      quotaPolicy: { codexLowQuotaPct: 15, codexFallbackEffort: 'medium', agyFallbackSubagentModel: 'inherit' },
+    });
+    assert.deepEqual(updated.quotaPolicy, {
+      ...DEFAULT_QUOTA_POLICY,
+      codexLowQuotaPct: 15,
+      codexCriticalQuotaPct: 15,
+      codexFallbackModel: 'gpt-6-luna',
+      codexFallbackEffort: 'medium',
+      agyFallbackSubagentModel: 'inherit',
+    });
+    assert.equal(updated.selectedModel, 'gpt-6.2-sol');
+    policyStore.updateConfig({ quotaPolicy: { codexFallbackModel: null } });
+    assert.deepEqual(policyStore.getConfig().quotaPolicy, { ...updated.quotaPolicy, codexFallbackModel: null });
   });
 
   it('isolates sessions and active jobs per conversationId', () => {
@@ -513,7 +576,7 @@ describe('summarizer.mjs', () => {
     assert.ok(JSON.stringify(oversized).length <= 3500);
   });
 
-  it('createLogOffloader writes full log and diff files with valid file:// URIs', () => {
+  it('offloads raw artifacts and writes a Markdown report with a bounded, deduplicated timeline', () => {
     const runsDir = path.join(tmpDir, 'runs');
     const offloader = createLogOffloader(runsDir, 'job-offload-1');
 
@@ -522,16 +585,56 @@ describe('summarizer.mjs', () => {
     assert.equal(fs.existsSync(offloader.logPath), true);
 
     offloader.appendEvent('started');
-    offloader.appendEvent({ type: 'command', cmd: 'npm test' });
+    const item = { type: 'commandExecution', command: 'node --test' };
+    offloader.appendEvent({ type: 'item/started', params: { item } });
+    offloader.appendEvent({ type: 'item/completed', params: { item } });
+    offloader.appendEvent({ type: 'item/commandExecution/outputDelta', params: { delta: 'RAW DELTA' } });
+    offloader.appendEvent({ type: 'item.completed', item: { type: 'file_change', changes: [{ path: 'src/a.js' }] } });
+    offloader.appendEvent({ type: 'verify_result', passed: false, command: 'node --test' });
+    offloader.appendEvent({ type: 'no_op_nudge' });
+    offloader.appendEvent({ type: 'error', message: 'Test failure' });
+    offloader.appendEvent({ type: 'error', message: 'Test failure' });
+    assert.deepEqual(offloader.getTimeline(), [
+      'Command: node --test',
+      'Edited src/a.js',
+      'Verification failed: node --test',
+      'Retried after the initial turn made no changes',
+      'Error: Test failure',
+    ]);
+    for (let i = 0; i < 90; i += 1) offloader.appendEvent({ type: 'commandExecution', command: `step-${i}` });
+    assert.equal(offloader.getTimeline().length, 80);
     const bigDiff = 'diff --git a/a.js b/a.js\n' + '+line\n'.repeat(1000);
     offloader.writeDiff(bigDiff);
+    offloader.writeReport(buildReadableRunReport({
+      jobId: 'job-offload-1',
+      status: 'failed',
+      model: 'test-model',
+      effort: 'ultra',
+      elapsedSec: 8,
+      usage: { inputTokens: 100, cachedInputTokens: 50, outputTokens: 10 },
+      hitRate: 0.5,
+      objective: 'Edit a file',
+      summary: 'Updated the file.',
+      filesChanged: ['src/a.js'],
+      diffStat: 'src/a.js | 1 +',
+      verification: { command: 'node --test', passed: false, exitCode: 1, output: 'bad output\n' + 'z'.repeat(3000) + 'HIDDEN TAIL' },
+      timeline: offloader.getTimeline(),
+      logPath: offloader.logPath,
+      diffPath: offloader.diffPath,
+    }));
     offloader.close();
     offloader.appendEvent('after-close-ignored');
 
     const logContent = fs.readFileSync(offloader.logPath, 'utf8');
     assert.ok(logContent.includes('started'));
-    assert.ok(logContent.includes('"cmd":"npm test"'));
+    assert.ok(logContent.includes('RAW DELTA'));
     assert.equal(logContent.includes('after-close-ignored'), false);
     assert.equal(fs.readFileSync(offloader.diffPath, 'utf8'), bigDiff);
+    assert.ok(offloader.reportUri.endsWith('/job-offload-1.md'));
+    const report = fs.readFileSync(offloader.reportPath, 'utf8');
+    for (const expected of ['| Effort | ultra |', '50.0%', 'Edit a file', 'src/a.js | 1 +', '**Failed** (exit 1)', 'bad output', '## Execution Timeline', 'job-offload-1.diff']) {
+      assert.ok(report.includes(expected), expected);
+    }
+    assert.doesNotMatch(report, /RAW DELTA|HIDDEN TAIL/);
   });
 });

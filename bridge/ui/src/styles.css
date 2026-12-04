@@ -28,6 +28,33 @@
   --fb-ring-warning: #a37412;
 
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --ff-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+
+  /* Resolved SEP-1865 tokens with host overrides and light/dark fallbacks */
+  --bg-1: var(--color-background-primary, var(--fb-bg-primary, #ffffff));
+  --bg-2: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
+  --bg-3: var(--color-background-tertiary, var(--fb-bg-tertiary, #e8eaed));
+  --bg-i: var(--color-background-info, var(--fb-bg-info, rgba(0, 122, 204, 0.1)));
+  --bg-d: var(--color-background-danger, var(--fb-bg-danger, rgba(203, 61, 61, 0.1)));
+  --bg-s: var(--color-background-success, var(--fb-bg-success, rgba(66, 138, 62, 0.1)));
+  --bg-w: var(--color-background-warning, var(--fb-bg-warning, rgba(188, 138, 34, 0.12)));
+
+  --tx-1: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  --tx-2: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  --tx-3: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  --tx-i: var(--color-text-info, var(--fb-text-info, #0066b8));
+  --tx-d: var(--color-text-danger, var(--fb-text-danger, #c63636));
+  --tx-s: var(--color-text-success, var(--fb-text-success, #3e8541));
+  --tx-w: var(--color-text-warning, var(--fb-text-warning, #a37412));
+
+  --bd-1: var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
+  --bd-2: var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+
+  --rg-1: var(--color-ring-primary, var(--fb-ring-primary, #007acc));
+  --rg-i: var(--color-ring-info, var(--fb-ring-info, #007acc));
+  --rg-d: var(--color-ring-danger, var(--fb-ring-danger, #c63636));
+  --rg-s: var(--color-ring-success, var(--fb-ring-success, #3e8541));
+  --rg-w: var(--color-ring-warning, var(--fb-ring-warning, #a37412));
 }
 
 :root[data-theme="dark"] {
@@ -97,9 +124,9 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--color-background-primary, var(--fb-bg-primary, #ffffff));
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
-  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  background: var(--bg-1);
+  color: var(--tx-1);
+  font-family: var(--ff-sans);
   font-size: 13px;
   line-height: 1.4;
   -webkit-font-smoothing: antialiased;
@@ -135,8 +162,8 @@ body {
   gap: 8px;
   min-height: 36px;
   padding: 6px 12px;
-  background: var(--color-background-primary, var(--fb-bg-primary, #ffffff));
-  border-bottom: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--bd-2);
 }
 
 .status-left,
@@ -150,7 +177,7 @@ body {
 .status-label {
   font-size: 12px;
   font-weight: 500;
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  color: var(--tx-1);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
@@ -161,9 +188,9 @@ body {
   line-height: 1;
   padding: 3px 6px;
   border-radius: 4px;
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
-  border: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+  background: var(--bg-2);
+  color: var(--tx-2);
+  border: 1px solid var(--bd-2);
   white-space: nowrap;
 }
 
@@ -178,26 +205,26 @@ body {
 
 .dot-ready,
 .dot-success {
-  background: var(--color-text-success, var(--fb-text-success, #3e8541));
+  background: var(--tx-s);
 }
 
 .dot-cooldown,
 .dot-warning {
-  background: var(--color-text-warning, var(--fb-text-warning, #a37412));
+  background: var(--tx-w);
 }
 
 .dot-error,
 .dot-danger {
-  background: var(--color-text-danger, var(--fb-text-danger, #c63636));
+  background: var(--tx-d);
 }
 
 .dot-info {
-  background: var(--color-text-info, var(--fb-text-info, #0066b8));
+  background: var(--tx-i);
 }
 
 .dot-neutral {
   background: transparent;
-  border: 1.5px solid var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  border: 1.5px solid var(--tx-3);
 }
 
 /* Icons */
@@ -211,13 +238,6 @@ body {
 .icon-14 {
   width: 14px;
   height: 14px;
-  display: block;
-  flex-shrink: 0;
-}
-
-.icon-16 {
-  width: 16px;
-  height: 16px;
   display: block;
   flex-shrink: 0;
 }
@@ -245,9 +265,10 @@ button:disabled {
 }
 
 button:focus-visible,
+input:focus-visible,
 select:focus-visible,
 [role="button"]:focus-visible {
-  outline: 2px solid var(--color-ring-primary, var(--fb-ring-primary, #007acc));
+  outline: 2px solid var(--rg-1);
   outline-offset: 1px;
 }
 
@@ -258,13 +279,13 @@ select:focus-visible,
   width: 24px;
   height: 24px;
   border-radius: 4px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
   transition: background-color 120ms ease, color 120ms ease;
 }
 
 .btn-icon:hover:not(:disabled) {
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  background: var(--bg-2);
+  color: var(--tx-1);
 }
 
 .btn-icon-xs {
@@ -285,16 +306,16 @@ select:focus-visible,
   font-size: 11px;
   font-weight: 500;
   border-radius: 4px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
-  border: 1px solid var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
+  color: var(--tx-2);
+  border: 1px solid var(--bd-1);
   background: transparent;
   white-space: nowrap;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
 .btn-ghost:hover:not(:disabled) {
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  background: var(--bg-2);
+  color: var(--tx-1);
 }
 
 .btn-ghost.btn-xs {
@@ -303,17 +324,17 @@ select:focus-visible,
 }
 
 .btn-danger-ghost {
-  color: var(--color-text-danger, var(--fb-text-danger, #c63636));
-  border-color: var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
+  color: var(--tx-d);
+  border-color: var(--bd-1);
 }
 
 .btn-danger-ghost:hover:not(:disabled) {
-  background: var(--color-background-danger, var(--fb-bg-danger, rgba(203, 61, 61, 0.1)));
-  color: var(--color-text-danger, var(--fb-text-danger, #c63636));
+  background: var(--bg-d);
+  color: var(--tx-d);
 }
 
 .btn-danger-ghost:focus-visible {
-  outline-color: var(--color-ring-danger, var(--fb-ring-danger, #c63636));
+  outline-color: var(--rg-d);
 }
 
 .btn-primary {
@@ -325,14 +346,14 @@ select:focus-visible,
   border-radius: 6px;
   font-size: 12px;
   font-weight: 500;
-  background: var(--color-background-tertiary, var(--fb-bg-tertiary, #e8eaed));
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
-  border: 1px solid var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
+  background: var(--bg-3);
+  color: var(--tx-1);
+  border: 1px solid var(--bd-1);
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
+  background: var(--bg-2);
 }
 
 /* Main Content & Sections */
@@ -344,7 +365,7 @@ select:focus-visible,
 
 .section {
   padding: 10px 12px;
-  border-bottom: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+  border-bottom: 1px solid var(--bd-2);
 }
 
 .section:last-child {
@@ -359,13 +380,25 @@ select:focus-visible,
   margin-bottom: 6px;
 }
 
+.section-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .section-title {
-  display: block;
+  display: inline-block;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  color: var(--tx-3);
+}
+
+.section-title[title] {
+  cursor: help;
+  text-decoration: underline dotted var(--bd-1);
+  text-underline-offset: 3px;
 }
 
 .field-group .section-title {
@@ -378,9 +411,9 @@ select:focus-visible,
   line-height: 1;
   padding: 3px 6px;
   border-radius: 4px;
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
-  border: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+  background: var(--bg-2);
+  color: var(--tx-2);
+  border: 1px solid var(--bd-2);
 }
 
 /* Model Select */
@@ -395,9 +428,9 @@ select:focus-visible,
   height: 28px;
   padding: 0 26px 0 8px;
   border-radius: 6px;
-  border: 1px solid var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  border: 1px solid var(--bd-1);
+  background: var(--bg-2);
+  color: var(--tx-1);
   font-family: var(--font-mono);
   font-size: 12px;
   appearance: none;
@@ -407,46 +440,51 @@ select:focus-visible,
 }
 
 .select-control option {
-  background: var(--color-background-primary, var(--fb-bg-primary, #ffffff));
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  background: var(--bg-1);
+  color: var(--tx-1);
 }
 
 .select-chevron {
   position: absolute;
   right: 8px;
   pointer-events: none;
-  color: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  color: var(--tx-3);
 }
 
-/* Effort 4-Way Segmented Control */
+/* Effort Dynamic Segmented Control (wraps cleanly in narrow aux_pane) */
 .segmented {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  display: flex;
+  flex-wrap: wrap;
+  flex-wrap: balance;
   gap: 2px;
   padding: 2px;
   border-radius: 6px;
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  border: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+  background: var(--bg-2);
+  border: 1px solid var(--bd-2);
 }
 
 .seg-btn {
-  height: 24px;
+  flex: 1 1 52px;
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 6px;
   border-radius: 4px;
   font-size: 12px;
   font-weight: 500;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  white-space: nowrap;
+  color: var(--tx-2);
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
   border: 1px solid transparent;
 }
 
 .seg-btn:hover:not(.active):not(:disabled) {
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  color: var(--tx-1);
 }
 
 .seg-btn.active {
-  background: var(--color-background-primary, var(--fb-bg-primary, #ffffff));
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
-  border-color: var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
+  background: var(--bg-1);
+  color: var(--tx-1);
+  border-color: var(--bd-1);
 }
 
 /* Quota Rows */
@@ -470,40 +508,153 @@ select:focus-visible,
 
 .quota-name {
   font-size: 12px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
 }
 
 .quota-bar-track {
+  min-width: 24px;
   height: 5px;
   border-radius: 3px;
-  background: var(--color-background-tertiary, var(--fb-bg-tertiary, #e8eaed));
+  background: var(--bg-3);
   overflow: hidden;
 }
 
 .quota-bar-fill {
   height: 100%;
   border-radius: 3px;
-  background: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  background: var(--tx-2);
   transition: width 220ms ease;
 }
 
 .quota-bar-fill.level-info {
-  background: var(--color-text-info, var(--fb-text-info, #0066b8));
+  background: var(--tx-i);
 }
 
 .quota-bar-fill.level-warning {
-  background: var(--color-text-warning, var(--fb-text-warning, #a37412));
+  background: var(--tx-w);
 }
 
 .quota-bar-fill.level-danger {
-  background: var(--color-text-danger, var(--fb-text-danger, #c63636));
+  background: var(--tx-d);
 }
 
 .quota-meta {
   font-size: 11px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
   white-space: nowrap;
   text-align: right;
+}
+
+/* Collapsible Low-Quota Routing Policy Drawer */
+.policy-toggle-btn {
+  gap: 4px;
+}
+
+.policy-chevron {
+  transition: transform 140ms ease;
+}
+
+.policy-toggle-btn[aria-expanded="true"] .policy-chevron {
+  transform: rotate(180deg);
+}
+
+.policy-drawer {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg-2);
+  border: 1px solid var(--bd-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.policy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.policy-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.policy-row-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--tx-2);
+  white-space: nowrap;
+}
+
+.policy-fields,
+.policy-select-pair,
+.policy-agy-pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.policy-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.policy-op,
+.policy-unit,
+.policy-sep {
+  font-size: 11px;
+  color: var(--tx-3);
+}
+
+.policy-num {
+  width: 44px;
+  height: 24px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--bd-1);
+  background: var(--bg-1);
+  color: var(--tx-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: right;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.policy-num::-webkit-inner-spin-button,
+.policy-num::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.select-control.select-sm {
+  height: 24px;
+  padding: 0 22px 0 6px;
+  font-size: 11px;
+  background: var(--bg-1);
+}
+
+.policy-select-main {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.policy-select-effort {
+  flex: 0 0 76px;
+}
+
+.policy-hint {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--tx-3);
 }
 
 /* Prompt Cache & 7-bar Sparkline */
@@ -523,13 +674,13 @@ select:focus-visible,
 
 .metric-label {
   font-size: 12px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
 }
 
 .metric-value {
   font-size: 13px;
   font-weight: 600;
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  color: var(--tx-1);
 }
 
 .sparkline {
@@ -545,13 +696,13 @@ select:focus-visible,
   flex: 1;
   min-height: 2px;
   border-radius: 2px;
-  background: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  background: var(--tx-3);
   opacity: 0.72;
   transition: height 200ms ease, opacity 120ms ease;
 }
 
 .spark-bar.latest {
-  background: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  background: var(--tx-1);
   opacity: 0.9;
 }
 
@@ -574,13 +725,13 @@ select:focus-visible,
   gap: 3px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  border: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+  background: var(--bg-2);
+  border: 1px solid var(--bd-2);
 }
 
 .job-item.running {
-  background: var(--color-background-info, var(--fb-bg-info, rgba(0, 122, 204, 0.1)));
-  border-color: var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
+  background: var(--bg-i);
+  border-color: var(--bd-1);
 }
 
 .job-top {
@@ -601,7 +752,7 @@ select:focus-visible,
 .job-scope {
   font-size: 12px;
   font-weight: 500;
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  color: var(--tx-1);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -609,7 +760,7 @@ select:focus-visible,
 
 .job-meta {
   font-size: 11px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -618,8 +769,8 @@ select:focus-visible,
   font-size: 10px;
   padding: 1px 4px;
   border-radius: 3px;
-  background: var(--color-background-tertiary, var(--fb-bg-tertiary, #e8eaed));
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  background: var(--bg-3);
+  color: var(--tx-2);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -634,7 +785,7 @@ select:focus-visible,
 .job-activity {
   padding-left: 20px;
   font-size: 12px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -645,8 +796,8 @@ select:focus-visible,
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  border: 1.5px solid var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
-  border-top-color: var(--color-text-info, var(--fb-text-info, #0066b8));
+  border: 1.5px solid var(--bd-1);
+  border-top-color: var(--tx-i);
   flex-shrink: 0;
   animation: spin 1.1s linear infinite;
 }
@@ -696,7 +847,7 @@ select:focus-visible,
     -webkit-mask-image: none;
     mask-image: none;
     animation: none;
-    color: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+    color: var(--tx-3);
   }
 
   .spinner,
@@ -714,8 +865,8 @@ select:focus-visible,
   gap: 6px;
   padding: 5px 8px;
   border-radius: 6px;
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  border: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+  background: var(--bg-2);
+  border: 1px solid var(--bd-2);
 }
 
 .wt-info {
@@ -727,7 +878,7 @@ select:focus-visible,
 }
 
 .wt-icon {
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
 }
 
 .wt-diffstat {
@@ -738,11 +889,11 @@ select:focus-visible,
 }
 
 .diff-ins {
-  color: var(--color-text-success, var(--fb-text-success, #3e8541));
+  color: var(--tx-s);
 }
 
 .diff-del {
-  color: var(--color-text-danger, var(--fb-text-danger, #c63636));
+  color: var(--tx-d);
 }
 
 /* Threads & Recent Rows */
@@ -757,9 +908,9 @@ select:focus-visible,
 
 .recent-row {
   display: grid;
-  grid-template-columns: 6px minmax(0, 1fr) auto auto auto;
+  grid-template-columns: 6px minmax(0, 1fr) auto auto auto auto;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
   min-height: 28px;
   padding: 4px 6px;
@@ -769,13 +920,38 @@ select:focus-visible,
   transition: background-color 120ms ease;
 }
 
-.recent-row:hover {
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
+.recent-row:hover:not(:disabled) {
+  background: var(--bg-2);
+}
+
+.recent-row:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.row-kind {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.03em;
+  padding: 2px 4px;
+  border-radius: 3px;
+  color: var(--tx-3);
+  border: 1px solid var(--bd-2);
+  background: var(--bg-2);
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.recent-row:hover:not(:disabled) .row-kind {
+  color: var(--tx-1);
+  border-color: var(--bd-1);
 }
 
 .row-name {
   font-size: 12px;
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  color: var(--tx-1);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -783,21 +959,21 @@ select:focus-visible,
 
 .row-stat {
   font-size: 11px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
   white-space: nowrap;
 }
 
 .row-time {
   font-size: 11px;
-  color: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  color: var(--tx-3);
   white-space: nowrap;
-  min-width: 44px;
+  min-width: 38px;
   text-align: right;
 }
 
 .empty-line {
   font-size: 12px;
-  color: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  color: var(--tx-3);
   padding: 2px 0;
 }
 
@@ -818,16 +994,16 @@ select:focus-visible,
   width: 36px;
   height: 36px;
   border-radius: 8px;
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
-  border: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+  background: var(--bg-2);
+  color: var(--tx-2);
+  border: 1px solid var(--bd-2);
 }
 
 .auth-title {
   margin: 0;
   font-size: 13px;
   font-weight: 500;
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  color: var(--tx-1);
 }
 
 .auth-device-box {
@@ -835,8 +1011,8 @@ select:focus-visible,
   margin-top: 4px;
   padding: 10px;
   border-radius: 6px;
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  border: 1px solid var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
+  background: var(--bg-2);
+  border: 1px solid var(--bd-1);
   text-align: left;
   display: flex;
   flex-direction: column;
@@ -854,7 +1030,7 @@ select:focus-visible,
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  color: var(--tx-3);
 }
 
 .auth-copy-row {
@@ -869,14 +1045,14 @@ select:focus-visible,
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.08em;
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  color: var(--tx-1);
 }
 
 .auth-url-text {
   flex: 1;
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -885,18 +1061,13 @@ select:focus-visible,
 .auth-hint {
   margin: 0;
   font-size: 11px;
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
 }
 
 /* Skeleton Loader */
 .skel {
   border-radius: 4px;
-  background: linear-gradient(
-    90deg,
-    var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6)) 25%,
-    var(--color-background-tertiary, var(--fb-bg-tertiary, #e8eaed)) 50%,
-    var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6)) 75%
-  );
+  background: linear-gradient(90deg, var(--bg-2) 25%, var(--bg-3) 50%, var(--bg-2) 75%);
   background-size: 200% 100%;
   animation: skel-pulse 1.4s ease-in-out infinite;
 }
@@ -934,29 +1105,29 @@ select:focus-visible,
   margin: 8px 12px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
-  border: 1px solid var(--color-border-primary, var(--fb-border-primary, rgba(0, 0, 0, 0.12)));
+  background: var(--bg-2);
+  border: 1px solid var(--bd-1);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   font-size: 11px;
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  color: var(--tx-1);
 }
 
 .toast.toast-error {
-  background: var(--color-background-danger, var(--fb-bg-danger, rgba(203, 61, 61, 0.1)));
-  color: var(--color-text-danger, var(--fb-text-danger, #c63636));
+  background: var(--bg-d);
+  color: var(--tx-d);
 }
 
 .toast.toast-success {
-  background: var(--color-background-success, var(--fb-bg-success, rgba(66, 138, 62, 0.1)));
-  color: var(--color-text-success, var(--fb-text-success, #3e8541));
+  background: var(--bg-s);
+  color: var(--tx-s);
 }
 
 .toast.toast-warning {
-  background: var(--color-background-warning, var(--fb-bg-warning, rgba(188, 138, 34, 0.12)));
-  color: var(--color-text-warning, var(--fb-text-warning, #a37412));
+  background: var(--bg-w);
+  color: var(--tx-w);
 }
 
 .toast-msg {
@@ -974,24 +1145,11 @@ select:focus-visible,
   flex-shrink: 0;
 }
 
-/* Focus ring variants */
-.ring-info:focus-visible {
-  outline-color: var(--color-ring-info, var(--fb-ring-info, #007acc));
-}
-
-.ring-success:focus-visible {
-  outline-color: var(--color-ring-success, var(--fb-ring-success, #3e8541));
-}
-
-.ring-warning:focus-visible {
-  outline-color: var(--color-ring-warning, var(--fb-ring-warning, #a37412));
-}
-
 /* Plugin Version Footer & Collapsible Lifecycle Drawer */
 .plugin-footer {
   margin-top: auto;
-  border-top: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
-  background: var(--color-background-primary, var(--fb-bg-primary, #ffffff));
+  border-top: 1px solid var(--bd-2);
+  background: var(--bg-1);
 }
 
 .plugin-footer-bar {
@@ -1005,7 +1163,7 @@ select:focus-visible,
 
 .plugin-version-text {
   font-size: 11px;
-  color: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  color: var(--tx-3);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1027,9 +1185,9 @@ select:focus-visible,
   border-radius: 4px;
   font-size: 10px;
   font-weight: 500;
-  background: var(--color-background-warning, var(--fb-bg-warning, rgba(188, 138, 34, 0.12)));
-  color: var(--color-text-warning, var(--fb-text-warning, #a37412));
-  border: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
+  background: var(--bg-w);
+  color: var(--tx-w);
+  border: 1px solid var(--bd-2);
 }
 
 .plugin-toggle-btn {
@@ -1046,8 +1204,8 @@ select:focus-visible,
 
 .plugin-drawer {
   padding: 8px 12px;
-  border-bottom: 1px solid var(--color-border-secondary, var(--fb-border-secondary, rgba(0, 0, 0, 0.07)));
-  background: var(--color-background-secondary, var(--fb-bg-secondary, #f4f5f6));
+  border-bottom: 1px solid var(--bd-2);
+  background: var(--bg-2);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1068,11 +1226,11 @@ select:focus-visible,
 }
 
 .plugin-meta-key {
-  color: var(--color-text-tertiary, var(--fb-text-tertiary, #757f88));
+  color: var(--tx-3);
 }
 
 .plugin-meta-val {
-  color: var(--color-text-secondary, var(--fb-text-secondary, #4a5158));
+  color: var(--tx-2);
 }
 
 .mono-trunc {
@@ -1089,8 +1247,8 @@ select:focus-visible,
   padding: 4px 6px;
   border-radius: 4px;
   font-size: 11px;
-  background: var(--color-background-warning, var(--fb-bg-warning, rgba(188, 138, 34, 0.12)));
-  color: var(--color-text-warning, var(--fb-text-warning, #a37412));
+  background: var(--bg-w);
+  color: var(--tx-w);
 }
 
 .plugin-cmd-list {
@@ -1109,6 +1267,5 @@ select:focus-visible,
 
 .plugin-cmd-label {
   font-size: 11px;
-  color: var(--color-text-primary, var(--fb-text-primary, #1d1f21));
+  color: var(--tx-1);
 }
-
