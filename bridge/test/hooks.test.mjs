@@ -193,6 +193,61 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     assert.equal(res4.code, 0);
     assert.equal(res4.parsed.terminationBehavior, 'terminate');
     assert.equal(store.getSession('conv-combined-cmd'), null);
+
+    // 5. Leading consecutive slash command chains activate /codex and /codex-off cleanly
+    const resChainOn = await runHook(
+      'session-gate.mjs',
+      {
+        conversationId: 'conv-chain-cmd',
+        modelName: 'gemini-4-neon-high',
+        lastUserInput: '/grill-me /codex design the queue',
+        workspacePaths: [workspaceDir],
+      },
+      { PLUGIN_DATA: dataDir },
+    );
+    assert.equal(resChainOn.code, 0);
+    assert.equal(resChainOn.parsed.terminationBehavior, undefined);
+    assert.equal(store.getSession('conv-chain-cmd')?.enabled, true);
+
+    const resChainOff = await runHook(
+      'session-gate.mjs',
+      {
+        conversationId: 'conv-chain-cmd',
+        modelName: 'gemini-4-neon-high',
+        lastUserInput: '/plan /codex-off back to normal',
+        workspacePaths: [workspaceDir],
+      },
+      { PLUGIN_DATA: dataDir },
+    );
+    assert.equal(resChainOff.code, 0);
+    assert.equal(store.getSession('conv-chain-cmd')?.enabled, false);
+
+    // 6. Chaining /swarm with /codex at start of prompt IS rejected, while prose mentions remain ignored
+    const resChainConflict = await runHook(
+      'session-gate.mjs',
+      {
+        conversationId: 'conv-chain-conflict',
+        modelName: 'gemini-4-neon-high',
+        lastUserInput: '/grill-me /swarm /codex do both',
+        workspacePaths: [workspaceDir],
+      },
+      { PLUGIN_DATA: dataDir },
+    );
+    assert.equal(resChainConflict.parsed.terminationBehavior, 'terminate');
+    assert.equal(store.getSession('conv-chain-conflict'), null);
+
+    const resChainProse = await runHook(
+      'session-gate.mjs',
+      {
+        conversationId: 'conv-chain-prose',
+        modelName: 'gemini-4-neon-high',
+        lastUserInput: 'Compare /grill-me /codex with /plan',
+        workspacePaths: [workspaceDir],
+      },
+      { PLUGIN_DATA: dataDir },
+    );
+    assert.deepEqual(resChainProse.parsed, {});
+    assert.equal(store.getSession('conv-chain-prose'), null);
   });
 
   it('session-gate allows /codex after concluded or all-killed swarm with anti-swarm-tool reminder', async () => {

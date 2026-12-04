@@ -14,6 +14,7 @@ import {
   isPathInsideWorkspace,
 } from '../platform.mjs';
 import { createStateStore, DEFAULT_QUOTA_POLICY, normalizeQuotaPolicy, writeAtomicJson } from '../state-store.mjs';
+import { parseAgyUsageOutput } from '../server.mjs';
 import {
   ANTI_DEFENSIVE_PREFIX,
   buildClosedWorldPrompt,
@@ -177,6 +178,7 @@ describe('state-store.mjs', () => {
   });
 
   it('normalizes quota thresholds and falls back to valid policy values', () => {
+    assert.equal(DEFAULT_QUOTA_POLICY.codexFallbackEffort, 'high');
     assert.deepEqual(normalizeQuotaPolicy(), DEFAULT_QUOTA_POLICY);
     assert.deepEqual(normalizeQuotaPolicy({
       codexLowQuotaPct: 12.6,
@@ -303,6 +305,67 @@ describe('state-store.mjs', () => {
 
     assert.equal(store.resetThread('*'), 1);
     assert.equal(store.getThreads().length, 0);
+  });
+
+  it('isolates threads per conversationId while preserving legacy 2-arg lookup and targeted key reset', () => {
+    const wsHash = store.hashWorkspace('D:\\Project\\conv-isolation');
+    const tA = store.upsertThread({
+      workspaceHash: wsHash,
+      conversationId: 'conv-alpha',
+      scopeKey: 'backend-auth',
+      threadId: 'thr_alpha',
+      model: 'gpt-6.2-sol',
+      turns: 1,
+    });
+    const tB = store.upsertThread({
+      workspaceHash: wsHash,
+      conversationId: 'conv-beta',
+      scopeKey: 'backend-auth',
+      threadId: 'thr_beta',
+      model: 'gpt-6.2-sol',
+      turns: 1,
+    });
+
+    assert.notEqual(tA.key, tB.key);
+    assert.equal(store.getThread(wsHash, 'backend-auth', 'conv-alpha')?.threadId, 'thr_alpha');
+    assert.equal(store.getThread(wsHash, 'backend-auth', 'conv-beta')?.threadId, 'thr_beta');
+    assert.equal(store.getThread(wsHash, 'backend-auth', 'conv-gamma'), null);
+
+    // Resetting by composite key only removes conv-alpha's thread
+    assert.equal(store.resetThread(tA.key), 1);
+    assert.equal(store.getThread(wsHash, 'backend-auth', 'conv-alpha'), null);
+    assert.equal(store.getThread(wsHash, 'backend-auth', 'conv-beta')?.threadId, 'thr_beta');
+
+    assert.equal(store.resetThread('*'), 1);
+    assert.equal(store.getThreads().length, 0);
+  });
+
+  it('parses real agy usage TSV output into structured Gemini & Claude/GPT quota windows', () => {
+    const nowMs = Date.parse('2026-12-04T10:00:00Z');
+    const sample = [
+      'Gemini Models\tWeekly Limit Remaining\t22%\t2026-12-09T03:08:15Z',
+      'Gemini Models\tFive Hour Limit Remaining\t70%\t2026-12-04T12:08:40Z',
+      'Claude and GPT models\tWeekly Limit Remaining\t80%\t2026-12-10T14:55:50Z',
+      'Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z',
+    ].join('\n');
+
+    const parsed = parseAgyUsageOutput(sample, { ...DEFAULT_QUOTA_POLICY, agyLowQuotaPct: 25 }, nowMs);
+    assert.equal(parsed.source, 'agy-cli');
+    assert.equal(parsed.gemini.weeklyRemainingPct, 22);
+    assert.equal(parsed.gemini.fiveHourRemainingPct, 70);
+    assert.equal(parsed.gemini.fiveHourResetsInSec, 7720);
+    assert.equal(parsed.claudeGpt.weeklyRemainingPct, 80);
+    assert.equal(parsed.claudeGpt.fiveHourRemainingPct, 100);
+    assert.equal(parsed.claudeGpt.fiveHourResetsInSec, null);
+    assert.equal(parsed.pressure, 'low');
+
+    const crit = parseAgyUsageOutput(
+      'Gemini Models\tFive Hour Limit Remaining\t8%\t2026-12-04T12:00:00Z\n',
+      { ...DEFAULT_QUOTA_POLICY, agyLowQuotaPct: 25 },
+      nowMs,
+    );
+    assert.equal(crit.pressure, 'critical');
+    assert.equal(parseAgyUsageOutput('unrecognized text'), null);
   });
 
   it('trips, auto-expires, and clears circuit cooldown state', () => {

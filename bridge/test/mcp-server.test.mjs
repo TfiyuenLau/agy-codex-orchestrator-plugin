@@ -44,6 +44,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
         ...process.env, PLUGIN_DATA: dataDir,
         CODEX_CLI_PATH: path.join(tmpDir, 'unavailable-codex'),
         CODEX_HOME: path.join(tmpDir, 'codex-config'),
+        CODEX_DISABLE_AGY_USAGE: '1',
       },
       stderr: 'pipe',
     });
@@ -294,7 +295,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     bridge = createCodexBridgeServer({
       dataDir,
       driverManager: mockDriver,
-      env: { ...process.env, CODEX_COOLDOWN_SEC: '600', CODEX_TASK_MAX_ROUNDS: '2' },
+      env: { ...process.env, CODEX_COOLDOWN_SEC: '600', CODEX_TASK_MAX_ROUNDS: '2', CODEX_DISABLE_AGY_USAGE: '1' },
     });
     bridge.stateStore.updateConfig({ defaultEffort: 'auto' });
 
@@ -476,7 +477,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.equal(clearRes.structuredContent.circuit.status, 'ready');
   });
 
-  it('honors model efforts and pins, and lowers Auto effort when quota is low', async () => {
+  it('honors model efforts and pins, and keeps high fallback effort by default under low quota', async () => {
     let effortUsed;
     turnBehavior = async ({ effort }) => {
       effortUsed = effort;
@@ -500,7 +501,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     await setEffort('auto');
     usedQuota = 75;
     const reviewReceipt = await review();
-    assert.equal(effortUsed, 'medium');
+    assert.equal(effortUsed, 'high');
     assert.equal(reviewReceipt.quotaPressure, 'low');
     assert.match(reviewReceipt.quotaAdvisory, /25\.0%/);
     const { quota } = await call('codex_manage', { action: 'status' });
@@ -511,7 +512,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
       fiveHourResetsInSec: 3600,
       weeklyResetsInSec: 86400,
       pressure: 'low',
-      recommendedMaxEffort: 'medium',
+      recommendedMaxEffort: 'high',
       advisory: reviewReceipt.quotaAdvisory,
       policy: DEFAULT_QUOTA_POLICY,
     });
@@ -519,7 +520,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     usedQuota = 90;
     const job = await call('codex_dispatch', { scopeKey: 'quota-execute', cwd: repoDir });
     const collected = await call('codex_collect', { jobId: job.jobId });
-    assert.equal(effortUsed, 'low');
+    assert.equal(effortUsed, 'high');
     assert.equal(collected.quotaPressure, 'critical');
     await review('ultra');
     assert.equal(effortUsed, 'ultra');
@@ -576,5 +577,42 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.equal(critical.quotaPressure, 'critical');
     assert.equal(calls.at(-1).model, 'gpt-6.2-sol');
     assert.equal(calls.at(-1).effort, 'medium');
+  });
+
+  it('isolates Codex threads per conversationId while reusing threads within the same conversation', async () => {
+    usedQuota = 20;
+    const seen = [];
+    let counter = 0;
+    turnBehavior = async ({ threadId }) => {
+      counter += 1;
+      const resolvedThreadId = threadId || `thr_iso_${counter}`;
+      seen.push({ receivedThreadId: threadId, returnedThreadId: resolvedThreadId });
+      return { threadId: resolvedThreadId, assistantText: 'Done.' };
+    };
+    const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).structuredContent;
+    const runScoped = async (conversationId) => {
+      const { jobId } = await call('codex_dispatch', {
+        scopeKey: 'shared-domain',
+        conversationId,
+        cwd: repoDir,
+      });
+      return call('codex_collect', { jobId });
+    };
+
+    const r1 = await runScoped('conv-session-1');
+    const r2 = await runScoped('conv-session-1');
+    const r3 = await runScoped('conv-session-2');
+
+    assert.equal(seen[0].receivedThreadId, null);
+    assert.equal(seen[1].receivedThreadId, r1.threadId);
+    assert.equal(r2.threadId, r1.threadId);
+    assert.equal(seen[2].receivedThreadId, null);
+    assert.notEqual(r3.threadId, r1.threadId);
+
+    const state = await call('app_get_state');
+    const domainThreads = state.threads.filter((t) => t.scopeKey === 'shared-domain');
+    assert.equal(domainThreads.length, 2);
+    assert.ok(domainThreads.some((t) => t.conversationId === 'conv-session-1'));
+    assert.ok(domainThreads.some((t) => t.conversationId === 'conv-session-2'));
   });
 });

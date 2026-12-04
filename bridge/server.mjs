@@ -122,11 +122,147 @@ function resolveEffort({
   if (override && override !== 'auto') return supported(override) ? override : fallback;
 
   const constrained = quotaPressure === 'low' || quotaPressure === 'critical';
-  const automaticDefault = mode === 'review'
-    ? (constrained ? 'medium' : 'high')
-    : (constrained ? 'low' : 'medium');
-  const automatic = mode === 'execute' && constrained ? policy.codexFallbackEffort || 'low' : automaticDefault;
-  return [automatic, automaticDefault, fallback].find(supported) ?? supportedEfforts[0]?.id;
+  const configuredFallback = policy?.codexFallbackEffort?.trim().toLowerCase() || 'high';
+  const automaticDefault = mode === 'review' ? 'high' : (constrained ? configuredFallback : 'medium');
+  const automatic = constrained ? configuredFallback : automaticDefault;
+  return [automatic, ...(constrained ? ['high', 'medium'] : []), automaticDefault, fallback].find(supported) ?? supportedEfforts[0]?.id;
+}
+
+export function parseAgyUsageOutput(text, policy = DEFAULT_QUOTA_POLICY, nowMs = Date.now()) {
+  if (!text || typeof text !== 'string') return null;
+  const gemini = {
+    fiveHourRemainingPct: null,
+    fiveHourResetsInSec: null,
+    weeklyRemainingPct: null,
+    weeklyResetsInSec: null,
+  };
+  const claudeGpt = {
+    fiveHourRemainingPct: null,
+    fiveHourResetsInSec: null,
+    weeklyRemainingPct: null,
+    weeklyResetsInSec: null,
+  };
+  let parsedAny = false;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const cols = line.split('\t').map((c) => c.trim());
+    if (cols.length < 3) continue;
+    const [group, label, pctRaw, resetRaw] = cols;
+    const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(pctRaw);
+    if (!pctMatch) continue;
+    const pct = Math.max(0, Math.min(100, Math.round(Number(pctMatch[1]))));
+
+    let resetsInSec = null;
+    if (resetRaw) {
+      const ts = Date.parse(resetRaw);
+      if (Number.isFinite(ts) && ts > 86400 * 1000 * 365) {
+        resetsInSec = Math.max(0, Math.round((ts - nowMs) / 1000));
+      }
+    }
+
+    const target = /gemini/i.test(group)
+      ? gemini
+      : /claude|gpt/i.test(group)
+        ? claudeGpt
+        : null;
+    if (!target) continue;
+
+    if (/five\s*hour|5h/i.test(label)) {
+      target.fiveHourRemainingPct = pct;
+      target.fiveHourResetsInSec = resetsInSec;
+      parsedAny = true;
+    } else if (/weekly|7d|week/i.test(label)) {
+      target.weeklyRemainingPct = pct;
+      target.weeklyResetsInSec = resetsInSec;
+      parsedAny = true;
+    }
+  }
+
+  if (!parsedAny) return null;
+  const agyLow = Number(policy?.agyLowQuotaPct) || DEFAULT_QUOTA_POLICY.agyLowQuotaPct;
+  const agyCrit = Math.min(10, agyLow);
+  const minGemini = Math.min(
+    gemini.fiveHourRemainingPct ?? Infinity,
+    gemini.weeklyRemainingPct ?? Infinity,
+  );
+  const pressure = !Number.isFinite(minGemini)
+    ? 'normal'
+    : minGemini <= agyCrit
+      ? 'critical'
+      : minGemini <= agyLow
+        ? 'low'
+        : 'normal';
+
+  return {
+    source: 'agy-cli',
+    gemini,
+    claudeGpt,
+    pressure,
+  };
+}
+
+function resolveAgyCommand(env = process.env) {
+  const override = env?.AGY_CLI_PATH?.trim();
+  if (override) return override;
+  if (isWindows) {
+    const localAppData = env?.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const winCandidate = path.join(localAppData, 'agy', 'bin', 'agy.exe');
+    if (fs.existsSync(winCandidate)) return winCandidate;
+  } else {
+    const homeCandidate = path.join(os.homedir(), '.local', 'bin', 'agy');
+    if (fs.existsSync(homeCandidate)) return homeCandidate;
+  }
+  return 'agy';
+}
+
+function runAgyUsageCommand(env = process.env, timeoutMs = 12000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (out) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(out);
+    };
+    let child;
+    try {
+      child = spawnSafe(resolveAgyCommand(env), ['usage'], {
+        env,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        useShell: false,
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+    const chunks = [];
+    let bytes = 0;
+    child.stdout?.on('data', (chunk) => {
+      if (bytes < 16384) {
+        chunks.push(chunk);
+        bytes += chunk.length;
+      }
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      finish(null);
+    }, timeoutMs);
+    timer.unref?.();
+    child.on('error', () => finish(null));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        finish(null);
+        return;
+      }
+      finish(Buffer.concat(chunks).toString('utf8'));
+    });
+  });
 }
 
 function quotaWindow(window) {
@@ -148,17 +284,17 @@ function quotaSnapshot(rateLimits) {
   };
 }
 
-function computeQuotaAdvisory({ quota, circuit, supportedEfforts = [], policy = DEFAULT_QUOTA_POLICY }) {
+function computeQuotaAdvisory({ quota, circuit, supportedEfforts = [], policy = DEFAULT_QUOTA_POLICY, agyQuota = null }) {
   const fiveHourRemainingPct = quota.fiveHour.remainingPercent;
   const weeklyRemainingPct = quota.weekly.remainingPercent;
   const minRemaining = Math.min(fiveHourRemainingPct ?? Infinity, weeklyRemainingPct ?? Infinity);
   const cooldown = circuit.status === 'cooldown';
-  const { codexLowQuotaPct, codexCriticalQuotaPct, codexFallbackModel } = policy;
+  const { codexLowQuotaPct, codexCriticalQuotaPct, codexFallbackModel, codexFallbackEffort } = policy;
   const pressure = cooldown || minRemaining <= codexCriticalQuotaPct
     ? 'critical'
     : minRemaining <= codexLowQuotaPct ? 'low' : 'normal';
-  const candidates = pressure === 'normal' ? [] : ['low', 'minimal', 'none'];
-  if (pressure === 'low') candidates.unshift('medium');
+  const targetFallbackEffort = codexFallbackEffort || 'high';
+  const candidates = pressure === 'normal' ? [] : [targetFallbackEffort, 'high', 'medium', 'low'];
   const recommendedMaxEffort = candidates.find((id) =>
     !supportedEfforts.length || supportedEfforts.some((effort) => effort.id === id),
   ) ?? null;
@@ -170,7 +306,7 @@ function computeQuotaAdvisory({ quota, circuit, supportedEfforts = [], policy = 
   } else if (pressure !== 'normal') {
     advisory = `Quota remaining is ${minRemaining.toFixed(1)}% in the tightest window.`;
     if (pressure === 'low' && codexFallbackModel) advisory += ` Configured fallback model is ${codexFallbackModel}.`;
-    if (recommendedMaxEffort) advisory += ` Prefer ${recommendedMaxEffort} effort or lower.`;
+    if (recommendedMaxEffort) advisory += ` Configured low-quota effort is ${recommendedMaxEffort}.`;
   }
   return {
     source: quota.source,
@@ -182,6 +318,7 @@ function computeQuotaAdvisory({ quota, circuit, supportedEfforts = [], policy = 
     recommendedMaxEffort,
     advisory,
     policy,
+    ...(agyQuota ? { agy: agyQuota } : {}),
   };
 }
 
@@ -682,6 +819,48 @@ export function createCodexBridgeServer({
     return cachedModels;
   }
 
+  let cachedAgyUsage = { text: null, fetchedAt: 0 };
+  let agyUsageInFlight = null;
+
+  function fetchAgyUsageOnce() {
+    if (agyUsageInFlight) return agyUsageInFlight;
+    agyUsageInFlight = runAgyUsageCommand(env)
+      .then((text) => {
+        if (text) {
+          cachedAgyUsage = { text, fetchedAt: Date.now() };
+        } else if (!cachedAgyUsage.fetchedAt) {
+          cachedAgyUsage = { text: null, fetchedAt: Date.now() };
+        }
+        return cachedAgyUsage.text;
+      })
+      .catch(() => cachedAgyUsage.text)
+      .finally(() => {
+        agyUsageInFlight = null;
+      });
+    return agyUsageInFlight;
+  }
+
+  async function refreshAgyQuota(policy = normalizeQuotaPolicy(stateStore.getConfig().quotaPolicy), { force = false } = {}) {
+    if (env?.CODEX_DISABLE_AGY_USAGE === '1' || env?.CODEX_TEST_OFFLINE === '1') {
+      return null;
+    }
+    const now = Date.now();
+    if (!force && cachedAgyUsage.fetchedAt && now - cachedAgyUsage.fetchedAt < 60000) {
+      return parseAgyUsageOutput(cachedAgyUsage.text, policy, now);
+    }
+    // Stale-while-revalidate when we already have a prior snapshot so UI polling stays instant
+    if (!force && cachedAgyUsage.text) {
+      fetchAgyUsageOnce();
+      return parseAgyUsageOutput(cachedAgyUsage.text, policy, now);
+    }
+    try {
+      const text = await fetchAgyUsageOnce();
+      return parseAgyUsageOutput(text, policy, Date.now());
+    } catch {
+      return null;
+    }
+  }
+
   async function refreshQuota() {
     try {
       const limits = await driverManager.getRateLimits();
@@ -692,12 +871,17 @@ export function createCodexBridgeServer({
     return quotaSnapshot(lastOfficialRateLimits);
   }
 
-  function getQuotaAdvisory(supportedEfforts, policy = normalizeQuotaPolicy(stateStore.getConfig().quotaPolicy)) {
+  function getQuotaAdvisory(
+    supportedEfforts,
+    policy = normalizeQuotaPolicy(stateStore.getConfig().quotaPolicy),
+    agyQuota = null,
+  ) {
     return computeQuotaAdvisory({
       quota: quotaSnapshot(lastOfficialRateLimits),
       circuit: stateStore.getCircuitState(),
       supportedEfforts,
       policy,
+      agyQuota,
     });
   }
 
@@ -768,13 +952,13 @@ export function createCodexBridgeServer({
     const isolated = mode === 'review' ? false : Boolean(args.isolated);
 
     const workspaceHash = stateStore.hashWorkspace(cwd);
-    const scopeId = `${workspaceHash}:${scopeKey}`;
+    const scopeId = `${workspaceHash}:${conversationId}:${scopeKey}`;
     const currentRound = Number.isFinite(Number(args.round))
       ? Math.max(1, Math.floor(Number(args.round)))
       : (scopeRounds.get(scopeId) || 0) + 1;
 
-    // 3. Thread lookup & lossless rotation
-    const existingThread = stateStore.getThread(workspaceHash, scopeKey);
+    // 3. Thread lookup & lossless rotation (strictly scoped to Master conversationId)
+    const existingThread = stateStore.getThread(workspaceHash, scopeKey, conversationId);
     const rotation = shouldRotateThread(existingThread, {
       maxTurns: THREAD_MAX_TURNS,
       idleMs: THREAD_IDLE_MS,
@@ -1114,9 +1298,9 @@ export function createCodexBridgeServer({
         }
       }
 
-      // Update cached thread state
+      // Update cached thread state (isolated per Master conversationId)
       if (job.threadId && finalStatus !== 'canceled') {
-        const prev = rotation.rotate ? null : stateStore.getThread(workspaceHash, scopeKey);
+        const prev = rotation.rotate ? null : stateStore.getThread(workspaceHash, scopeKey, conversationId);
         const prevRuns = Array.isArray(prev?.recentRuns) ? prev.recentRuns : [];
         const nextRuns = [
           ...prevRuns.slice(-7),
@@ -1125,6 +1309,7 @@ export function createCodexBridgeServer({
         stateStore.upsertThread({
           workspaceHash,
           scopeKey,
+          conversationId,
           threadId: job.threadId,
           model: effectiveModel || prev?.model || null,
           turns: (prev?.turns || 0) + 1,
@@ -1421,8 +1606,13 @@ export function createCodexBridgeServer({
   // Shared control handler used by both `codex_manage` and `app_control`
   async function handleControlAction({ action, jobId, scopeKey, cwd, worktreePath }) {
     if (action === 'status') {
-      const [modelsInfo, quota] = await Promise.all([refreshAvailableModels(), refreshQuota()]);
       const config = stateStore.getConfig();
+      const policy = normalizeQuotaPolicy(config.quotaPolicy);
+      const [modelsInfo, quota, agyQuota] = await Promise.all([
+        refreshAvailableModels(),
+        refreshQuota(),
+        refreshAgyQuota(policy),
+      ]);
       const selected = config.selectedModel || modelsInfo.defaultModel;
       const supportedEfforts = modelsInfo.available.find((model) => model.id === selected)?.supportedEfforts;
       const circuit = stateStore.getCircuitState();
@@ -1439,7 +1629,7 @@ export function createCodexBridgeServer({
         ok: true,
         driver: driverManager.getActiveDriverName(),
         circuit,
-        quota: computeQuotaAdvisory({ quota, circuit, supportedEfforts, policy: normalizeQuotaPolicy(config.quotaPolicy) }),
+        quota: computeQuotaAdvisory({ quota, circuit, supportedEfforts, policy, agyQuota }),
         runningCount: getRunningJobsCount(),
         maxConcurrency: LOCAL_CONCURRENCY,
         activeJobs,
@@ -1641,7 +1831,9 @@ export function createCodexBridgeServer({
       _meta: APP_ONLY_META,
     },
     async () => {
-      const [driverStatus, authStatus, modelsInfo, quota] = await Promise.all([
+      const config = stateStore.getConfig();
+      const policy = normalizeQuotaPolicy(config.quotaPolicy);
+      const [driverStatus, authStatus, modelsInfo, quota, agyQuota] = await Promise.all([
         driverManager.getStatus().catch((err) => ({
           active: driverManager.getActiveDriverName(),
           status: 'unavailable',
@@ -1655,9 +1847,9 @@ export function createCodexBridgeServer({
         })),
         refreshAvailableModels({ force: false }),
         refreshQuota(),
+        refreshAgyQuota(policy),
       ]);
 
-      const config = stateStore.getConfig();
       const selected = config.selectedModel || modelsInfo.defaultModel || '';
       const circuit = stateStore.getCircuitState();
       const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
@@ -1732,7 +1924,9 @@ export function createCodexBridgeServer({
         }));
 
       const threads = stateStore.getThreads().map((t) => ({
+        key: t.key || null,
         scopeKey: t.scopeKey,
+        conversationId: t.conversationId || null,
         turns: Number(t.turns) || 0,
         maxTurns: THREAD_MAX_TURNS,
         hitRate: t.cacheHitRate ?? t.hitRate ?? null,
@@ -1792,7 +1986,8 @@ export function createCodexBridgeServer({
           source: quota.source,
           fiveHour: { ...quota.fiveHour, ...localQuota.fiveHour },
           weekly: { ...quota.weekly, ...localQuota.weekly },
-          policy: normalizeQuotaPolicy(config.quotaPolicy),
+          policy,
+          ...(agyQuota ? { agy: agyQuota } : {}),
         },
         cache,
         activeJobs: [...activeJobMap.values()],

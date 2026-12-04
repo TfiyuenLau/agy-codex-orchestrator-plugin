@@ -496,19 +496,26 @@ select:focus-visible,
 
 .quota-row {
   display: grid;
-  grid-template-columns: 48px 1fr auto;
+  grid-template-columns: 62px 1fr auto;
   align-items: center;
   gap: 8px;
   min-height: 20px;
 }
 
 .quota-row.local-mode {
-  grid-template-columns: 48px 1fr;
+  grid-template-columns: 62px 1fr;
+}
+
+.quota-row.quota-group-start {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--bd-2);
 }
 
 .quota-name {
   font-size: 12px;
   color: var(--tx-2);
+  white-space: nowrap;
 }
 
 .quota-bar-track {
@@ -647,7 +654,7 @@ select:focus-visible,
 }
 
 .policy-select-effort {
-  flex: 0 0 76px;
+  flex: 0 0 82px;
 }
 
 .policy-hint {

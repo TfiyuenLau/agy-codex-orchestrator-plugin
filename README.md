@@ -6,12 +6,12 @@
 
 **Antigravity（AGY）原生第三独立工作模式 `/codex`**
 
-将 **Gemini AI Pro（单模型主控 + 原生子代理）** 与 **ChatGPT Plus（离线 `@openai/codex` CLI）** 合二为一的异构单跳编排插件。
+以 **单模型 Superagent 主控** 统一编排 **AGY 原生子代理（Gemini 模型族）** 与 **Codex 离线子代理（OpenAI Codex CLI）** 的异构单跳协同插件。
 
 [![Version](https://img.shields.io/badge/version-1.0.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#安装与生命周期管理)
-[![Tests](https://img.shields.io/badge/tests-57%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
+[![Tests](https://img.shields.io/badge/tests-65%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
 
 **简体中文** · [English](README_en.md)
 
@@ -21,47 +21,81 @@
 
 ## 目录
 
-- [为什么需要 `codex-orchestrator`？](#为什么需要-codex-orchestrator)
-- [核心特性](#核心特性)
+- [设计理念：Superagent + 双族 Subagents](#设计理念superagent--双族-subagents)
+- [核心机制与四大底层支撑](#核心机制与四大底层支撑)
+- [原生侧栏控制台（MCP App）](#原生侧栏控制台mcp-app)
 - [前置条件](#前置条件)
 - [安装与生命周期管理](#安装与生命周期管理)
 - [日常使用指南](#日常使用指南)
-- [架构设计与安全边界](#架构设计与安全边界)
+- [架构总览与安全红线](#架构总览与安全红线)
 - [开发、构建与测试验证](#开发构建与测试验证)
-- [仓库结构与设计文档](#仓库结构与设计文档)
+- [仓库结构](#仓库结构)
 - [常见问题（FAQ）](#常见问题faq)
 
 ---
 
-## 为什么需要 `codex-orchestrator`？
+## 设计理念：Superagent + 双族 Subagents
 
-如果你同时拥有 **Gemini AI Pro**（Antigravity）与 **ChatGPT Plus**（Codex CLI）双订阅，日常高强度编码常面临两个痛点：
-1. **单用 AGY 额度消耗快**：多文件后端实现、机械重构与反复单测自愈会让主模型上下文迅速膨胀并消耗大量 Pro 额度。
-2. **直接操作 Codex 心智负担重**：`gpt-6.2-sol` 虽在后端与离线单测上实力强劲，但默认高防御、偏保守且需要单独切出终端/桌面客户端。
+如果你同时拥有 **Gemini AI Pro（Antigravity）** 与 **ChatGPT Plus（`@openai/codex` CLI）** 双订阅，传统单模型或手工切终端的做法通常会同时遇到两个瓶颈：
+- **主模型上下文膨胀、Pro 额度消耗过快**：多文件后端实现、机械重构与反复单测自愈把主控上下文塞满，吞噬高阶推理额度。
+- **双订阅割裂、手动驾驭 Codex 心智负担重**：`gpt-6.2-sol` 等模型擅长离线后端与严苛审阅，但默认偏保守、缺少结构化契约约束，且需要单独切换客户端或终端。
 
-`codex-orchestrator` 在 Antigravity 内开辟了与原生 **Orchestrator**、**`/swarm`** 并列的**第三独立工作模式 `/codex`**：
-- **无需打开 Codex 桌面应用**：通过官方 `@openai/codex` CLI 与标准 OAuth2 登录，由本地零端口 Stdio MCP Bridge 透明驱动。
-- **平时 0 干扰、0 常驻 Token**：不安装全局 `rules/AGENTS.md`，未主动输入 `/codex` 时由生命周期 Hook 物理拦截隔离。
-- **主控轻量清醒**：主控（如 Gemini Neon / Carbon / Opus）只负责规划、前端/调研分派、审阅 Diff 与最终合入；底层海量的命令执行与试错全部卸载到本地日志文件中，回执硬性压缩至 **`<= 3,500` 字符**。
+`codex-orchestrator` 在 Antigravity 内提供与原生 **Orchestrator**、**`/swarm`** 并列的**第三独立模式 `/codex`**，将角色清晰划分为 **Superagent 主控层** 与 **双族异构 Subagents 执行层**：
+
+| 角色层级 | 载体与模型选择 | 核心职责 | 额度池 |
+| :--- | :--- | :--- | :--- |
+| **Superagent（主控）** | 用户在 AGY 中自主选择的**任意单模型**（如 Gemini Neon、Claude Opus 等） | 需求澄清、架构规划、写集互斥拆单、热点配置维护、Diff 终审与确定性合入 | AGY 当前所选模型额度 |
+| **AGY 原生 Subagents** | 原生 `invoke_subagent` / `define_subagent`（`inherit` / `pro` / `flash` / `flash_lite`） | 跨目录只读调研（`repo-researcher`）、前端 UI/CSS/交互实现、需要联网或 AGY 原生工具的任务 | Gemini AI Pro 额度 |
+| **Codex 离线 Subagents** | 官方 `@openai/codex` CLI（`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6-luna` 等） | 多文件后端逻辑、算法与解析器、跨文件机械重构、离线单测自愈、高强度只读交叉终审（`codex_review`） | ChatGPT Plus 额度 |
+
+- **平时 0 干扰、0 常驻 Token**：仓库不安装全局 `rules/AGENTS.md`。普通对话、原生 Orchestrator 或活跃 `/swarm` 会话均享受 **0 规则开销** 与物理拦截保护。
+- **开箱即用的双斜杠体验**：`/codex` 与 `/codex-off` 均为 AGY 原生注册斜杠技能（输入 `/` 蓝标高亮补全），且支持前导多斜杠串联（例如 `/grill-me /codex ...`、`/plan /codex-off`）。
 
 ---
 
-## 核心特性
+## 核心机制与四大底层支撑
 
-- **双订阅异构单跳（1-Hop）编排**
-  - **主控（Gemini AI Pro）**：需求澄清、自适应规划、写集互斥校验、热点文件维护与最终合入。
-  - **离线执行与终审（Codex CLI / Sol 6.2）**：多文件后端逻辑、算法、跨文件重构、离线单测自愈与只读高推理交叉终审（`codex_review`）。
-  - **原生辅助子代理（Gemini Subagents）**：只读代码库调研（Flash）与前端/UI/CSS 交互实现（Neon / Flash）；支持在侧栏 `QUOTA → Policy` 中自由配置 Codex 与 AGY 的低额度百分比阈值（`Low / Crit %`）及各自对应的低额度降级子代理模型（Master 主控模型仍由用户在 AGY 内自主切换）。
-- **驯服 Sol 6.2 与双端高缓存**
-  - 字节级恒定反防御前缀 + Closed-World 任务契约（基于文件路径与行号）。
-  - `workspaceHash + scopeKey` 线程复用（6 轮 / 30 分钟 / 切模自动无损轮转并附交接卡），典型同域续跑缓存命中率可达 **95%+**。
-  - `no_op_refusal` 自动识别（最多同线程轻推 1 次）+ 单任务 **2 轮止损**（`ESCALATE_TO_MASTER`）+ 429 自动熔断降级。
-- **原生侧栏控制台（`aux_pane` · MCP App）**
-  - 右侧边栏 `+ / Plugins` 菜单直接打开 **`codex-orchestrator`** 面板（SEP-1865 单文件 HTML，兼容 `default-src 'none'` CSP 与明暗主题切换）。
-  - 支持一键 ChatGPT OAuth / Device Code 登录、自动探测各模型真实思考强度（`Auto` 由主控按任务自动决策，或手动锁定 `Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`）、剩余百分比 5h/周额度条（`100% → 80%`）与 Prompt Cache 命中率监控、全控件悬浮提示、可读 Markdown 运行报告（点击 `RECENT` 直达 `.md` 报告）与 `[Diff]` 原生 `fileView`、以及底部折叠式插件更新/卸载命令复制抽屉。
-- **跨平台零端口 & 一键生命周期管理**
-  - 纯 ESM Node.js（`>= 20`），零原生 C++ 依赖、零 HTTP 监听端口、零常驻守护进程，Windows / WSL / Linux / macOS 行为一致。
-  - 内置交互式终端菜单（`npm run plugin`）与全自动命令行工具（支持安装、毫秒级增量更新、状态诊断与安全卸载）。
+### 1. 双订阅实时额度感知与「降模型不降智」
+
+- **双池剩余百分比可视化**：侧边栏控制台并排展示 **Codex 官方 5h / 7d 剩余百分比** 与 **AGY 实时 5h / 7d 剩余百分比**（由 `codex-bridge` 通过只读 `agy usage` CLI 采集，60 秒缓存 + 过期后后台无感刷新），直观呈现 `100% → 80%` 的余量变化。
+- **自由配置低额度阈值与替代模型**：在侧栏 `QUOTA → Policy` 中可独立设置 Codex 与 AGY 的 `Low / Crit %` 阈值、低额度替代子代理模型及低额度思考强度（Superagent 主控模型始终由用户在 AGY 中自主选择）。
+- **核心哲学 ——「降模型不降智」**：
+  - 默认 `codexFallbackEffort: "high"`。当 Codex 进入 `low` / `critical` 额度压力时，系统自动切换至你配置的低档省额度模型（如 `gpt-6.1-terra`、`gpt-6-luna`），但**默认维持 `high` 高思考强度**（若该低档模型不支持更高档位，按 `high → medium → default` 就近回退），拒绝盲目跌入低智敷衍模式。
+  - 当 AGY 剩余额度偏紧时，Superagent 自动将重型实现与测试优先卸载给 Codex，并将必须由 AGY 执行的子任务切往配置的低额度子代理模型（如 `flash` / Hydrogen）。
+  - 正常额度下，默认 **`Auto`** 档位由 Superagent 按任务复杂度自动决策思考等级（`low` / `medium` / `high` / `xhigh` / `max`）；你也可以在侧栏手动锁定模型支持的任意档位（含 `Ultra`）。
+
+### 2. 按对话物理隔离的会话管理与高缓存复用
+
+- **按 AGY 对话自动隔离**：Codex 线程以复合键 **`workspaceHash + conversationId + scopeKey`** 持久化和路由。
+  - **新建 AGY 对话**：自动开启全新干净的 Codex 线程，彻底杜绝旧对话上下文污染新需求。
+  - **同一 AGY 对话内**：相同功能域（`scopeKey`）自动复用热线程，实测同域续跑 Prompt Cache 命中率可达 **95%+**；达到 6 轮、空闲 30 分钟或切换模型时自动无损轮转并附 `<= 10` 行交接卡。
+- **侧栏精准控制**：`Threads` 面板悬停可见各线程所属 `conversationId` 与模型，点击 `Reset` 精准重置目标对话的线程而不误伤其他会话。
+
+### 3. 结构化极简记忆共享（零上下文膨胀）
+
+多代理协同**不靠互传冗长聊天记录**，而是通过严格的双向压缩协议保持 Superagent 轻量清醒：
+- **下行（Closed-World 11 字段任务契约）**：只传递目标、文件路径、行号指针、冻结后的明确类型/接口签名、非目标边界与离线验证命令，不把整份大文件或对话历史粘贴给子代理。
+- **上行（`<= 3,500` 字符统一回执）**：所有子代理必须返回结构化精简回执（状态、变更文件、Diff 统计、验证结果、阻塞项与升级信号）。
+- **全量产物本地卸载**：Codex 原始事件流（`.log`）、完整统一补丁（`.diff`）及自动生成的**人类可读 Markdown 运行报告（`.md`）** 全部落盘至 `$PLUGIN_DATA/runs/`，主控仅在失败排障或抽查关键行时按需查阅。
+
+### 4. 多代理并发改代码防冲突三道闸
+
+1. **写集互斥不变式（Disjoint Write-Set）**：并行派发前强制满足 $\text{WriteSet}(W_i) \cap \text{WriteSet}(W_j) = \emptyset$；`package.json`、`tsconfig.json`、共享类型等热点边界文件由 Superagent 在派发前统一冻结修改。
+2. **物理工作区隔离**：
+   - Codex 并行或高危任务运行在独立 **`git worktree`**（通过无副作用 `git stash create` 完整继承未提交基线并自动链接 `node_modules`；非 Git 目录自动回退为 SHA-256 基线快照比对）。
+   - AGY 原生写子代理按互斥目录直接工作在 `inherit`（享受主工作区即时预览），存在目录重叠或构建产物竞争时切换为 `share` / `branch` 隔离工作区。
+3. **先审后合与冲突零破坏**：Superagent 审阅回执与 Diff 后按「先后端/核心契约 → 集成校验 → 前端/胶水层」顺序通过 `codex_manage(action="merge_worktree")` 执行 `git apply --3way` 确定性合入；一旦遇到冲突，自动完整保留 Worktree 现场，绝不破坏主工作区。
+
+---
+
+## 原生侧栏控制台（MCP App）
+
+在 Antigravity 右侧边栏点击 **`+` / Plugins → `codex-orchestrator`** 即可打开零端口原生控制台（SEP-1865 单文件 HTML，严格 `< 200KB`，遵循 `default-src 'none'` CSP，零外部请求、零浏览器存储、自动跟随宿主明暗主题）：
+
+- **一键官方鉴权**：`Sign in with ChatGPT` 走官方 `@openai/codex` OAuth2 PKCE（无浏览器环境自动切换 Device Code）。
+- **动态模型与思考强度探测**：直接读取本机 Codex CLI `model/list`，支持 `Auto`（Superagent 智能决策）及所选模型的全部真实挡位（`Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`）。
+- **双订阅额度池与 `Policy` 策略抽屉**：同屏显示 `Codex 5h / 7d` 与 `AGY 5h / 7d` 剩余百分比进度条（悬停展示重置倒计时与 Claude/GPT 余量），展开 `Policy` 即可实时调整低额度阈值、替代模型与保持高思考强度的降级策略。
+- **Prompt Cache 与执行可观测性**：7 天缓存命中率趋势图、运行中任务流式 Shimmer 实时状态、支持单点重置的按对话隔离 `Threads` 列表、`RECENT` 一键打开可读 `.md` 运行报告与原生 `fileView` `[Diff]` 视图，以及全控件悬浮提示与底部折叠式插件更新/卸载命令复制抽屉。
 
 ---
 
@@ -69,16 +103,16 @@
 
 | 依赖项 | 最低要求 | 说明 |
 | :--- | :--- | :--- |
-| **Node.js** | `>= 20.0.0` | 用于运行 Stdio MCP Bridge 与生命周期管理脚本 |
-| **Git** | `>= 2.30` | 用于无副作用基线快照（`git stash create`）与隔离 `git worktree` 3-way 合入（非 Git 目录亦自动回退为文件快照比对） |
-| **官方 Codex CLI** | 最新版 `@openai/codex` | 安装命令：`npm i -g @openai/codex`（已验证兼容 `0.173.0`） |
-| **Antigravity** | 支持 Plugin / Hooks / MCP Apps | 需要使用单模型对话模式启动 `/codex` |
+| **Node.js** | `>= 20.0.0` | 运行纯 ESM 零端口 Stdio MCP Bridge 与生命周期管理器 |
+| **Git** | `>= 2.30` | 驱动 `git stash create` 无副作用快照与 `git worktree` + `git apply --3way` 合入（非 Git 目录自动回退为文件快照比对） |
+| **官方 Codex CLI** | `@openai/codex` | 安装命令：`npm i -g @openai/codex`（已实机验证兼容 `0.174.0`） |
+| **Antigravity** | 支持 Plugin / Hooks / MCP Apps | 在单模型对话中使用 `/codex`；可选本机 `agy` CLI 以启用只读 `agy usage` 实时 AGY 额度展示 |
 
 ---
 
 ## 安装与生命周期管理
 
-### 1. 克隆仓库并一键启动交互式面板（推荐）
+### 1. 克隆仓库并启动交互式管理菜单（推荐）
 
 ```bash
 git clone https://github.com/TfiyuenLau/agy-codex-orchestrator-plugin.git
@@ -86,177 +120,159 @@ cd agy-codex-orchestrator-plugin
 npm run plugin
 ```
 
-也可直接调用平台封装脚本：
+也可直接运行平台封装脚本：
 - **Windows (PowerShell)**：`.\scripts\install.ps1`
 - **macOS / Linux / WSL**：`./scripts/install.sh`
 
-交互式面板会自动检测本机环境（Node / Git / Codex CLI 登录态 / UI 构建产物 / AGY 挂载状态），提供安装、增量更新、切换挂载模式、体检与卸载向导。
+交互式面板会自动体检本机环境（Node / Git / Codex CLI 登录态 / UI 构建产物 / AGY 挂载与严格校验状态），提供安装、增量热更新、切换挂载模式、体检与安全卸载向导。
 
-### 2. 常用直达命令（CLI / CI 友好）
+### 2. 直达命令行（CLI / CI 友好）
 
 | 命令 | 等价调用 | 功能说明 |
 | :--- | :--- | :--- |
-| `npm run plugin` | `node scripts/manage.mjs` | 打开交互式管理菜单 |
-| `npm run plugin:install` | `node scripts/manage.mjs install` | 按需构建 UI，提取纯净运行时文件挂载至 `~/.gemini/config/plugins/codex-orchestrator/`，安装生产依赖，运行严格校验并自动热刷新 AGY MCP |
-| `npm run plugin:update` | `node scripts/manage.mjs update` | **秒级增量更新**：仅拷贝变更文件、清理遗留旧文件、`src/` 变动时自动重编 UI、`package-lock.json` 未变时跳过 `npm ci`，并自动触发 `RefreshMcpServers` |
-| `npm run plugin:status` | `node scripts/manage.mjs status` | 查看当前挂载模式（`copy` / `dev-link`）、版本、路径及源仓库是否有未同步更新（支持 `--json`） |
+| `npm run plugin` | `node scripts/manage.mjs` | 打开交互式终端管理菜单 |
+| `npm run plugin:install` | `node scripts/manage.mjs install` | 按需构建 UI，拷贝纯净运行时文件至 `~/.gemini/config/plugins/codex-orchestrator/`，安装生产依赖，执行 `agy plugin validate --strict` 并自动热刷新 AGY MCP |
+| `npm run plugin:update` | `node scripts/manage.mjs update` | **秒级增量热更新**：仅同步变更文件、清理过期残留、`bridge/ui/src/` 变更时自动重编 UI、`package-lock.json` 未变时跳过 `npm ci`，并自动触发 `RefreshMcpServers` |
+| `npm run plugin:status` | `node scripts/manage.mjs status` | 查看当前挂载模式（`copy` / `dev-link`）、版本、路径及源仓库是否存在未同步变更（支持 `--json`） |
 | `npm run plugin:doctor` | `node scripts/manage.mjs doctor` | 全链路体检：Node / npm / Git / Codex CLI 登录态 / 运行时完整性 / 零 `rules/AGENTS.md` 红线 / `agy plugin validate --strict` |
-| `npm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | 安全卸载插件；**默认保留** `$PLUGIN_DATA` 历史配置、线程与日志（如需彻底清空请追加 `--purge-data`） |
+| `npm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | 安全卸载挂载；**默认保留** `$PLUGIN_DATA` 历史配置、线程与日志（如需彻底清理请追加 `--purge-data`） |
 
 ### 3. 两种挂载模式对比
 
-- **标准拷贝模式（`--mode=copy`，默认推荐）**
-  ```bash
-  npm run plugin:install
-  ```
-  仅将纯净运行时文件（`plugin.json`、`assets/logo.svg`、`mcp_config.json`、`hooks.json`、`skills/`、`agents/`、`bridge/*.mjs`、`bridge/driver/`、`bridge/hooks/`、`bridge/ui/dist/console.html` 及生产依赖）写入 `~/.gemini/config/plugins/codex-orchestrator/`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\codex-orchestrator\`），自动绕开 AGY 扫描器跳过 Windows Junction 的限制。
-- **零拷贝开发模式（`--mode=dev-link`）**
-  ```bash
-  node scripts/manage.mjs install --mode=dev-link
-  ```
-  在 `~/.gemini/config/plugins.json` 中无损追加指向本仓库的 `entries`（完整保留已有条目与 `inherits`），并在切换模式时自动清理另一侧旧挂载，杜绝同名插件冲突。
+- **标准拷贝模式（`--mode=copy`，默认推荐）**：仅将纯净运行时文件拷贝到 `~/.gemini/config/plugins/codex-orchestrator/`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\codex-orchestrator\`），全平台稳定被 AGY 扫描发现（自动规避 Windows Junction 跳过问题）。
+- **零拷贝开发模式（`--mode=dev-link`）**：`node scripts/manage.mjs install --mode=dev-link`，无损写入 `~/.gemini/config/plugins.json` 并自动清理旧拷贝，杜绝同名插件冲突。
 
 ---
 
 ## 日常使用指南
 
-### 第一步：登录 Codex 与打开侧栏控制台
-1. 在 Antigravity 右侧边栏点击 **`+` / Plugins** 菜单，选择 **`codex-orchestrator`** 打开控制台。
-2. 若状态栏显示 `Auth Required`，点击 **`Sign in with ChatGPT`** 完成官方 OAuth2 PKCE 授权（无桌面浏览器环境会自动展示 Device Code；也可提前在终端运行 `codex login`）。
-3. 在面板中选择期望的 Codex 模型（如 `gpt-6.2-sol`）与思考档位：默认 **`Auto`** 由主控代理按任务复杂度与剩余额度自动选择档位，也可手动锁定模型支持的任意档位（如 `Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`），修改即刻落盘至 `$PLUGIN_DATA/config.json`。
+### 第一步：完成登录与配置额度策略
+1. 在 Antigravity 右侧边栏点击 **`+` / Plugins → `codex-orchestrator`** 打开控制台。
+2. 如状态栏提示 `Auth Required`，点击 **`Sign in with ChatGPT`** 完成官方 OAuth2 授权（或在终端执行 `codex login`）。
+3. 选择主力 Codex 模型（如 `gpt-6.2-sol`）与思考模式（推荐保持 **`Auto`**），并可按需展开 `QUOTA → Policy` 配置低额度阈值、替代模型（如 `gpt-6.1-terra` / `flash`）及低额度思考强度（默认 `High`，降模型不降智）。
 
-### 第二步：在单模型对话中启用 `/codex`
-1. 新建或打开一个 **单模型对话**（例如 Gemini Neon / Carbon / Claude Opus — **切勿**在原生 Orchestrator 或活跃 `/swarm` 会话中使用）。
-2. 输入 `/codex` 加你的开发目标即可解锁当前会话：
+### 第二步：在单模型对话中启用或关闭 `/codex`
+1. 新建或打开一个**单模型对话**（在 AGY 模型选择器中选定你的 Superagent 主控模型；请勿在原生 Orchestrator 或活跃 `/swarm` 中启动）。
+2. 输入 `/codex`（或与其他前导斜杠串联，如 `/grill-me /codex ...`、`/plan /codex ...`）：
    ```text
    /codex 在 src/queue/ 实现增量同步队列与离线单测，并在 src/ui/ 新增状态面板
    ```
-3. 同一对话的后续多轮追问**无需重复输入 `/codex`**，会话锁会自动保持。
-4. 需要回归纯单模型对话时，输入 `/codex-off` 即可立即关闭当前会话锁。
+3. 同一对话的后续追问**无需重复输入 `/codex`**，会话锁会自动保持。
+4. 需要随时退出编排模式回归普通单模型对话时，输入 **`/codex-off`**（支持 `/` 蓝标补全）即可立即重新锁死 `codex_*` 工具。
 
-### 第三步：任务如何自动分流？
+### 第三步：任务自动三路路由参考
 
-| 任务类型 | 自动路由目标 | 隔离与验证方式 |
+| 任务类型 | 自动路由目标 | 隔离与验收方式 |
 | :--- | :--- | :--- |
-| 需求澄清、规划、单文件 `< 40 LOC` 小改、热点配置、装包与 Git 提交 | **Master 主控直办** | 主工作区直接处理 |
-| 跨目录只读代码库梳理、接口/调用链摸底 | **Gemini 原生调研子代理**（`repo-researcher`） | `inherit` 只读契约，响应式唤醒 |
-| 前端 UI / CSS / 交互组件、可视化面板 | **Gemini 原生前端子代理**（`define_subagent` 写权限） | 写集互斥，直接享受主工作区预览 |
+| 需求澄清、规划、单文件 `< 40 LOC` 小改、热点配置、装包与 Git 提交 | **Superagent 主控直办** | 主工作区直接处理 |
+| 跨目录只读代码库梳理、调用链/接口摸底 | **AGY 原生调研子代理**（`repo-researcher`，Flash） | `inherit` 只读契约，响应式唤醒 |
+| 前端 UI / CSS / 交互组件、需联网或浏览器交互任务 | **AGY 原生写子代理**（`define_subagent`，按额度选 `inherit`/`pro`/`flash`） | 写集互斥，主工作区即时预览或 `share`/`branch` 隔离 |
 | 多文件后端逻辑、算法、跨文件重构、离线单测自愈 | **Codex 离线子代理**（`codex_dispatch` / `codex_run`） | 隔离 `git worktree` + `git apply --3way` 先审后合 |
-| 安全边界 / 核心架构合并前高危终审 | **Codex 只读审阅**（`codex_review`，`effort: "high"`） | `read-only` 沙箱，最多 1~2 轮 |
+| 安全边界 / 核心架构合并前高危终审 | **Codex 只读交叉审阅**（`codex_review`，默认 `high`） | `read-only` 沙箱，最多 1~2 轮 |
 
 ---
 
-## 架构设计与安全边界
+## 架构总览与安全红线
 
 ```mermaid
 flowchart TB
-    U["用户（单模型对话输入 /codex · 右侧栏打开 codex-orchestrator）"]
+    U["用户（单模型对话 /codex · /codex-off · 侧栏 codex-orchestrator）"]
 
-    subgraph CTRL["Antigravity 控制面（Gemini AI Pro）"]
-        M["单模型主控\n澄清 / 规划 / 写集互斥拆单 / Diff 审阅与合入"]
-        SK["skills/codex/SKILL.md\n仅 /codex 解锁后按需加载（平时 0 常驻 Rules）"]
-        HG["Lifecycle Hooks (hooks.json)\nPreInvocation: /codex 锁与 Orchestrator/Swarm 排斥\nPreToolUse: 仅允许已解锁主会话调 codex_*\nPostToolUse + PostInvocation: 0 Token user_markdown 进度\nStop: 未回收任务 / 待合入 Worktree 防漏提醒"]
+    subgraph CTRL["Antigravity 控制面（Superagent 单模型主控）"]
+        M["Superagent 主控\n规划 / 写集互斥拆单 / 额度感知路由 / Diff 终审与合入"]
+        SK["skills/codex & skills/codex-off\n按需加载（平时 0 常驻 rules/AGENTS.md）"]
+        HG["Lifecycle Hooks (hooks.json)\nPreInvocation: /codex 锁、多斜杠串联、Orchestrator/活跃 Swarm 排斥\nPreToolUse: 仅允许已解锁主会话 conversationId 调用 codex_*\nPostToolUse + PostInvocation: 0 Token user_markdown 进度\nStop: 未回收任务 / 待合入 Worktree 防漏提醒"]
         M -.-> SK
         M -.-> HG
     end
 
-    subgraph GEM["Gemini 原生子代理（AGY 内置）"]
-        G_RES["repo-researcher（只读调研）"]
-        G_UI["前端 / UI 专精（写集互斥）"]
+    subgraph GEM["AGY 原生子代理族（Gemini AI Pro 额度）"]
+        G_RES["repo-researcher（只读调研 · Flash）"]
+        G_UI["前端 / UI / 通用写子代理（define_subagent · 写集互斥）"]
     end
 
-    subgraph BRIDGE["跨平台 Stdio MCP Proxy（bridge/ · 零端口）"]
-        MCP["server.mjs\n5 模型工具 + codex_ui_open + 4 App 隐藏工具"]
-        ST["state-store.mjs\n$PLUGIN_DATA 原子 JSON 与 metrics.jsonl"]
-        GP["guard-policy.mjs\n恒定反防御前缀 · 1 次轻推 · 2 轮止损"]
-        WT["worktree-manager.mjs\ngit stash create · 隔离 Worktree · 3-way 合入"]
-        SUM["summarizer.mjs\n全量 .log/.diff 落盘 · <=3.5KB 回执 · <=240B 心跳"]
+    subgraph BRIDGE["跨平台零端口 Stdio MCP Proxy（bridge/）"]
+        MCP["server.mjs\n5 模型工具 + codex_ui_open + 4 App 隐藏工具 + agy usage 只读采集"]
+        ST["state-store.mjs\n按对话隔离线程 · 原子 JSON · 策略配置 · metrics.jsonl"]
+        GP["guard-policy.mjs\n恒定反防御前缀 · 1 次 no_op 轻推 · 2 轮止损 · 轮转交接"]
+        WT["worktree-manager.mjs\ngit stash create · 隔离 Worktree · 非 Git 快照 · 3-way 合入"]
+        SUM["summarizer.mjs\n.log/.diff/.md 本地卸载 · <=3.5KB 回执 · <=240B 心跳"]
         DRV["driver/（app-server 主驱动 · exec --json 备驱动）\n严格离线 workspace-write / read-only"]
         MCP --> ST
         MCP --> GP --> WT --> DRV --> SUM
     end
 
-    UI["侧栏 MCP App (aux_pane · ui://codex/console.html)\n单次 app_get_state · 3s/0s 自适应轮询 · Shimmer · fileView"]
+    UI["原生侧栏 MCP App (aux_pane · ui://codex/console.html)\nCodex + AGY 双额度条 · Policy 抽屉 · Shimmer · .md 报告 · fileView Diff"]
 
     U <--> M
     M <-->|"invoke_subagent / send_message"| GEM
     M <-->|"Stdio MCP (<=45s 等待上限)"| MCP
-    U <-->|"0 主模型 Token"| UI
+    U <-->|"0 主控 Token"| UI
     UI <-->|"postMessage -> app_*"| MCP
     UI -.->|"toggle-aux-pane (fileView)"| U
 ```
 
 ### 合规与安全红线
-1. **100% 官方链路鉴权**：仅调用官方 `@openai/codex` CLI 与 `codex login`（OAuth2 PKCE / Device Code），**绝不**读取/解析 `auth.json` 凭据、**绝不**抓取网页 Cookie、**绝不**走第三方反代。
-2. **离线沙箱硬约束**：Codex 执行强制 `sandbox: workspace-write` + `network_access: false` + `approval_policy: never`（禁止联网、禁止装包、禁止 `git commit/push`），遇到缺依赖或外部服务立即返回结构化 `BLOCKER:` 交由主控在用户许可下处理。
-3. **单跳防套娃**：`pre-guard.mjs` 仅放行已解锁主控会话的 `conversationId`，所有 Gemini 子代理在物理层面均无法调用 `codex_*` 工具。
+1. **100% 官方链路鉴权**：仅调用官方 `@openai/codex` CLI 与 `codex login`（OAuth2 PKCE / Device Code），**绝不**读取/解析 `auth.json`、**绝不**抓取网页 Cookie、**绝不**走第三方反代；AGY 额度仅通过只读 `agy usage` 命令读取。
+2. **离线沙箱硬约束**：Codex 执行强制 `sandbox: workspace-write` + `network_access: false` + `approval_policy: never`（禁止联网、禁止装包、禁止 `git commit/push`），遇缺依赖或外部服务立即返回单行结构化 `BLOCKER:` 交由主控在用户许可下解决。
+3. **1-Hop 防套娃硬隔离**：`pre-guard.mjs` 仅放行已解锁主控会话的 `conversationId`，所有 AGY 原生子代理在物理层面均无法调用 `codex_*` 工具。
 
 ---
 
 ## 开发、构建与测试验证
 
-在仓库根目录或 `bridge/` 目录下执行：
+在仓库根目录执行：
 
 ```bash
-# 仓库根目录
-npm run build:ui        # 使用 esbuild 重建单文件 bridge/ui/dist/console.html
+npm run build:ui        # 使用 esbuild 重建单文件 bridge/ui/dist/console.html (<200KB)
 npm test                # 运行全部 node:test 自动化测试套件
-npm run plugin:doctor   # 运行严格插件校验与环境检查
+npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --strict
 ```
 
-### 测试套件说明（`bridge/test/` · 57/57 通过）
+### 自动化测试套件（`bridge/test/` · 65/65 通过）
 
-| 测试文件 | 覆盖范围与验证意义 |
+| 测试文件 | 覆盖范围与验证要点 |
 | :--- | :--- |
-| [`core.test.mjs`](bridge/test/core.test.mjs) | 跨平台路径边界防逃逸、Windows junction 链接、原子 JSON 存储隔离、恒定反防御前缀、`no_op_refusal` 1 次轻推与 2 轮止损、6 轮/30 分钟/切模轮转、`<=3500` 字符（含审阅模式 2400 字符摘要）回执裁剪 |
-| [`worktree.test.mjs`](bridge/test/worktree.test.mjs) | 真实 Git 仓库 `git stash create` 留底、脏基线 Worktree 与 `node_modules` 链接、未跟踪文件 diff、`git apply --3way` 合入与冲突保留现场；以及非 Git 目录下基于基线快照的增删改 diff 识别 |
-| [`driver.test.mjs`](bridge/test/driver.test.mjs) | `app-server` NDJSON 握手/多轮 token 增量/`rate_limits`/中断/429 透传、`exec --json` 回退、`DriverManager` 自动降级，以及针对本机 `codex app-server` 的只读真实握手冒烟 |
-| [`hooks.test.mjs`](bridge/test/hooks.test.mjs) | 真实子进程测试全部 5 个 Hook：正常对话毫秒级空返、原生 Orchestrator 与活跃 `/swarm` 排斥、已收尾历史 `/swarm` 与正文提及误判防护、同轮 `PreInvocation` 去重、子代理 `codex_*` 物理拦截与 `Stop` 防漏检查 |
-| [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | 真实 Stdio JSON-RPC 客户端联调：Stdout 通道纯净度、10 个工具与 `aux_pane` 入口元数据校验、`ui://codex/console.html` 资源读取、`state.plugin` 生命周期元信息及完整异步派活-回收-合入闭环 |
-| [`manage.test.mjs`](bridge/test/manage.test.mjs) | `scripts/manage.mjs` 全流程实测：纯净运行时拷贝、跳过重复 `npm ci` 的增量更新、过期残留文件清理、默认保留数据与 `--purge-data` 卸载、非破坏性 `dev-link` 注册以及 `agy plugin validate --strict` 零告警验证 |
-| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | 单文件 UI 包体积（`<200KB`）、严格 CSP（零外链）、零 Emoji、零 `sidecar://`、零浏览器存储、SEP-1865 变量回退、`assets/logo.svg` 校验及零 `rules/AGENTS.md` 红线审计 |
+| [`core.test.mjs`](bridge/test/core.test.mjs) | 跨平台路径防逃逸、Windows Junction 链接、原子存储隔离、默认 `codexFallbackEffort: "high"` 策略归一化、按 `conversationId` 线程隔离、`agy usage` TSV 解析、恒定反防御前缀、1 次轻推与 2 轮止损、`<=3500` 字符回执及 `.md` 可读报告生成 |
+| [`worktree.test.mjs`](bridge/test/worktree.test.mjs) | 真实 Git 仓库 `git stash create` 留底、脏基线 Worktree 与 `node_modules` 链接、未跟踪文件 diff、`git apply --3way` 合入与冲突保留现场；以及非 Git 目录基于 SHA-256 基线快照的增删改比对 |
+| [`driver.test.mjs`](bridge/test/driver.test.mjs) | `app-server` NDJSON 握手 / 多轮 token 增量 / `rate_limits` / 中断 / 429 透传、`exec --json` 备驱动回退、`DriverManager` 自动降级，以及本机 `codex app-server` 只读真实握手冒烟 |
+| [`hooks.test.mjs`](bridge/test/hooks.test.mjs) | 真实子进程测试全部 5 个 Hook：正常对话毫秒级空返、原生 Orchestrator 与活跃 `/swarm` 排斥、已收尾历史 `/swarm` 与正文提及防误判、前导多斜杠串联（`/grill-me /codex`、`/plan /codex-off`）、同轮去重、子代理 `codex_*` 物理拦截与 `Stop` 防漏提醒 |
+| [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | 真实 Stdio JSON-RPC 客户端联调：Stdout 纯净度、10 个工具与 `codex-orchestrator` `aux_pane` 元数据、`ui://codex/console.html` 资源读取、低额度默认高思考与自定义降级路由、按 `conversationId` 线程隔离及完整派活-回收-合入闭环 |
+| [`manage.test.mjs`](bridge/test/manage.test.mjs) | `scripts/manage.mjs` 全流程实测：纯净拷贝挂载、跳过重复 `npm ci` 的秒级增量更新、过期残留清理、保留数据与 `--purge-data` 卸载、无损 `dev-link` 与 `agy plugin validate --strict` 零告警验证 |
+| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | 单文件 UI 包体积（`<200KB`）、严格 `default-src 'none'` CSP、零 Emoji、零 `sidecar://`、零浏览器存储、SEP-1865 变量回退、`assets/logo.svg`、`skills/codex` 与 `skills/codex-off` 元数据校验、零 `rules/AGENTS.md` 与零 `console.log` 审计 |
 
 ---
 
-## 仓库结构与设计文档
+## 仓库结构
 
 ```text
 codex-orchestrator/
-├── package.json                       # 根目录生命周期与测试快捷脚本
+├── package.json                       # 根目录构建、测试与插件生命周期快捷脚本
 ├── plugin.json                        # AGY 插件清单（含 logo: assets/logo.svg）
-├── assets/logo.svg                    # 明暗主题自适应插件图标
-├── mcp_config.json                    # Stdio MCP 配置 (${PLUGIN_ROOT} / ${PLUGIN_DATA})
+├── assets/logo.svg                    # 明暗主题自适应正方形插件图标
+├── mcp_config.json                    # Stdio MCP 服务配置 (${PLUGIN_ROOT} / ${PLUGIN_DATA})
 ├── hooks.json                         # 5 个生命周期 Hook 绑定
 ├── scripts/
 │   ├── manage.mjs                     # 跨平台零依赖 TUI / CLI 生命周期管理器
 │   ├── install.ps1 / install.sh       # PowerShell / POSIX 一键入口
-├── skills/codex/SKILL.md              # 按需加载的异构编排规范（无常驻 rules/）
-├── agents/                            # 静态 Gemini 子代理模板（repo-researcher / frontend-ui）
-├── bridge/                            # 纯 ESM Node.js >=20 MCP 服务、双驱动、Hook 与 UI
-└── docs/                              # 架构设计蓝图与原生机制研究文档
+├── skills/
+│   ├── codex/SKILL.md                 # /codex 异构单跳编排规范（按需加载，无常驻 rules/）
+│   └── codex-off/SKILL.md             # /codex-off 原生斜杠关闭技能（支持 / 高亮补全）
+├── agents/                            # 静态 AGY 子代理模板（repo-researcher / frontend-ui）
+└── bridge/                            # 纯 ESM Node.js >=20 MCP 服务、双驱动、Hook、测试与侧栏 UI
 ```
-
-<details>
-<summary>点击展开完整设计文档索引（<code>docs/</code>）</summary>
-
-| 文档 | 说明 |
-| :--- | :--- |
-| [`docs/codex_orchestrator_blueprint.md`](docs/codex_orchestrator_blueprint.md) | 早期架构工程蓝图：三足鼎立定位、9 项锁定决策、Hooks 隔离与双驱动规范 |
-| [`docs/00-architecture-synthesis-and-transplant-plan.md`](docs/00-architecture-synthesis-and-transplant-plan.md) | 架构综合与演进总纲：Orchestrator / `/swarm` 移植舍弃矩阵与异构编排方案 |
-| [`docs/01-agy-swarm-analysis.md`](docs/01-agy-swarm-analysis.md) | AGY 原生 `/swarm` 协议、状态机与 `swarm_board` 源码机制拆解 |
-| [`docs/02-agy-orchestrator-and-subagent-analysis.md`](docs/02-agy-orchestrator-and-subagent-analysis.md) | AGY 原生 Orchestrator-Executor 两阶段协同与 Subagent 响应式唤醒解析 |
-| [`docs/03-agy-ui-and-subagent-ux-analysis.md`](docs/03-agy-ui-and-subagent-ux-analysis.md) | Sidecar vs. MCP App 对比、5 层混合可观测性与侧栏精炼规范 |
-| [`docs/04-heterogeneous-subagent-architecture.md`](docs/04-heterogeneous-subagent-architecture.md) | Codex 离线族与 Gemini 原生族统一路由、写集互斥、双订阅配速与三端缓存保护 |
-
-</details>
 
 ---
 
 ## 常见问题（FAQ）
 
-- **在已有过历史 `/swarm` 的对话里还能开 `/codex` 吗？**
-  可以。`session-gate.mjs` 会读取 `.system_generated/swarm/members.json` 与 `board.jsonl` 的真实状态：只要之前的 Swarm 已全部结束（所有任务型 Worker 已 `kill` 或 Coordinator 已发布 `[done]`），即可直接解锁 `/codex`；只有存在真实运行中或未收尾的 Swarm 时才会拦截保护。
-- **改完插件源码后需要重装或重启吗？**
-  在仓库根目录执行 `npm run plugin:update` 即可在毫秒级完成增量同步并自动刷新 AGY MCP Server；若不在 AGY 终端内运行，同步后在 Antigravity 的 **MCP Servers** 设置中重启一次 `codex-orchestrator_codex-bridge` 即可生效。
-- **为什么卸载默认不删 `$PLUGIN_DATA`？**
-  `$PLUGIN_DATA` 中保存了你的模型偏好、历史运行日志（`runs/*.log` / `.diff`）以及 5h/7d 统计指标（`metrics.jsonl`）。默认保留便于重装或版本升级；若需彻底清理，请在命令行执行 `npm run plugin:uninstall -- --purge-data` 或在交互菜单中选择清除。
+- **低额度时切换到便宜模型会不会把思考深度也降得很低？**
+  不会。默认策略为 **`codexFallbackEffort: "high"`（降模型不降智）**——额度紧张时可以自动切换至你在 `QUOTA → Policy` 中选定的替代模型（如 `gpt-6.1-terra`、`gpt-6-luna`），但默认保持 `high` 思考强度；你也可以随时在侧栏下拉框中自定义为任意该模型支持的档位。
+- **我新建一个 AGY 对话时，Codex 会串用上一个对话的历史上下文吗？**
+  不会。Codex 线程按 `workspaceHash + conversationId + scopeKey` 物理隔离，新建 AGY 对话会自动开启全新干净的 Codex 线程；同一对话内的连续任务才会复用对应 `scopeKey` 的热线程以享受高缓存命中率。
+- **在曾跑过 `/swarm` 的对话里还能启用 `/codex` 吗？**
+  可以。`session-gate.mjs` 会读取 `.system_generated/swarm/members.json` 与 `board.jsonl` 的真实状态：只要历史 Swarm 已全部结束（任务 Worker 已终止或 Coordinator 已宣告 `[done]`），即可直接解锁 `/codex`；仅当存在真实运行中或未收尾的 Swarm 时才会拦截保护。
+- **修改源码后如何快速热更新？**
+  在仓库根目录执行 `npm run plugin:update` 即可在秒级完成增量同步并自动刷新 AGY MCP Server；若不在 AGY 终端内执行，同步后在 Antigravity 的 **MCP Servers** 中重启一次 `codex-orchestrator_codex-bridge` 即可生效。
+- **为什么卸载默认保留 `$PLUGIN_DATA`？**
+  `$PLUGIN_DATA` 保存了模型与额度策略偏好（`config.json`）、历史运行产物（`runs/*.log` / `.diff` / `.md`）以及统计指标（`metrics.jsonl`）。默认保留便于重装或版本升级；如需彻底清空，请执行 `npm run plugin:uninstall -- --purge-data`。

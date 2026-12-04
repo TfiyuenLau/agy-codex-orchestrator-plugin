@@ -180,7 +180,7 @@ function walkFilesRelative(baseDir, subDir, relPrefix = '') {
 
 /**
  * Returns the exact sorted list of runtime relative POSIX paths to stage in copy mode.
- * Excludes docs/, bridge/test/, bridge/ui/src/, .git/, scripts/, node_modules/.
+ * Excludes bridge/test/, bridge/ui/src/, .git/, scripts/, node_modules/.
  */
 export function collectRuntimeFiles(sourceDir = REPO_ROOT) {
   const root = path.resolve(sourceDir);

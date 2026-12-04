@@ -42,14 +42,14 @@ Route every subtask by workload type, sandbox boundary, write-conflict risk, and
 
 ## 2. Quota-Aware Dynamic Routing & Auto-Effort Policy
 
-Before dispatching heavy batches—or whenever a `[quota]` warning or `quotaPressure` receipt hint appears—check `codex_manage(action="status")` to read both live remaining percentages and the user's side-pane configured **`quota.policy`**:
+Before dispatching heavy batches—or whenever a `[quota]` warning or `quotaPressure` receipt hint appears—check `codex_manage(action="status")` to read live remaining percentages for **both Codex and AGY (`quota.agy` via read-only `agy usage`)** along with the user's side-pane configured **`quota.policy`**:
 
 ```json
 {
   "codexLowQuotaPct": 25,
   "codexCriticalQuotaPct": 10,
   "codexFallbackModel": null,
-  "codexFallbackEffort": "low",
+  "codexFallbackEffort": "high",
   "agyLowQuotaPct": 25,
   "agyFallbackSubagentModel": "flash"
 }
@@ -59,21 +59,22 @@ Before dispatching heavy batches—or whenever a `[quota]` warning or `quotaPres
 | Codex Remaining Quota (min of 5h / Weekly) | `pressure` | Routing & Priority Adjustment |
 | :--- | :--- | :--- |
 | **> `codexLowQuotaPct` (default 25%)** | `normal` | Full priority for backend, refactors, offline tests, and high-risk `codex_review`. |
-| **Between `codexCriticalQuotaPct` and `codexLowQuotaPct`** | `low` | Lower Codex dispatch priority: `codex-bridge` automatically switches Codex calls (when `Auto` / no model override) to `policy.codexFallbackModel` (if set) and `policy.codexFallbackEffort` (default `low`); Master shifts medium UI/glue/doc tasks to Gemini `policy.agyFallbackSubagentModel`. |
+| **Between `codexCriticalQuotaPct` and `codexLowQuotaPct`** | `low` | Lower Codex dispatch priority: `codex-bridge` automatically switches Codex calls (when `Auto` / no model override) to `policy.codexFallbackModel` (if set) while **preserving high reasoning intensity** (`policy.codexFallbackEffort`, default `high` — downgrade model tier without downgrading thinking quality unless user explicitly lowers it); Master shifts medium UI/glue/doc tasks to Gemini `policy.agyFallbackSubagentModel`. |
 | **<= `codexCriticalQuotaPct` (default 10%) or 429 Cooldown** | `critical` | Pause new Codex dispatches immediately; route urgent remaining tasks to **Gemini native subagents** (respecting `policy.agyFallbackSubagentModel` when AGY quota is also tight) or Master using the exact same Closed-World Task Contract. |
 
 ### B. Gemini (AGY) Quota Pressure Rules
 - The Master (Superagent) model itself is always chosen by the user in Antigravity's model picker.
-- When Master receives an AGY `[quota]` low-quota warning (or remaining % drops at/below `policy.agyLowQuotaPct`, default 25%):
+- `codex-bridge` reads live AGY remaining percentages via read-only `agy usage` (`quota.agy.gemini`, also rendered as `AGY 5h` / `AGY 7d` bars in the side pane).
+- When `quota.agy.pressure` is `low`/`critical` (or Master receives an AGY `[quota]` warning at/below `policy.agyLowQuotaPct`, default 25%):
   1. **Maximize Codex offload**: Send all multi-file code edits, refactors, tests, and static reviews to **Codex** (if Codex quota is `normal`).
   2. **Use the user's configured fallback AGY subagent model**: Pass `Model: policy.agyFallbackSubagentModel` (default `"flash"`, or `"flash_lite"` / `"pro"` / `"inherit"` as configured in the side-pane `QUOTA -> Policy` drawer) when calling `invoke_subagent` for scoped UI updates, doc edits, and reconnaissance.
   3. **Stay concise & minimize turns**: Do parallel Master edits *before* calling `codex_collect(waitSec=45)` to avoid redundant context-replay polling turns.
 
 ### C. `Auto` Effort vs. User-Pinned Effort
 - When the side-pane UI is set to **`Auto`** (recommended default), Master chooses `effort` per task based on complexity and remaining quota:
-  - `low`: mechanical refactors, follow-up tweaks on a warm `scopeKey` thread, or when Codex quota pressure is `low`.
+  - `low`: mechanical refactors or tiny follow-up tweaks on a warm `scopeKey` thread.
   - `medium`: standard multi-file backend features and offline unit tests.
-  - `high`: complex state machines, tricky bug investigations, and pre-merge `codex_review`.
+  - `high`: complex state machines, tricky bug investigations, pre-merge `codex_review`, and **default low-quota fallback effort** (`policy.codexFallbackEffort: "high"`) so cheaper fallback models retain strong reasoning quality.
   - `xhigh` / `max`: ONLY for unusually hard algorithmic/concurrency problems or critical security audits when Codex quota is healthy (avoid `ultra` unless explicitly requested by the user, as it burns quota rapidly).
 - When the user pins a specific tier in the side-pane UI (e.g., `XHigh` or `Low`), `codex-bridge` honors the user's explicit UI pin directly.
 
@@ -114,7 +115,7 @@ Every dispatch—whether to Codex MCP or a Gemini native subagent—MUST carry a
 ```
 
 ### Subagent Session & Prompt Cache Hygiene
-- **Codex threads**: Reuse a descriptive, stable `scopeKey` (e.g., `backend-queue`, `auth-tests`) across related turns so Codex hits `workspaceHash + scopeKey` prompt caching (auto-rotates cleanly at 6 turns, 30 min idle, or model change). Specify exact file paths and line ranges in `interfaceContract` to minimize Codex's redundant exploratory shell commands.
+- **Codex threads (Per-Conversation Isolated)**: Codex threads are keyed by `workspaceHash + conversationId + scopeKey`. Starting a new AGY conversation automatically starts fresh Codex threads with zero cross-conversation contamination; within the same AGY conversation, reuse a descriptive, stable `scopeKey` (e.g., `backend-queue`, `auth-tests`) across related turns so Codex hits prompt caching (auto-rotates cleanly at 6 turns, 30 min idle, or model change). Always pass the current `conversationId` when calling `codex_dispatch` / `codex_run` / `codex_review` and specify exact file paths and line ranges in `interfaceContract`.
 - **Gemini subagents**:
   - Static `agents/*.md` roles may be provisioned without file-write tools by the host; whenever a Gemini subagent must create or edit files, call `define_subagent({ Name, Description, SystemPrompt, EnableWriteTools: true })` first and invoke it with `Model: "flash"` (quota-friendly default) or `"inherit"` / `"pro"` when top-tier polish is needed.
   - Reuse an existing domain specialist via `send_message` for follow-up tweaks on the same module to keep its warm prefix cache.

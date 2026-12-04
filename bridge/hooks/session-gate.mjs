@@ -10,9 +10,11 @@ import {
   writeOutput,
 } from './common.mjs';
 
-export const CODEX_OFF_RE = /^\s*\/codex-off(?=$|\s|[.,!?;:])/im;
-export const CODEX_ON_RE = /^\s*\/codex(?=$|\s|[.,!?;:])/im;
-export const SWARM_CMD_RE = /^\s*\/swarm(?=$|\s|[.,!?;:])/im;
+// Match leading consecutive slash commands at the start of any line (e.g. "/codex", "/grill-me /codex").
+// Mid-sentence mentions like "compare /swarm and /codex" are ignored.
+export const CODEX_OFF_RE = /^\s*(?:\/[a-z0-9_-]+\s+)*\/codex-off(?=$|\s|[.,!?;:])/im;
+export const CODEX_ON_RE = /^\s*(?:\/[a-z0-9_-]+\s+)*\/codex(?=$|\s|[.,!?;:])/im;
+export const SWARM_CMD_RE = /^\s*(?:\/[a-z0-9_-]+\s+)*\/swarm(?=$|\s|[.,!?;:])/im;
 
 const ORCHESTRATOR_MODEL_RE = /orchestrator/i;
 const SWARM_WORKER_RUNTIME_RE = /<swarm_worker>/i;

@@ -577,7 +577,7 @@ const DEFAULT_QUOTA_POLICY = {
   codexLowQuotaPct: 30,
   codexCriticalQuotaPct: 15,
   codexFallbackModel: null,
-  codexFallbackEffort: 'low',
+  codexFallbackEffort: 'high',
   agyLowQuotaPct: 30,
   agyFallbackSubagentModel: 'flash',
 };
@@ -629,11 +629,27 @@ function syncSelectOptions(selectEl, options, desiredValue) {
   }
 }
 
+function getFallbackEffortChoices(models, targetModelId, normalizedModels = null) {
+  const list = normalizedModels || normalizeModels(models).filter((m) => m.id);
+  const efforts = resolveSupportedEfforts(models, targetModelId, list).filter((e) => e.id !== 'auto');
+  return efforts.length > 0 ? efforts : DEFAULT_EFFORT_TIERS;
+}
+
+function resolveFallbackEffortForModel(models, targetModelId, candidateEffort) {
+  const choices = getFallbackEffortChoices(models, targetModelId);
+  if (choices.some((e) => e.id === candidateEffort)) {
+    return candidateEffort;
+  }
+  if (choices.some((e) => e.id === DEFAULT_QUOTA_POLICY.codexFallbackEffort)) {
+    return DEFAULT_QUOTA_POLICY.codexFallbackEffort;
+  }
+  return choices[0].id;
+}
+
 function renderQuotaPolicy(state) {
   const policy = normalizeQuotaPolicy(state.quota && state.quota.policy);
   const models = state.models || {};
-  const rawAvailable = Array.isArray(models.available) ? models.available : [];
-  const normalizedAvailable = normalizeModels({ available: rawAvailable }).filter((m) => m.id);
+  const normalizedAvailable = normalizeModels(models).filter((m) => m.id);
 
   const modelOptions = [{ value: '', label: 'Keep current' }];
   const seenModels = new Set(['']);
@@ -649,8 +665,8 @@ function renderQuotaPolicy(state) {
   syncSelectOptions(el.selectCodexFallbackModel, modelOptions, policy.codexFallbackModel || '');
 
   const effortTargetModel = policy.codexFallbackModel || models.selected || '';
-  const efforts = resolveSupportedEfforts(models, effortTargetModel, normalizedAvailable).filter((e) => e.id !== 'auto');
-  const effortOptions = (efforts.length > 0 ? efforts : DEFAULT_EFFORT_TIERS).map((e) => ({
+  const effortChoices = getFallbackEffortChoices(models, effortTargetModel, normalizedAvailable);
+  const effortOptions = effortChoices.map((e) => ({
     value: e.id,
     label: e.label,
   }));
@@ -661,6 +677,9 @@ function renderQuotaPolicy(state) {
     });
   }
   syncSelectOptions(el.selectCodexFallbackEffort, effortOptions, policy.codexFallbackEffort);
+  el.selectCodexFallbackEffort.title = effortTargetModel
+    ? `Reasoning effort for Codex fallback (${effortTargetModel})`
+    : 'Reasoning effort for Codex fallback model';
 
   if (document.activeElement !== el.inputCodexLow) {
     el.inputCodexLow.value = String(policy.codexLowQuotaPct);
@@ -676,29 +695,74 @@ function renderQuotaPolicy(state) {
   }
 }
 
+function isFiniteNumber(val) {
+  return val !== '' && val != null && Number.isFinite(Number(val));
+}
+
+function createQuotaBarRow({ label, remainingPct, resetsInSec, lowPct, critPct, titleText, extraClass = '' }) {
+  const clampedRemaining = Math.max(0, Math.min(100, Math.round(Number(remainingPct))));
+  const row = document.createElement('div');
+  row.className = extraClass ? `quota-row ${extraClass}` : 'quota-row';
+
+  const nameEl = document.createElement('span');
+  nameEl.className = 'quota-name';
+  nameEl.textContent = label;
+  row.appendChild(nameEl);
+
+  const track = document.createElement('div');
+  track.className = 'quota-bar-track';
+  track.setAttribute('role', 'progressbar');
+  track.setAttribute('aria-label', `${label} quota remaining`);
+  track.setAttribute('aria-valuemin', '0');
+  track.setAttribute('aria-valuemax', '100');
+  track.setAttribute('aria-valuenow', String(clampedRemaining));
+
+  const resetStr = formatResetCountdown(resetsInSec);
+  track.setAttribute(
+    'aria-valuetext',
+    resetStr ? `${clampedRemaining}% left, resets in ${resetStr}` : `${clampedRemaining}% left`,
+  );
+
+  const fill = document.createElement('div');
+  let levelClass = 'level-info';
+  if (clampedRemaining <= critPct) levelClass = 'level-danger';
+  else if (clampedRemaining <= lowPct) levelClass = 'level-warning';
+  fill.className = `quota-bar-fill ${levelClass}`;
+  fill.style.width = `${clampedRemaining}%`;
+  track.appendChild(fill);
+  row.appendChild(track);
+
+  const meta = document.createElement('span');
+  meta.className = 'quota-meta tabular';
+  meta.textContent = resetStr ? `${clampedRemaining}% left · ${resetStr}` : `${clampedRemaining}% left`;
+  row.appendChild(meta);
+
+  row.title = titleText;
+  return row;
+}
+
 function renderQuota(state) {
   const quota = state.quota || { source: 'local' };
   const policy = normalizeQuotaPolicy(quota.policy);
   const isLocal = quota.source !== 'official';
   el.quotaSourceBadge.hidden = !isLocal;
 
-  const windows = [
-    { label: '5h', data: quota.fiveHour || {} },
-    { label: 'Weekly', data: quota.weekly || {} },
+  const agy = quota.agy && typeof quota.agy === 'object' ? quota.agy : null;
+  const agyGemini = agy && agy.gemini && typeof agy.gemini === 'object' ? agy.gemini : null;
+  const hasAgy = Boolean(
+    agyGemini && (isFiniteNumber(agyGemini.fiveHourRemainingPct) || isFiniteNumber(agyGemini.weeklyRemainingPct)),
+  );
+
+  const codexWindows = [
+    { label: hasAgy ? 'Codex 5h' : '5h', fullLabel: 'Codex 5h', data: quota.fiveHour || {} },
+    { label: hasAgy ? 'Codex 7d' : 'Weekly', fullLabel: 'Codex Weekly', data: quota.weekly || {} },
   ];
 
   el.quotaList.textContent = '';
-  for (const win of windows) {
-    const row = document.createElement('div');
-    const hasRemaining = win.data.remainingPercent != null && !Number.isNaN(Number(win.data.remainingPercent));
-    const hasUsed = win.data.usedPercent != null && !Number.isNaN(Number(win.data.usedPercent));
+  for (const win of codexWindows) {
+    const hasRemaining = isFiniteNumber(win.data.remainingPercent);
+    const hasUsed = isFiniteNumber(win.data.usedPercent);
     const hasOfficialPct = !isLocal && (hasRemaining || hasUsed);
-    row.className = hasOfficialPct ? 'quota-row' : 'quota-row local-mode';
-
-    const nameEl = document.createElement('span');
-    nameEl.className = 'quota-name';
-    nameEl.textContent = win.label;
-    row.appendChild(nameEl);
 
     if (hasOfficialPct) {
       const remainingPct = hasRemaining
@@ -707,43 +771,84 @@ function renderQuota(state) {
       const usedPct = hasUsed
         ? Math.max(0, Math.min(100, Math.round(Number(win.data.usedPercent))))
         : Math.max(0, Math.min(100, 100 - remainingPct));
-
-      const track = document.createElement('div');
-      track.className = 'quota-bar-track';
-      track.setAttribute('role', 'progressbar');
-      track.setAttribute('aria-label', `${win.label} quota remaining`);
-      track.setAttribute('aria-valuemin', '0');
-      track.setAttribute('aria-valuemax', '100');
-      track.setAttribute('aria-valuenow', String(remainingPct));
-
-      const fill = document.createElement('div');
-      let levelClass = 'level-info';
-      if (remainingPct <= policy.codexCriticalQuotaPct) levelClass = 'level-danger';
-      else if (remainingPct <= policy.codexLowQuotaPct) levelClass = 'level-warning';
-      fill.className = `quota-bar-fill ${levelClass}`;
-      fill.style.width = `${remainingPct}%`;
-      track.appendChild(fill);
-      row.appendChild(track);
-
-      const meta = document.createElement('span');
-      meta.className = 'quota-meta tabular';
       const resetStr = formatResetCountdown(win.data.resetsInSec);
-      meta.textContent = resetStr ? `${remainingPct}% left · ${resetStr}` : `${remainingPct}% left`;
-      row.appendChild(meta);
-
       const resetDetail = resetStr ? `, resets in ${resetStr}` : '';
-      row.title = `${win.label} quota: ${remainingPct}% remaining (${usedPct}% used)${resetDetail}`;
+      el.quotaList.appendChild(
+        createQuotaBarRow({
+          label: win.label,
+          remainingPct,
+          resetsInSec: win.data.resetsInSec,
+          lowPct: policy.codexLowQuotaPct,
+          critPct: policy.codexCriticalQuotaPct,
+          titleText: `${win.fullLabel} quota: ${remainingPct}% remaining (${usedPct}% used)${resetDetail}`,
+        }),
+      );
     } else {
+      const row = document.createElement('div');
+      row.className = 'quota-row local-mode';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'quota-name';
+      nameEl.textContent = win.label;
+      row.appendChild(nameEl);
+
       const meta = document.createElement('span');
       meta.className = 'quota-meta tabular';
       const calls = Number(win.data.calls) || 0;
       const tokens = Number(win.data.tokens) || 0;
       meta.textContent = `${calls} calls · ${formatTokens(tokens)} tok`;
       row.appendChild(meta);
-      row.title = `${win.label} local usage: ${calls} calls, ${formatTokens(tokens)} tokens (official quota telemetry unavailable)`;
+      row.title = `${win.fullLabel} local usage: ${calls} calls, ${formatTokens(tokens)} tokens (official quota telemetry unavailable)`;
+      el.quotaList.appendChild(row);
     }
+  }
 
-    el.quotaList.appendChild(row);
+  if (hasAgy) {
+    const claudeGpt = agy.claudeGpt && typeof agy.claudeGpt === 'object' ? agy.claudeGpt : null;
+    const claudeParts = [];
+    if (claudeGpt && isFiniteNumber(claudeGpt.fiveHourRemainingPct)) {
+      claudeParts.push(`5h ${Math.max(0, Math.min(100, Math.round(Number(claudeGpt.fiveHourRemainingPct))))}%`);
+    }
+    if (claudeGpt && isFiniteNumber(claudeGpt.weeklyRemainingPct)) {
+      claudeParts.push(`7d ${Math.max(0, Math.min(100, Math.round(Number(claudeGpt.weeklyRemainingPct))))}%`);
+    }
+    const claudeDetail = claudeParts.length > 0 ? ` · Claude/GPT: ${claudeParts.join(', ')} remaining` : '';
+    const agyCritPct = Math.floor(policy.agyLowQuotaPct / 2);
+
+    const agyWindows = [
+      {
+        label: 'AGY 5h',
+        fullLabel: 'AGY Gemini 5h',
+        remainingPct: agyGemini.fiveHourRemainingPct,
+        resetsInSec: agyGemini.fiveHourResetsInSec,
+      },
+      {
+        label: 'AGY 7d',
+        fullLabel: 'AGY Gemini Weekly',
+        remainingPct: agyGemini.weeklyRemainingPct,
+        resetsInSec: agyGemini.weeklyResetsInSec,
+      },
+    ];
+
+    let isFirstAgy = true;
+    for (const win of agyWindows) {
+      if (!isFiniteNumber(win.remainingPct)) continue;
+      const clamped = Math.max(0, Math.min(100, Math.round(Number(win.remainingPct))));
+      const resetStr = formatResetCountdown(win.resetsInSec);
+      const resetDetail = resetStr ? `, resets in ${resetStr}` : '';
+      el.quotaList.appendChild(
+        createQuotaBarRow({
+          label: win.label,
+          remainingPct: clamped,
+          resetsInSec: win.resetsInSec,
+          lowPct: policy.agyLowQuotaPct,
+          critPct: agyCritPct,
+          titleText: `${win.fullLabel} quota: ${clamped}% remaining${resetDetail}${claudeDetail}`,
+          extraClass: isFirstAgy ? 'quota-group-start' : '',
+        }),
+      );
+      isFirstAgy = false;
+    }
   }
 
   renderQuotaPolicy(state);
@@ -962,6 +1067,9 @@ function renderThreads(state) {
 
   for (const th of threads) {
     const scopeLabel = th.scopeKey || 'default';
+    const resetScopeKey = th.key || th.scopeKey;
+    const convId = typeof th.conversationId === 'string' && th.conversationId ? th.conversationId : null;
+    const modelHint = typeof th.model === 'string' && th.model ? th.model : null;
     const turnCount = Number(th.turns) || 0;
     const maxTurns = Number(th.maxTurns) || 6;
     const hitRateStr = formatHitRate(th.hitRate, 0);
@@ -972,7 +1080,10 @@ function renderThreads(state) {
     const name = document.createElement('span');
     name.className = 'row-name';
     name.textContent = scopeLabel;
-    name.title = `Thread scope: ${scopeLabel}`;
+    const tooltipParts = [`Thread scope: ${scopeLabel}`];
+    if (convId) tooltipParts.push(`Conversation: ${convId}`);
+    if (modelHint) tooltipParts.push(`Model: ${modelHint}`);
+    name.title = tooltipParts.join(' · ');
     row.appendChild(name);
 
     const turns = document.createElement('span');
@@ -991,10 +1102,11 @@ function renderThreads(state) {
     btnReset.type = 'button';
     btnReset.className = 'btn-ghost btn-xs';
     btnReset.textContent = 'Reset';
-    btnReset.title = `Reset conversation thread for ${scopeLabel} (clears Codex thread history)`;
+    const convDetail = convId ? ` (conversation ${convId})` : '';
+    btnReset.title = `Reset conversation thread for ${scopeLabel}${convDetail} (clears Codex thread history)`;
     btnReset.setAttribute('aria-label', `Reset thread ${scopeLabel}`);
     btnReset.addEventListener('click', () =>
-      runControlAction('reset_thread', { scopeKey: th.scopeKey }, btnReset),
+      runControlAction('reset_thread', { scopeKey: resetScopeKey }, btnReset),
     );
     row.appendChild(btnReset);
 
@@ -1370,6 +1482,7 @@ el.selectModel.addEventListener('change', () => {
   if (currentState && currentState.models) {
     currentState.models.selected = selectedModel;
     renderEffortControl(currentState.models, selectedModel);
+    renderQuotaPolicy(currentState);
   }
   persistPreferences({ selectedModel });
 });
@@ -1430,8 +1543,17 @@ function readQuotaPolicyFromInputs() {
   };
 }
 
-function handleQuotaPolicyChange() {
+function handleQuotaPolicyChange(event) {
   const quotaPolicy = readQuotaPolicyFromInputs();
+  if (event && event.target === el.selectCodexFallbackModel && currentState) {
+    const models = currentState.models || {};
+    const targetModelId = quotaPolicy.codexFallbackModel || models.selected || '';
+    quotaPolicy.codexFallbackEffort = resolveFallbackEffortForModel(
+      models,
+      targetModelId,
+      quotaPolicy.codexFallbackEffort,
+    );
+  }
   if (currentState) {
     currentState.quota = currentState.quota || {};
     currentState.quota.policy = quotaPolicy;

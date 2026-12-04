@@ -171,7 +171,7 @@ describe('Plugin manifests, skills, subagents, and architecture invariants', () 
     }
   });
 
-  it('validates skills/codex/SKILL.md and static Gemini agents/*.md frontmatter & constraints', () => {
+  it('validates skills/codex/SKILL.md, skills/codex-off/SKILL.md, and static Gemini agents/*.md frontmatter & constraints', () => {
     const skillPath = path.join(REPO_ROOT, 'skills', 'codex', 'SKILL.md');
     assert.equal(fs.existsSync(skillPath), true, 'skills/codex/SKILL.md must exist');
     const skillText = fs.readFileSync(skillPath, 'utf8');
@@ -181,6 +181,14 @@ describe('Plugin manifests, skills, subagents, and architecture invariants', () 
     assert.match(skillFm, /^description:/m);
     assert.ok(skillText.includes('update_focus') && skillText.includes('update_steps'));
     assert.ok(skillText.includes('replanIf'));
+
+    const offSkillPath = path.join(REPO_ROOT, 'skills', 'codex-off', 'SKILL.md');
+    assert.equal(fs.existsSync(offSkillPath), true, 'skills/codex-off/SKILL.md must exist');
+    const offSkillText = fs.readFileSync(offSkillPath, 'utf8');
+    const offSkillFm = parseYamlFrontmatter(offSkillText);
+    assert.ok(offSkillFm, 'skills/codex-off/SKILL.md must have YAML frontmatter');
+    assert.match(offSkillFm, /^name:\s*codex-off\b/m);
+    assert.match(offSkillFm, /^description:/m);
 
     for (const agentFile of ['repo-researcher.md', 'frontend-ui.md']) {
       const fullPath = path.join(REPO_ROOT, 'agents', agentFile);

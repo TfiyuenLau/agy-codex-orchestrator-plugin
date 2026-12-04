@@ -10,7 +10,7 @@ export const DEFAULT_QUOTA_POLICY = Object.freeze({
   codexLowQuotaPct: 25,
   codexCriticalQuotaPct: 10,
   codexFallbackModel: null,
-  codexFallbackEffort: 'low',
+  codexFallbackEffort: 'high',
   agyLowQuotaPct: 25,
   agyFallbackSubagentModel: 'flash',
 });
@@ -361,14 +361,29 @@ export function createStateStore(dataDir) {
     });
   }
 
-  function getThread(workspaceHash, scopeKey) {
+  function buildThreadKey(workspaceHash, scopeKey, conversationId = null) {
+    if (!workspaceHash) return String(scopeKey);
+    const convPart =
+      typeof conversationId === 'string' && conversationId.trim()
+        ? sanitizeId(conversationId.trim())
+        : null;
+    return convPart
+      ? `${workspaceHash}:${convPart}:${scopeKey}`
+      : `${workspaceHash}:${scopeKey}`;
+  }
+
+  function getThread(workspaceHash, scopeKey, conversationId = null) {
     const map = readThreadsMap();
     if (scopeKey !== undefined) {
-      const compositeKey = `${workspaceHash}:${scopeKey}`;
+      const compositeKey = buildThreadKey(workspaceHash, scopeKey, conversationId);
       if (map[compositeKey]) return map[compositeKey];
-      // Fallback lookup by matching fields
+      const hasConv = typeof conversationId === 'string' && conversationId.trim().length > 0;
+      // Fallback lookup by matching fields (strictly scoped to conversationId when provided)
       for (const entry of Object.values(map)) {
-        if (entry.workspaceHash === workspaceHash && entry.scopeKey === scopeKey) {
+        if (entry.workspaceHash !== workspaceHash || entry.scopeKey !== scopeKey) continue;
+        if (hasConv) {
+          if (entry.conversationId === conversationId.trim()) return entry;
+        } else if (!entry.conversationId) {
           return entry;
         }
       }
@@ -391,9 +406,13 @@ export function createStateStore(dataDir) {
       throw new Error('upsertThread requires scopeKey or key');
     }
     const map = readThreadsMap();
+    const convId =
+      typeof entry.conversationId === 'string' && entry.conversationId.trim()
+        ? entry.conversationId.trim()
+        : null;
     const key =
       entry.key ||
-      (entry.workspaceHash ? `${entry.workspaceHash}:${entry.scopeKey}` : String(entry.scopeKey));
+      buildThreadKey(entry.workspaceHash, entry.scopeKey, convId);
     const existing = map[key] || {};
     const now = new Date().toISOString();
 
@@ -408,6 +427,7 @@ export function createStateStore(dataDir) {
     const merged = {
       ...existing,
       ...entry,
+      ...(convId ? { conversationId: convId } : {}),
       key,
       turns: entry.turns ?? existing.turns ?? 0,
       totalInputTokens,
