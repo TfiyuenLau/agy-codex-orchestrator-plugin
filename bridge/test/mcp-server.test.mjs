@@ -696,5 +696,44 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
 
     releaseTurn();
     await call('codex_collect', { jobId: disp.jobId });
+
+    // 3. Verify codex_manage get_config / set_config global config sync and cancel regression
+    const cfgBefore = await call('codex_manage', { action: 'get_config' });
+    assert.equal(cfgBefore.ok, true);
+    assert.equal(cfgBefore.config.selectedModel, null);
+    assert.equal(cfgBefore.models.defaultModel, 'gpt-6.2-sol');
+
+    const cfgSet = await call('codex_manage', {
+      action: 'set_config',
+      selectedModel: 'gpt-6-luna',
+      defaultEffort: 'high',
+      quotaPolicy: { codexLowQuotaPct: 20, agyFallbackSubagentModel: 'pro' },
+    });
+    assert.equal(cfgSet.ok, true);
+    assert.equal(cfgSet.config.selectedModel, 'gpt-6-luna');
+    assert.equal(cfgSet.config.defaultEffort, 'high');
+    assert.equal(cfgSet.config.quotaPolicy.codexLowQuotaPct, 20);
+    assert.equal(cfgSet.config.quotaPolicy.agyFallbackSubagentModel, 'pro');
+
+    const cfgResetAuto = await call('codex_manage', { action: 'set_config', selectedModel: 'auto' });
+    assert.equal(cfgResetAuto.config.selectedModel, null);
+
+    // Verify cancel on a running job succeeds cleanly without ReferenceError
+    let releaseCancelTurn;
+    const cancelGate = new Promise((resolve) => { releaseCancelTurn = resolve; });
+    turnBehavior = async ({ signal }) => {
+      signal?.addEventListener('abort', () => releaseCancelTurn(), { once: true });
+      await cancelGate;
+      return { threadId: 'thr_cancel', assistantText: '', interrupted: true };
+    };
+    const cancelDisp = await call('codex_dispatch', {
+      scopeKey: 'cancel-regression',
+      conversationId: 'conv-live-ui',
+      cwd: repoDir,
+      contract: { objective: 'Test cancel_job' },
+    });
+    const cancelRes = await call('codex_manage', { action: 'cancel', jobId: cancelDisp.jobId });
+    assert.equal(cancelRes.ok, true);
+    assert.equal(cancelRes.canceled, true);
   });
 });

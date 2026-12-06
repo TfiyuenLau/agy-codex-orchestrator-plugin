@@ -62,6 +62,8 @@ function collectCandidatePaths(toolArgs, baseCwd) {
   return paths;
 }
 
+const UNLOCKED_CONFIG_ACTIONS = new Set(['status', 'get_config', 'set_config']);
+
 async function main() {
   const payload = await readStdinJson();
   const { isCodexPluginTool, toolName, toolArgs, category } = extractCodexToolCall(payload);
@@ -74,6 +76,16 @@ async function main() {
 
   // UI & App-only tools are ALWAYS allowed regardless of /codex session lock
   if (category === 'ui') {
+    writeOutput({ decision: 'allow' });
+    return;
+  }
+
+  // Allow read-only status & global config actions via /codex-config even when /codex execution lock is off
+  if (
+    category === 'model' &&
+    toolName === 'codex_manage' &&
+    UNLOCKED_CONFIG_ACTIONS.has(String(toolArgs?.action || '').trim())
+  ) {
     writeOutput({ decision: 'allow' });
     return;
   }

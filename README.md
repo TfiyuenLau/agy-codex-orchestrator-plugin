@@ -11,7 +11,7 @@
 [![Version](https://img.shields.io/badge/version-1.1.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#安装与生命周期管理)
-[![Tests](https://img.shields.io/badge/tests-66%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
+[![Tests](https://img.shields.io/badge/tests-77%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
 
 **简体中文** · [English](README_en.md)
 
@@ -49,7 +49,7 @@
 | **Codex 离线 Subagents** | 官方 `@openai/codex` CLI（`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6-luna` 等） | 多文件后端逻辑、算法与解析器、跨文件机械重构、离线单测自愈、高强度只读交叉终审（`codex_review`） | ChatGPT Plus 额度 |
 
 - **平时 0 干扰、0 常驻 Token**：仓库不安装全局 `rules/AGENTS.md`。普通对话、原生 Orchestrator 或活跃 `/swarm` 会话均享受 **0 规则开销** 与物理拦截保护。
-- **开箱即用的双斜杠体验**：`/codex` 与 `/codex-off` 均为 AGY 原生注册斜杠技能（输入 `/` 蓝标高亮补全），且支持前导多斜杠串联（例如 `/grill-me /codex ...`、`/plan /codex-off`）。
+- **开箱即用的三斜杠体验**：`/codex`、`/codex-off` 与 `/codex-config` 均为 AGY 原生注册斜杠技能（输入 `/` 蓝标高亮补全），且支持前导多斜杠串联（例如 `/grill-me /codex ...`、`/plan /codex-off`）；`/codex-config` 在未解锁 `/codex` 的普通对话与 `agy-cli` 中随时可用，修改立即全局同步。
 
 ---
 
@@ -136,6 +136,8 @@ npm run plugin
 | `npm run plugin:status` | `node scripts/manage.mjs status` | 查看当前挂载模式（`copy` / `dev-link`）、版本、路径及源仓库是否存在未同步变更（支持 `--json`） |
 | `npm run plugin:doctor` | `node scripts/manage.mjs doctor` | 全链路体检：Node / npm / Git / Codex CLI 登录态 / 运行时完整性 / 零 `rules/AGENTS.md` 红线 / `agy plugin validate --strict` |
 | `npm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | 安全卸载挂载；**默认保留** `$PLUGIN_DATA` 历史配置、线程与日志（如需彻底清理请追加 `--purge-data`） |
+| `npm run plugin:config` | `codex-orch config` | **0 模型 Token** 交互式/命令行修改全局模型、思考档位与双订阅额度 Policy（与 IDE / `agy-cli` 实时同步） |
+| `npm run plugin:watch` | `codex-orch watch` | **0 模型 Token** 1 秒实时 ANSI 终端看板（同屏展示双订阅额度、Active 任务思考摘要/操作时间线/输出与 Worktrees，适合 `agy-cli` 分屏监控） |
 
 ### 3. 两种挂载模式对比
 
@@ -160,7 +162,12 @@ npm run plugin
 3. 同一对话的后续追问**无需重复输入 `/codex`**，会话锁会自动保持。
 4. 需要随时退出编排模式回归普通单模型对话时，输入 **`/codex-off`**（支持 `/` 蓝标补全）即可立即重新锁死 `codex_*` 工具。
 
-### 第三步：任务自动三路路由参考
+### 第三步：在 `agy-cli` 纯终端中使用与可视化监控
+`agy-cli` 完整支持 `/codex`、`/codex-off`、`/codex-config`、全部 Hooks 与 MCP 编排，并提供双入口配置与双轨可视化：
+- **随时全局改配置**：在 `agy-cli` 对话中输入 `/codex-config`（无需先开启 `/codex`）如 `/codex-config model=auto effort=auto fallback=gpt-6.1-terra`，或在任意目录终端执行 `codex-orch config`（0 模型 Token），改完自动与 IDE 侧边栏全局同步。
+- **双轨实时监看**：对话流内 `PostInvocation` 自动输出 0 Token 富进度卡片（含 `objective`、`THINKING` 摘要、最近 4 步 `STEPS` 与实时 Token）；如需连续动态观察，在分屏终端执行 **`codex-orch watch`** 即可获得 1 秒刷新的 ANSI 实时监控看板（`q` 退出、`r` 刷新额度、`c` 快速改配置）。
+
+### 第四步：任务自动三路路由参考
 
 | 任务类型 | 自动路由目标 | 隔离与验收方式 |
 | :--- | :--- | :--- |
@@ -229,7 +236,7 @@ npm test                # 运行全部 node:test 自动化测试套件
 npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --strict
 ```
 
-### 自动化测试套件（`bridge/test/` · 66/66 通过）
+### 自动化测试套件（`bridge/test/` · 77/77 通过）
 
 | 测试文件 | 覆盖范围与验证要点 |
 | :--- | :--- |
@@ -239,7 +246,8 @@ npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --s
 | [`hooks.test.mjs`](bridge/test/hooks.test.mjs) | 真实子进程测试全部 5 个 Hook：正常对话毫秒级空返、原生 Orchestrator 与活跃 `/swarm` 排斥、已收尾历史 `/swarm` 与正文提及防误判、前导多斜杠串联（`/grill-me /codex`、`/plan /codex-off`）、同轮去重、子代理 `codex_*` 物理拦截与 `Stop` 防漏提醒 |
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | 真实 Stdio JSON-RPC 客户端联调：Stdout 纯净度、10 个工具与 `codex-orchestrator` `aux_pane` 元数据、`ui://codex/console.html` 资源读取、低额度默认高思考与自定义降级路由、按 `conversationId` 线程隔离及完整派活-回收-合入闭环 |
 | [`manage.test.mjs`](bridge/test/manage.test.mjs) | `scripts/manage.mjs` 全流程实测：纯净拷贝挂载、跳过重复 `npm ci` 的秒级增量更新、过期残留清理、保留数据与 `--purge-data` 卸载、无损 `dev-link` 与 `agy plugin validate --strict` 零告警验证 |
-| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | 单文件 UI 包体积（`<200KB`）、严格 `default-src 'none'` CSP、零 Emoji、零 `sidecar://`、零浏览器存储、SEP-1865 变量回退、`assets/logo.svg`、`skills/codex` 与 `skills/codex-off` 元数据校验、零 `rules/AGENTS.md` 与零 `console.log` 审计 |
+| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | 单文件 UI 包体积（`<200KB`）、严格 `default-src 'none'` CSP、零 Emoji、零 `sidecar://`、零浏览器存储、SEP-1865 变量回退、`assets/logo.svg`、`skills/codex` / `codex-off` / `codex-config` 元数据校验、零 `rules/AGENTS.md` 与零 `console.log` 审计 |
+| [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs`（`codex-orch config` / `watch`）数据目录发现、全局 `config.json` 原子写入与归一化、单帧实时看板渲染、AGY 额度解析、交互快捷键与零 `console.log`/零 Emoji 校验 |
 
 ---
 
@@ -257,7 +265,8 @@ codex-orchestrator/
 │   ├── install.ps1 / install.sh       # PowerShell / POSIX 一键入口
 ├── skills/
 │   ├── codex/SKILL.md                 # /codex 异构单跳编排规范（按需加载，无常驻 rules/）
-│   └── codex-off/SKILL.md             # /codex-off 原生斜杠关闭技能（支持 / 高亮补全）
+│   ├── codex-off/SKILL.md             # /codex-off 原生斜杠关闭技能（支持 / 高亮补全）
+│   └── codex-config/SKILL.md          # /codex-config 全局模型与额度策略配置技能（IDE / agy-cli 互通）
 ├── agents/                            # 静态 AGY 子代理模板（repo-researcher / frontend-ui）
 └── bridge/                            # 纯 ESM Node.js >=20 MCP 服务、双驱动、Hook、测试与侧栏 UI
 ```

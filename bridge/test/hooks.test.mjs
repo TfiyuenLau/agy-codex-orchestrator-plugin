@@ -502,7 +502,7 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     const masterConv = 'conv-master-01';
     const subagentConv = 'conv-gemini-subagent-99';
 
-    // 1. Before unlock: pre-guard denies codex_dispatch, ALLOWS codex_ui_open and app_get_state
+    // 1. Before unlock: pre-guard denies codex_dispatch, ALLOWS codex_ui_open, app_get_state, and codex_manage config actions
     const denyBefore = await runHook(
       'pre-guard.mjs',
       {
@@ -513,6 +513,34 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
       { PLUGIN_DATA: dataDir },
     );
     assert.equal(denyBefore.parsed.decision, 'deny');
+
+    const allowConfigBefore = await runHook(
+      'pre-guard.mjs',
+      {
+        conversationId: masterConv,
+        workspacePaths: [workspaceDir],
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { ServerName: 'codex-orchestrator_bridge', ToolName: 'codex_manage', Arguments: { action: 'set_config', defaultEffort: 'auto' } },
+        },
+      },
+      { PLUGIN_DATA: dataDir },
+    );
+    assert.equal(allowConfigBefore.parsed.decision, 'allow');
+
+    const denyCancelBefore = await runHook(
+      'pre-guard.mjs',
+      {
+        conversationId: masterConv,
+        workspacePaths: [workspaceDir],
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { ServerName: 'codex-orchestrator_bridge', ToolName: 'codex_manage', Arguments: { action: 'cancel', jobId: 'job-1' } },
+        },
+      },
+      { PLUGIN_DATA: dataDir },
+    );
+    assert.equal(denyCancelBefore.parsed.decision, 'deny');
 
     const allowUiDirect = await runHook(
       'pre-guard.mjs',
@@ -681,9 +709,15 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
       jobId: 'job_pi_1',
       conversationId: convId,
       scopeKey: 'backend-sync',
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+      objective: 'Implement incremental queue sync',
       status: 'running',
       phase: 'testing',
       liveActivity: 'Running npm test',
+      reasoningLines: ['Checking retry backoff invariants'],
+      timeline: ['Edited src/queue.mjs', 'Command: node --test'],
+      liveUsage: { inputTokens: 12000, cachedInputTokens: 9600, outputTokens: 450 },
     });
 
     const auditRes = await runHook(
@@ -694,7 +728,7 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
         toolCall: {
           name: 'call_mcp_tool',
           args: {
-            ServerName: 'codex-orchestrator_codex-bridge',
+            ServerName: 'codex-orchestrator_bridge',
             ToolName: 'codex_dispatch',
             Arguments: { scopeKey: 'backend-sync' },
           },
@@ -714,6 +748,10 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     assert.equal(sysStep.systemMessage, '');
     assert.ok(typeof sysStep.metadata?.user_markdown === 'string' && sysStep.metadata.user_markdown.length > 0);
     assert.ok(sysStep.metadata.user_markdown.includes('backend-sync'));
+    assert.ok(sysStep.metadata.user_markdown.includes('Implement incremental queue sync'));
+    assert.ok(sysStep.metadata.user_markdown.includes('Checking retry backoff invariants'));
+    assert.ok(sysStep.metadata.user_markdown.includes('Edited src/queue.mjs'));
+    assert.ok(sysStep.metadata.user_markdown.includes('codex-orch watch'));
     assert.equal(sysStep.metadata.user_markdown.includes('sidecar://'), false);
 
     // Subsequent invocation without another codex tool call -> {} (marker consumed)

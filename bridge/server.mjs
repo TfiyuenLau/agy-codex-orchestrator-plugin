@@ -1687,7 +1687,8 @@ export function createCodexBridgeServer({
   );
 
   // Shared control handler used by both `codex_manage` and `app_control`
-  async function handleControlAction({ action, jobId, scopeKey, cwd, worktreePath }) {
+  async function handleControlAction(args = {}) {
+    const { action, jobId, scopeKey, cwd, worktreePath } = args;
     if (action === 'status') {
       const config = stateStore.getConfig();
       const policy = normalizeQuotaPolicy(config.quotaPolicy);
@@ -1739,10 +1740,6 @@ export function createCodexBridgeServer({
       }
       job.status = 'canceled';
       job.phase = 'canceled';
-      job.timeline = offloader.getTimeline().slice(-15);
-      if (totalUsage.inputTokens > 0 || totalUsage.outputTokens > 0) {
-        job.liveUsage = { ...totalUsage };
-      }
       job.finishedAt = Date.now();
       job.collected = true;
       if (job.worktreeStatus !== 'pending_review') {
@@ -1827,6 +1824,70 @@ export function createCodexBridgeServer({
       return { ok: true, models };
     }
 
+    if (action === 'get_config') {
+      const config = stateStore.getConfig();
+      const policy = normalizeQuotaPolicy(config.quotaPolicy);
+      const [modelsInfo, , agyQuota] = await Promise.all([
+        refreshAvailableModels({ force: false }),
+        refreshQuota(),
+        refreshAgyQuota(policy),
+      ]);
+      const pinnedModel = config.selectedModel || null;
+      const defaultModel = modelsInfo.defaultModel || null;
+      const effectiveModel = pinnedModel || defaultModel || '';
+      const supportedEfforts =
+        modelsInfo.available.find((model) => model.id === effectiveModel)?.supportedEfforts ?? [];
+      return {
+        ok: true,
+        dataDir: stateStore.dataDir,
+        config: {
+          selectedModel: pinnedModel,
+          defaultEffort: config.defaultEffort || DEFAULT_EFFORT,
+          quotaPolicy: policy,
+          updatedAt: config.updatedAt || null,
+        },
+        models: {
+          available: modelsInfo.available || [],
+          selected: effectiveModel,
+          pinned: pinnedModel,
+          defaultModel,
+          supportedEfforts,
+        },
+        quota: getQuotaAdvisory(supportedEfforts, policy, agyQuota),
+      };
+    }
+
+    if (action === 'set_config') {
+      const patch = {};
+      if (args.selectedModel !== undefined) {
+        const rawModel = typeof args.selectedModel === 'string' ? args.selectedModel.trim() : args.selectedModel;
+        patch.selectedModel =
+          !rawModel || /^(auto|default)$/i.test(String(rawModel)) ? null : String(rawModel);
+      }
+      const nextEffort = args.defaultEffort ?? args.effort;
+      if (nextEffort !== undefined) {
+        patch.defaultEffort = String(nextEffort).trim().toLowerCase();
+      }
+      if (args.quotaPolicy !== undefined && args.quotaPolicy && typeof args.quotaPolicy === 'object') {
+        const qp = { ...args.quotaPolicy };
+        if (typeof qp.codexFallbackModel === 'string' && /^(none|null|auto|default)$/i.test(qp.codexFallbackModel.trim())) {
+          qp.codexFallbackModel = null;
+        }
+        patch.quotaPolicy = qp;
+      }
+      const updated = stateStore.updateConfig(patch);
+      return {
+        ok: true,
+        dataDir: stateStore.dataDir,
+        config: {
+          selectedModel: updated.selectedModel ?? null,
+          defaultEffort: updated.defaultEffort || DEFAULT_EFFORT,
+          quotaPolicy: normalizeQuotaPolicy(updated.quotaPolicy),
+          updatedAt: updated.updatedAt || null,
+        },
+      };
+    }
+
     return { ok: false, error: `Unsupported control action: ${action}` };
   }
 
@@ -1836,11 +1897,13 @@ export function createCodexBridgeServer({
     {
       title: 'Manage Codex Workers & Worktrees',
       description:
-        'Inspect status, cancel a running job, safely merge or discard an isolated worktree, reset a cached scopeKey thread, or clear 429 cooldown.',
+        'Inspect status, read/update global Codex & AGY quota configuration (get_config/set_config), cancel a running job, safely merge or discard an isolated worktree, reset a cached scopeKey thread, or clear 429 cooldown.',
       inputSchema: {
         action: z
           .enum([
             'status',
+            'get_config',
+            'set_config',
             'cancel',
             'merge_worktree',
             'discard_worktree',
@@ -1852,6 +1915,24 @@ export function createCodexBridgeServer({
         scopeKey: z.string().optional().describe('Target scopeKey or "*" (for reset_thread).'),
         cwd: z.string().optional().describe('Workspace path (optional override for worktree operations).'),
         worktreePath: z.string().optional().describe('Explicit worktree path.'),
+        selectedModel: z
+          .string()
+          .nullable()
+          .optional()
+          .describe('For set_config: Codex model ID, or null/"auto" to follow Codex default.'),
+        defaultEffort: effortSchema.describe('For set_config: default reasoning effort ("auto" or model effort tier).'),
+        effort: effortSchema.describe('Alias for defaultEffort in set_config.'),
+        quotaPolicy: z
+          .object({
+            codexLowQuotaPct: z.number().optional(),
+            codexCriticalQuotaPct: z.number().optional(),
+            codexFallbackModel: z.string().nullable().optional(),
+            codexFallbackEffort: effortSchema,
+            agyLowQuotaPct: z.number().optional(),
+            agyFallbackSubagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+          })
+          .optional()
+          .describe('For set_config: partial low-quota routing policy update (unspecified fields preserved).'),
       },
     },
     async (args) => {

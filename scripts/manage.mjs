@@ -374,6 +374,81 @@ function installBridgeDeps(bridgeDir, { omitDev = true } = {}) {
   return { command: `npm ${args.join(' ')}`, exitCode: res.exitCode };
 }
 
+function resolveGlobalBinDir(explicitBinDir = null) {
+  if (explicitBinDir) return path.resolve(explicitBinDir);
+  if (isWindows) {
+    const res = runNpmSync(['prefix', '-g']);
+    const prefix = res.exitCode === 0 ? res.stdout.trim() : '';
+    if (prefix && fs.existsSync(prefix)) {
+      const nestedBin = path.join(prefix, 'bin');
+      if (fs.existsSync(nestedBin)) return nestedBin;
+      return prefix;
+    }
+    const appDataNpm = path.join(os.homedir(), 'AppData', 'Roaming', 'npm');
+    if (fs.existsSync(appDataNpm)) return appDataNpm;
+    return null;
+  }
+  const localBin = path.join(os.homedir(), '.local', 'bin');
+  if (fs.existsSync(localBin)) return localBin;
+  const res = runNpmSync(['prefix', '-g']);
+  const prefix = res.exitCode === 0 ? res.stdout.trim() : '';
+  return prefix ? path.join(prefix, 'bin') : null;
+}
+
+function syncGlobalCliShim(cliScriptPath, { enabled = true, binDir = null } = {}) {
+  if (!enabled || !cliScriptPath || !fs.existsSync(cliScriptPath)) {
+    return { installed: false, skipped: true, reason: !enabled ? 'custom-target' : 'cli-missing' };
+  }
+  const targetBin = resolveGlobalBinDir(binDir);
+  if (!targetBin) {
+    return { installed: false, skipped: true, reason: 'no-global-bin-dir' };
+  }
+  try {
+    fs.mkdirSync(targetBin, { recursive: true });
+    const absScript = path.resolve(cliScriptPath);
+    const posixScript = absScript.replace(/\\/g, '/');
+    const paths = [];
+    if (isWindows) {
+      const cmdPath = path.join(targetBin, 'codex-orch.cmd');
+      fs.writeFileSync(cmdPath, `@echo off\r\nnode "${absScript}" %*\r\n`, 'utf8');
+      paths.push(cmdPath);
+      const shPath = path.join(targetBin, 'codex-orch');
+      fs.writeFileSync(shPath, `#!/bin/sh\nexec node "${posixScript}" "$@"\n`, 'utf8');
+      paths.push(shPath);
+    } else {
+      const shPath = path.join(targetBin, 'codex-orch');
+      fs.writeFileSync(shPath, `#!/bin/sh\nexec node "${posixScript}" "$@"\n`, 'utf8');
+      fs.chmodSync(shPath, 0o755);
+      paths.push(shPath);
+    }
+    return { installed: true, command: 'codex-orch', binDir: targetBin, paths };
+  } catch (err) {
+    return { installed: false, error: err?.message || String(err) };
+  }
+}
+
+function removeGlobalCliShim({ enabled = true, binDir = null } = {}) {
+  if (!enabled) return { removed: false, skipped: true };
+  const targetBin = resolveGlobalBinDir(binDir);
+  if (!targetBin) return { removed: false, skipped: true };
+  const removed = [];
+  for (const name of isWindows ? ['codex-orch.cmd', 'codex-orch'] : ['codex-orch']) {
+    const full = path.join(targetBin, name);
+    if (fs.existsSync(full)) {
+      try {
+        const content = fs.readFileSync(full, 'utf8');
+        if (content.includes('bridge/cli.mjs') || content.includes('bridge\\cli.mjs')) {
+          fs.rmSync(full, { force: true });
+          removed.push(full);
+        }
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+  return { removed: removed.length > 0, paths: removed };
+}
+
 function readPluginManifest(dir) {
   return readJsonSafe(path.join(dir, 'plugin.json'), null);
 }
@@ -638,6 +713,11 @@ export async function installPlugin(options = {}) {
     }
 
     const linkResult = upsertDevLinkEntry(pluginsJsonPath, sourceDir);
+    const shouldSyncShim = Boolean(options.binDir || (!options.targetDir && !options.pluginsJsonPath));
+    const cliShim = syncGlobalCliShim(path.join(sourceDir, 'bridge', 'cli.mjs'), {
+      enabled: shouldSyncShim,
+      binDir: options.binDir || null,
+    });
     const agyValidation = options.skipValidate ? { skipped: true } : validateWithAgy(sourceDir);
     const agyLive = await refreshAgyLive({ noRefresh });
 
@@ -654,6 +734,7 @@ export async function installPlugin(options = {}) {
       uiBuild,
       depsInstalled,
       depsSkipped,
+      cliShim,
       agyValidation,
       agyLive,
     };
@@ -772,6 +853,12 @@ export async function installPlugin(options = {}) {
   };
   writeAtomicJson(path.join(targetDir, META_FILENAME), meta);
 
+  const shouldSyncShim = Boolean(options.binDir || (!options.targetDir && !options.pluginsJsonPath));
+  const cliShim = syncGlobalCliShim(path.join(targetDir, 'bridge', 'cli.mjs'), {
+    enabled: shouldSyncShim,
+    binDir: options.binDir || null,
+  });
+
   const agyValidation = options.skipValidate ? { skipped: true } : validateWithAgy(targetDir);
   const agyLive = await refreshAgyLive({ noRefresh });
 
@@ -793,6 +880,7 @@ export async function installPlugin(options = {}) {
     depsInstalled,
     depsSkipped,
     meta,
+    cliShim,
     agyValidation,
     agyLive,
   };
@@ -833,6 +921,8 @@ export async function uninstallPlugin(options = {}) {
   }
 
   const devLinkRemoval = removeDevLinkEntry(pluginsJsonPath, sourceDir);
+  const shouldCleanShim = Boolean(options.binDir || (!options.targetDir && !options.pluginsJsonPath));
+  const cliShim = removeGlobalCliShim({ enabled: shouldCleanShim, binDir: options.binDir || null });
 
   const purgedDataDirs = [];
   const preservedDataDirs = [];
@@ -1178,6 +1268,8 @@ function printHelp() {
       '  node scripts/manage.mjs uninstall [flags] Remove plugin (preserves data by default)',
       '  node scripts/manage.mjs status [flags]   Show installation & update status',
       '  node scripts/manage.mjs doctor [flags]   Validate runtime, CLI, and AGY compliance',
+      '  node scripts/manage.mjs config [flags]   Configure global model, effort & quota policy (0 token)',
+      '  node scripts/manage.mjs watch [flags]    Live 1s ANSI terminal monitor for active Codex workers',
       '',
       'Flags:',
       '  --mode=copy|dev-link     Install mode (copy = clean staging, dev-link = plugins.json)',
@@ -1344,6 +1436,8 @@ async function runInteractiveMenu(baseOpts) {
           '  4) Status',
           '  5) Doctor (validate environment & strict manifest)',
           '  6) Uninstall',
+          '  7) Configure global model & quota policy (0 token)',
+          '  8) Live terminal monitor (watch)',
           '  0) Exit',
           '',
         ].join('\n'),
@@ -1351,7 +1445,7 @@ async function runInteractiveMenu(baseOpts) {
 
       let choice;
       try {
-        choice = (await rl.question('Select an option [0-6]: ')).trim();
+        choice = (await rl.question('Select an option [0-8]: ')).trim();
       } catch {
         break;
       }
@@ -1386,8 +1480,18 @@ async function runInteractiveMenu(baseOpts) {
           const purgeData = purgeAns === 'y' || purgeAns === 'yes';
           const res = await uninstallPlugin({ ...baseOpts, purgeData });
           printUninstallHuman(res);
+        } else if (choice === '7') {
+          rl.close();
+          const { main: cliMain } = await import('../bridge/cli.mjs');
+          await cliMain(['config']);
+          return;
+        } else if (choice === '8') {
+          rl.close();
+          const { main: cliMain } = await import('../bridge/cli.mjs');
+          await cliMain(['watch']);
+          return;
         } else {
-          process.stdout.write(`${c.yellow('Invalid selection.')} Enter a number from 0 to 6.\n`);
+          process.stdout.write(`${c.yellow('Invalid selection.')} Enter a number from 0 to 8.\n`);
         }
       } catch (err) {
         process.stderr.write(`${c.red('[ERROR]')} ${err?.message || String(err)}\n`);
@@ -1400,6 +1504,10 @@ async function runInteractiveMenu(baseOpts) {
 
 // --- Main CLI entrypoint ---
 export async function main(argv = process.argv.slice(2)) {
+  if (argv[0] === 'config' || argv[0] === 'watch') {
+    const { main: cliMain } = await import('../bridge/cli.mjs');
+    return cliMain(argv);
+  }
   const { command, flags } = parseArgs(argv);
   const opts = buildOptionsFromFlags(flags);
 

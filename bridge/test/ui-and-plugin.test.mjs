@@ -193,6 +193,14 @@ describe('Plugin manifests, skills, subagents, and architecture invariants', () 
     assert.match(offSkillFm, /^name:\s*codex-off\b/m);
     assert.match(offSkillFm, /^description:/m);
 
+    const cfgSkillPath = path.join(REPO_ROOT, 'skills', 'codex-config', 'SKILL.md');
+    assert.equal(fs.existsSync(cfgSkillPath), true, 'skills/codex-config/SKILL.md must exist');
+    const cfgSkillText = fs.readFileSync(cfgSkillPath, 'utf8');
+    const cfgSkillFm = parseYamlFrontmatter(cfgSkillText);
+    assert.ok(cfgSkillFm, 'skills/codex-config/SKILL.md must have YAML frontmatter');
+    assert.match(cfgSkillFm, /^name:\s*codex-config\b/m);
+    assert.match(cfgSkillFm, /^description:/m);
+
     for (const agentFile of ['repo-researcher.md', 'frontend-ui.md']) {
       const fullPath = path.join(REPO_ROOT, 'agents', agentFile);
       assert.equal(fs.existsSync(fullPath), true, `agents/${agentFile} must exist`);

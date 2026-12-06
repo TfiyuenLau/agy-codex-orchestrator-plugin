@@ -33,6 +33,46 @@ function formatElapsed(job) {
   return '0s';
 }
 
+function formatCompactTokens(usage) {
+  if (!usage || typeof usage !== 'object') return '';
+  const inp = Number(usage.inputTokens) || 0;
+  const cached = Number(usage.cachedInputTokens) || 0;
+  const out = Number(usage.outputTokens) || 0;
+  if (inp <= 0 && out <= 0) return '';
+  const fmt = (n) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n));
+  const hit = inp > 0 ? ` · ${Math.round((cached / inp) * 100)}% cache` : '';
+  return `In ${fmt(inp)}${hit} · Out ${fmt(out)}`;
+}
+
+function formatJobBlock(job) {
+  const label = job.scopeKey || job.jobId;
+  const phase = job.phase || job.status || 'running';
+  const elapsed = formatElapsed(job);
+  const modelPart = job.model
+    ? ` · \`${job.model}${job.effort ? ` (${job.effort})` : ''}\``
+    : '';
+  const tokenPart = formatCompactTokens(job.liveUsage);
+  const header = `**Codex Worker \`${label}\`**${modelPart} · \`${phase}\` (${elapsed})${tokenPart ? ` · ${tokenPart}` : ''}`;
+
+  const lines = [header];
+  if (job.objective) {
+    lines.push(`- Objective: ${String(job.objective).replace(/\s+/g, ' ').trim().slice(0, 140)}`);
+  }
+  const latestThinking = Array.isArray(job.reasoningLines) && job.reasoningLines.length > 0
+    ? job.reasoningLines[job.reasoningLines.length - 1]
+    : '';
+  if (latestThinking) {
+    lines.push(`- Thinking: ${String(latestThinking).slice(0, 120)}`);
+  } else if (job.liveActivity) {
+    lines.push(`- Activity: ${String(job.liveActivity).slice(0, 100)}`);
+  }
+  if (Array.isArray(job.timeline) && job.timeline.length > 0) {
+    const recentSteps = job.timeline.slice(-4).map((step) => `  - ${String(step).slice(0, 100)}`);
+    lines.push('- Recent steps:\n' + recentSteps.join('\n'));
+  }
+  return lines.join('\n');
+}
+
 function buildInlineMarkdown(marker, jobs) {
   const running = jobs.filter((j) => j.status === 'running' || j.status === 'queued');
   const pendingWorktrees = jobs.filter(
@@ -40,18 +80,12 @@ function buildInlineMarkdown(marker, jobs) {
   );
 
   if (running.length > 0) {
-    const lines = running.slice(0, 2).map((job) => {
-      const label = job.scopeKey || job.jobId;
-      const phase = job.phase || job.status || 'running';
-      const elapsed = formatElapsed(job);
-      const activity = job.liveActivity ? ` · ${String(job.liveActivity).slice(0, 80)}` : '';
-      return `**Codex Worker \`${label}\`** · \`${phase}\` (${elapsed})${activity}`;
-    });
+    const blocks = running.slice(0, 2).map(formatJobBlock);
     const suffix =
       pendingWorktrees.length > 0
-        ? ` · ${pendingWorktrees.length} pending worktree(s)`
+        ? `\n${pendingWorktrees.length} pending worktree(s) awaiting review.`
         : '';
-    return `${lines.join('\n')}${suffix} — open **Codex** in the side pane for live log & diff.`;
+    return `${blocks.join('\n\n')}${suffix}\n*Monitor live in IDE side pane (\`codex-orchestrator\`) or terminal (\`codex-orch watch\`).*`;
   }
 
   if (pendingWorktrees.length > 0) {
@@ -59,7 +93,7 @@ function buildInlineMarkdown(marker, jobs) {
       .slice(0, 2)
       .map((j) => `\`${j.scopeKey || j.jobId}\``)
       .join(', ');
-    return `**Codex Worktree Ready** · ${names} awaiting review/merge — open **Codex** in the side pane to inspect diff & log.`;
+    return `**Codex Worktree Ready** · ${names} awaiting review/merge — open **codex-orchestrator** in the side pane or run \`codex-orch watch\`.`;
   }
 
   if (marker.toolName === 'codex_manage' && marker.action) {
@@ -69,7 +103,7 @@ function buildInlineMarkdown(marker, jobs) {
 
   if (marker.toolName === 'codex_dispatch' || marker.toolName === 'codex_run') {
     const label = marker.scopeKey || marker.jobId || 'worker';
-    return `**Codex Worker \`${label}\`** · dispatched — open **Codex** in the side pane for live progress.`;
+    return `**Codex Worker \`${label}\`** · dispatched — monitor in side pane or \`codex-orch watch\`.`;
   }
 
   return null;

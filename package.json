@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Standalone /codex dual-core and heterogeneous orchestration plugin for Antigravity.",
+  "bin": {
+    "codex-orch": "./bridge/cli.mjs"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
@@ -14,6 +17,8 @@
     "plugin:uninstall": "node scripts/manage.mjs uninstall",
     "plugin:status": "node scripts/manage.mjs status",
     "plugin:doctor": "node scripts/manage.mjs doctor",
+    "plugin:watch": "node bridge/cli.mjs watch",
+    "plugin:config": "node bridge/cli.mjs config",
     "build:ui": "node bridge/ui/build.mjs",
     "test": "npm --prefix bridge test"
   }

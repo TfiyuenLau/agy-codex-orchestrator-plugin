@@ -11,7 +11,7 @@ Coordinate a single **Antigravity Superagent** with both **native AGY subagents 
 [![Version](https://img.shields.io/badge/version-1.1.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#installation--lifecycle-management)
-[![Tests](https://img.shields.io/badge/tests-66%20passing-16a34a?style=flat-square)](#development-build--testing)
+[![Tests](https://img.shields.io/badge/tests-77%20passing-16a34a?style=flat-square)](#development-build--testing)
 
 [简体中文](README.md) · **English**
 
@@ -49,7 +49,7 @@ If you subscribe to both **Gemini AI Pro (Antigravity)** and **ChatGPT Plus (`@o
 | **Codex Offline Subagents** | Official `@openai/codex` CLI (`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6-luna`, etc.) | Multi-file backend logic, algorithms, parsers, cross-file mechanical refactors, offline unit-test healing, and high-effort read-only cross-reviews (`codex_review`) | ChatGPT Plus quota |
 
 - **Zero Idle Token Overhead**: Ships **no global `rules/AGENTS.md`**. Regular chats, native Orchestrator, and active `/swarm` sessions pay **0 rule tokens** and stay physically isolated by lifecycle hooks.
-- **First-Class Slash Ergonomics**: Both `/codex` and `/codex-off` are registered native AGY slash skills (highlighted with `/` autocomplete), and leading multi-slash chains (such as `/grill-me /codex ...` or `/plan /codex-off`) are supported seamlessly.
+- **First-Class Slash Ergonomics**: `/codex`, `/codex-off`, and `/codex-config` are registered native AGY slash skills (highlighted with `/` autocomplete), and leading multi-slash chains (such as `/grill-me /codex ...` or `/plan /codex-off`) are supported seamlessly; `/codex-config` works anytime in both IDE and `agy-cli` without unlocking `/codex`, syncing globally via `$PLUGIN_DATA/config.json`.
 
 ---
 
@@ -136,6 +136,8 @@ The interactive menu inspects your local environment (Node, Git, Codex CLI auth,
 | `npm run plugin:status` | `node scripts/manage.mjs status` | Prints mount mode (`copy` / `dev-link`), version, paths, and whether the source repo has unsynced edits (`--json` supported) |
 | `npm run plugin:doctor` | `node scripts/manage.mjs doctor` | Checks Node / npm / Git / Codex CLI auth / runtime files / zero `rules/AGENTS.md` invariant / `agy plugin validate --strict` |
 | `npm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | Removes the plugin mount while **preserving** `$PLUGIN_DATA` (configs, threads, logs, metrics) by default; pass `--purge-data` to delete plugin data too |
+| `npm run plugin:config` | `codex-orch config` | **0-token** interactive TUI or scriptable CLI to update global model, effort & quota policy (syncs instantly with IDE and `agy-cli`) |
+| `npm run plugin:watch` | `codex-orch watch` | **0-token** 1s live ANSI terminal dashboard (dual quota bars, live Active `THINKING`/`STEPS`/`OUTPUT`, pending worktrees, threads — ideal alongside `agy-cli`) |
 
 ### 3. Mount Modes: Copy vs. Dev-Link
 
@@ -160,7 +162,12 @@ The interactive menu inspects your local environment (Node, Git, Codex CLI auth,
 3. Follow-up turns in the same conversation stay unlocked automatically without repeating `/codex`.
 4. Send **`/codex-off`** (registered native slash skill with `/` autocomplete) anytime to immediately re-engage the physical `codex_*` lock.
 
-### 3. Automatic 3-Way Task Routing
+### 3. Using & Monitoring in `agy-cli` (Terminal)
+`agy-cli` runs `/codex`, `/codex-off`, `/codex-config`, all 5 lifecycle hooks, and the MCP bridge natively with dual-entry configuration and dual-track visibility:
+- **Global Config Anytime**: Run `/codex-config` right inside `agy-cli` chat (no `/codex` unlock required, e.g. `/codex-config model=auto effort=auto fallback=gpt-6.1-terra`) or run zero-token **`codex-orch config`** from any project terminal—changes write atomically to `$PLUGIN_DATA/config.json` and sync immediately with Antigravity IDE.
+- **Dual-Track Live Visibility**: Chat receives 0-token rich Markdown progress cards (`objective`, `THINKING` summary, recent `STEPS`, and live tokens) automatically, while a split terminal running **`codex-orch watch`** streams a 1s live ANSI monitor (`q` quit, `r` refresh quota, `c` config).
+
+### 4. Automatic 3-Way Task Routing
 
 | Task Type | Assigned Owner | Isolation & Verification |
 | :--- | :--- | :--- |
@@ -229,7 +236,7 @@ npm test                # Run the full node:test suite
 npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 ```
 
-### Automated Test Suites (`bridge/test/` · 66/66 Passing)
+### Automated Test Suites (`bridge/test/` · 77/77 Passing)
 
 | Suite | Coverage |
 | :--- | :--- |
@@ -239,7 +246,8 @@ npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 | [`hooks.test.mjs`](bridge/test/hooks.test.mjs) | Subprocess tests for all 5 lifecycle hooks: fast-path `{}` exit, Orchestrator & active `/swarm` exclusion, concluded-swarm & prose-mention resilience, leading multi-slash chains (`/grill-me /codex`, `/plan /codex-off`), same-turn deduplication, cross-`conversationId` subagent denial, and `Stop` active-job gating |
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | Real Stdio JSON-RPC client verification: stdout purity, exact 10 registered tools (`codex-orchestrator` `aux_pane` entrypoint + 4 `visibility: ["app"]` tools), `ui://codex/console.html` serving, default high-effort fallback & custom quota routing, per-`conversationId` thread isolation, and full dispatch/collect/merge flows |
 | [`manage.test.mjs`](bridge/test/manage.test.mjs) | Lifecycle manager tests: clean runtime `copy` staging, fast incremental `update` skipping `npm ci` on matching lock hash, stale file pruning, safe `uninstall` (preserve vs `--purge-data`), non-destructive `dev-link` `plugins.json`, and `agy plugin validate --strict` (0 findings) |
-| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | Single-file UI bundle size (`<200KB`), `default-src 'none'` CSP check, zero emojis, zero `sidecar://`, zero browser storage, SEP-1865 tokens, `assets/logo.svg`, `skills/codex` & `skills/codex-off` frontmatter validation, absence of `rules/AGENTS.md`, and zero `console.log` invariant |
+| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | Single-file UI bundle size (`<200KB`), `default-src 'none'` CSP check, zero emojis, zero `sidecar://`, zero browser storage, SEP-1865 tokens, `assets/logo.svg`, `skills/codex` / `codex-off` / `codex-config` frontmatter validation, absence of `rules/AGENTS.md`, and zero `console.log` invariant |
+| [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs` (`codex-orch config` / `watch`) shared data-dir resolution, atomic `config.json` writes & policy normalization, single-frame ANSI dashboard rendering, AGY quota parsing, interactive controls, and zero `console.log`/zero-emoji audit |
 
 ---
 
@@ -257,7 +265,8 @@ codex-orchestrator/
 │   ├── install.ps1 / install.sh       # PowerShell / POSIX wrappers
 ├── skills/
 │   ├── codex/SKILL.md                 # On-demand /codex orchestration SOP (zero rules/)
-│   └── codex-off/SKILL.md             # Native /codex-off disable skill (/ autocomplete)
+│   ├── codex-off/SKILL.md             # Native /codex-off disable skill (/ autocomplete)
+│   └── codex-config/SKILL.md          # Native /codex-config global config skill (IDE & agy-cli)
 ├── agents/                            # Static AGY subagent templates (repo-researcher / frontend-ui)
 └── bridge/                            # Pure ESM Node.js >=20 MCP server, drivers, hooks, tests & UI
 ```
