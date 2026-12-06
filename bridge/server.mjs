@@ -575,7 +575,7 @@ export function getPluginLifecycleMetadata({ pluginRoot = null, env = process.en
   const meta = readJsonFileQuiet(path.join(resolvedRoot, '.install-meta.json'));
 
   const name = String(meta?.name || manifest.name || 'codex-orchestrator');
-  const version = String(manifest.version || meta?.version || '1.0.0');
+  const version = String(manifest.version || meta?.version || '1.1.0');
   const installedAt =
     typeof meta?.installedAt === 'string' && meta.installedAt.trim() ? meta.installedAt : null;
 
@@ -672,7 +672,7 @@ export function createCodexBridgeServer({
   const mcpServer = new McpServer(
     {
       name: 'codex-bridge',
-      version: '1.0.0',
+      version: '1.1.0',
     },
     {
       capabilities: {
@@ -754,9 +754,16 @@ export function createCodexBridgeServer({
       conversationId: job.conversationId,
       scopeKey: job.scopeKey,
       cwd: job.cwd,
+      mode: job.mode || 'execute',
+      objective: job.objective || '',
+      targetFiles: Array.isArray(job.targetFiles) ? job.targetFiles.slice(0, 12) : [],
       status: job.status,
       phase: job.phase,
       liveActivity: job.liveActivity,
+      timeline: Array.isArray(job.timeline) ? job.timeline.slice(-15) : [],
+      reasoningLines: Array.isArray(job.reasoningLines) ? job.reasoningLines.slice(-4) : [],
+      messagePreview: job.messagePreview || '',
+      liveUsage: job.liveUsage || null,
       elapsedSec: formatElapsedSec(job),
       startedAt: new Date(job.startedAtMs).toISOString(),
       finishedAt: job.finishedAt ? new Date(job.finishedAt).toISOString() : null,
@@ -1011,6 +1018,8 @@ export function createCodexBridgeServer({
       extraPath,
       model: effectiveModel,
       effort: effectiveEffort,
+      objective: String(contract.objective || '').trim().slice(0, 240),
+      targetFiles: Array.isArray(contract.targetFiles) ? contract.targetFiles.slice(0, 12) : [],
       threadId,
       rotatedFromThreadId,
       rotationReason: rotation.reason,
@@ -1018,6 +1027,10 @@ export function createCodexBridgeServer({
       status: 'running',
       phase: 'starting',
       liveActivity: 'Starting Codex turn',
+      timeline: [],
+      reasoningLines: [],
+      messagePreview: '',
+      liveUsage: null,
       startedAtMs: Date.now(),
       finishedAt: null,
       collected: false,
@@ -1042,6 +1055,14 @@ export function createCodexBridgeServer({
     persistJobState(job);
 
     let lastActivityWriteMs = 0;
+    const maybePersistLive = () => {
+      const now = Date.now();
+      if (now - lastActivityWriteMs >= 500) {
+        lastActivityWriteMs = now;
+        persistJobState(job);
+      }
+    };
+
     const onActivity = (activity) => {
       if (job.status !== 'running') return;
       if (typeof activity === 'string') {
@@ -1050,15 +1071,73 @@ export function createCodexBridgeServer({
         if (activity.phase) job.phase = String(activity.phase);
         if (activity.liveActivity) job.liveActivity = String(activity.liveActivity);
       }
-      const now = Date.now();
-      if (now - lastActivityWriteMs >= 500) {
-        lastActivityWriteMs = now;
-        persistJobState(job);
-      }
+      maybePersistLive();
     };
 
+    let reasoningBuf = '';
+    let messageBuf = '';
     const onEvent = (ev) => {
       offloader.appendEvent(ev);
+      if (job.status !== 'running' || !ev || typeof ev !== 'object') return;
+      let changed = false;
+
+      const latestTimeline = offloader.getTimeline().slice(-15);
+      if (
+        latestTimeline.length !== job.timeline.length ||
+        latestTimeline[latestTimeline.length - 1] !== job.timeline[job.timeline.length - 1]
+      ) {
+        job.timeline = latestTimeline;
+        changed = true;
+      }
+
+      const type = ev.type;
+      const params = ev.params && typeof ev.params === 'object' ? ev.params : {};
+
+      if (type === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string' && params.delta) {
+        reasoningBuf = (reasoningBuf + params.delta).slice(-2400);
+        const lines = reasoningBuf
+          .split(/\r?\n/)
+          .map((line) => line.replace(/^\*\*|\*\*$/g, '').trim())
+          .filter(Boolean)
+          .slice(-4)
+          .map((line) => line.slice(0, 140));
+        if (lines.length > 0) {
+          job.reasoningLines = lines;
+          changed = true;
+        }
+      } else if (type === 'item/agentMessage/delta' && typeof params.delta === 'string' && params.delta) {
+        messageBuf = (messageBuf + params.delta).slice(-1200);
+        const preview = messageBuf.trim().slice(-280);
+        if (preview) {
+          job.messagePreview = preview;
+          changed = true;
+        }
+      } else if (type === 'item/completed' || type === 'item.completed') {
+        const item = params.item || ev.item;
+        if (item && (item.type === 'agentMessage' || item.type === 'agent_message') && typeof item.text === 'string') {
+          const preview = item.text.trim().slice(-280);
+          if (preview) {
+            job.messagePreview = preview;
+            changed = true;
+          }
+        }
+      } else if (type === 'thread/tokenUsage/updated') {
+        const tokenUsage = params.tokenUsage ?? params.token_usage ?? params;
+        const src = tokenUsage?.last ?? tokenUsage?.total ?? tokenUsage;
+        if (src && typeof src === 'object') {
+          const inputTokens = Number(src.inputTokens ?? src.input_tokens ?? 0) || 0;
+          const cachedInputTokens = Number(src.cachedInputTokens ?? src.cached_input_tokens ?? 0) || 0;
+          const outputTokens = Number(src.outputTokens ?? src.output_tokens ?? 0) || 0;
+          if (inputTokens > 0 || outputTokens > 0) {
+            job.liveUsage = { inputTokens, cachedInputTokens, outputTokens };
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        maybePersistLive();
+      }
     };
 
     // 6. Launch background execution promise
@@ -1242,6 +1321,10 @@ export function createCodexBridgeServer({
         offloader.close();
       }
 
+      job.timeline = offloader.getTimeline().slice(-15);
+      if (totalUsage.inputTokens > 0 || totalUsage.outputTokens > 0) {
+        job.liveUsage = { ...totalUsage };
+      }
       job.finishedAt = Date.now();
       job.status = finalStatus;
       job.phase = finalStatus;
@@ -1656,6 +1739,10 @@ export function createCodexBridgeServer({
       }
       job.status = 'canceled';
       job.phase = 'canceled';
+      job.timeline = offloader.getTimeline().slice(-15);
+      if (totalUsage.inputTokens > 0 || totalUsage.outputTokens > 0) {
+        job.liveUsage = { ...totalUsage };
+      }
       job.finishedAt = Date.now();
       job.collected = true;
       if (job.worktreeStatus !== 'pending_review') {
@@ -1850,7 +1937,9 @@ export function createCodexBridgeServer({
         refreshAgyQuota(policy),
       ]);
 
-      const selected = config.selectedModel || modelsInfo.defaultModel || '';
+      const pinnedModel = config.selectedModel || null;
+      const defaultModel = modelsInfo.defaultModel || null;
+      const selected = pinnedModel || defaultModel || '';
       const circuit = stateStore.getCircuitState();
       const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
       const metrics = stateStore.readMetrics({ sinceMs: sevenDaysAgo });
@@ -1879,9 +1968,18 @@ export function createCodexBridgeServer({
           activeJobMap.set(persisted.jobId, {
             jobId: persisted.jobId,
             scopeKey: persisted.scopeKey || persisted.jobId,
+            mode: persisted.mode || 'execute',
+            model: persisted.model || null,
+            effort: persisted.effort || null,
+            objective: persisted.objective || '',
+            targetFiles: Array.isArray(persisted.targetFiles) ? persisted.targetFiles : [],
             status: persisted.status,
             phase: persisted.phase || persisted.status,
             liveActivity: persisted.liveActivity || '',
+            timeline: Array.isArray(persisted.timeline) ? persisted.timeline : [],
+            reasoningLines: Array.isArray(persisted.reasoningLines) ? persisted.reasoningLines : [],
+            messagePreview: persisted.messagePreview || '',
+            liveUsage: persisted.liveUsage || null,
             elapsedSec:
               persisted.status === 'running' && Number.isFinite(startedMs)
                 ? Math.max(0, Math.round((Date.now() - startedMs) / 1000))
@@ -1896,9 +1994,18 @@ export function createCodexBridgeServer({
           activeJobMap.set(memJob.jobId, {
             jobId: memJob.jobId,
             scopeKey: memJob.scopeKey,
+            mode: memJob.mode || 'execute',
+            model: memJob.model || null,
+            effort: memJob.effort || null,
+            objective: memJob.objective || '',
+            targetFiles: Array.isArray(memJob.targetFiles) ? memJob.targetFiles : [],
             status: memJob.status,
             phase: memJob.phase,
             liveActivity: memJob.liveActivity,
+            timeline: Array.isArray(memJob.timeline) ? memJob.timeline : [],
+            reasoningLines: Array.isArray(memJob.reasoningLines) ? memJob.reasoningLines : [],
+            messagePreview: memJob.messagePreview || '',
+            liveUsage: memJob.liveUsage || null,
             elapsedSec: formatElapsedSec(memJob),
             worktreePath: memJob.worktreePath || null,
             ...runArtifacts(memJob),
@@ -1979,6 +2086,8 @@ export function createCodexBridgeServer({
         models: {
           available: modelsInfo.available || [],
           selected,
+          pinned: pinnedModel,
+          defaultModel,
           effort: config.defaultEffort || DEFAULT_EFFORT,
           supportedEfforts: modelsInfo.available.find((model) => model.id === selected)?.supportedEfforts ?? [],
         },

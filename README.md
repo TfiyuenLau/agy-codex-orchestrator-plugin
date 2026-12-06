@@ -8,10 +8,10 @@
 
 以 **单模型 Superagent 主控** 统一编排 **AGY 原生子代理（Gemini 模型族）** 与 **Codex 离线子代理（OpenAI Codex CLI）** 的异构单跳协同插件。
 
-[![Version](https://img.shields.io/badge/version-1.0.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.1.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#安装与生命周期管理)
-[![Tests](https://img.shields.io/badge/tests-65%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
+[![Tests](https://img.shields.io/badge/tests-66%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
 
 **简体中文** · [English](README_en.md)
 
@@ -93,9 +93,9 @@
 在 Antigravity 右侧边栏点击 **`+` / Plugins → `codex-orchestrator`** 即可打开零端口原生控制台（SEP-1865 单文件 HTML，严格 `< 200KB`，遵循 `default-src 'none'` CSP，零外部请求、零浏览器存储、自动跟随宿主明暗主题）：
 
 - **一键官方鉴权**：`Sign in with ChatGPT` 走官方 `@openai/codex` OAuth2 PKCE（无浏览器环境自动切换 Device Code）。
-- **动态模型与思考强度探测**：直接读取本机 Codex CLI `model/list`，支持 `Auto`（Superagent 智能决策）及所选模型的全部真实挡位（`Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`）。
+- **动态模型与思考强度探测**：直接读取本机 Codex CLI `model/list`，内置 **`Auto (Codex Default)`** 选项自动追随新默认模型（如未来升级 `gpt-6.3-sol` 无需改插件），支持 `Auto`（Superagent 智能决策）及所选模型的全部真实挡位（`Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`）。
 - **双订阅额度池与 `Policy` 策略抽屉**：同屏显示 `Codex 5h / 7d` 与 `AGY 5h / 7d` 剩余百分比进度条（悬停展示重置倒计时与 Claude/GPT 余量），展开 `Policy` 即可实时调整低额度阈值、替代模型与保持高思考强度的降级策略。
-- **Prompt Cache 与执行可观测性**：7 天缓存命中率趋势图、运行中任务流式 Shimmer 实时状态、支持单点重置的按对话隔离 `Threads` 列表、`RECENT` 一键打开可读 `.md` 运行报告与原生 `fileView` `[Diff]` 视图，以及全控件悬浮提示与底部折叠式插件更新/卸载命令复制抽屉。
+- **实时工作过程监看与 Prompt Cache**：`ACTIVE` 运行卡片支持实时展开查看任务目标（`objective`）、模型与档位、实时 Token 与缓存命中率、流式思考摘要（`THINKING`）、滚动操作时间线（`STEPS`）与实时输出预览（`OUTPUT`），运行中即可直开 `Log`，1.5 秒自适应刷新（空闲 0 轮询）；配合 7 天缓存趋势图、`Threads` 按对话重置、`RECENT` 可读 `.md` 报告与原生 `fileView` `[Diff]` 视图，以及全控件悬浮提示与底部折叠式插件更新/卸载命令复制抽屉。
 
 ---
 
@@ -229,7 +229,7 @@ npm test                # 运行全部 node:test 自动化测试套件
 npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --strict
 ```
 
-### 自动化测试套件（`bridge/test/` · 65/65 通过）
+### 自动化测试套件（`bridge/test/` · 66/66 通过）
 
 | 测试文件 | 覆盖范围与验证要点 |
 | :--- | :--- |
@@ -273,6 +273,6 @@ codex-orchestrator/
 - **在曾跑过 `/swarm` 的对话里还能启用 `/codex` 吗？**
   可以。`session-gate.mjs` 会读取 `.system_generated/swarm/members.json` 与 `board.jsonl` 的真实状态：只要历史 Swarm 已全部结束（任务 Worker 已终止或 Coordinator 已宣告 `[done]`），即可直接解锁 `/codex`；仅当存在真实运行中或未收尾的 Swarm 时才会拦截保护。
 - **修改源码后如何快速热更新？**
-  在仓库根目录执行 `npm run plugin:update` 即可在秒级完成增量同步并自动刷新 AGY MCP Server；若不在 AGY 终端内执行，同步后在 Antigravity 的 **MCP Servers** 中重启一次 `codex-orchestrator_codex-bridge` 即可生效。
+  在仓库根目录执行 `npm run plugin:update` 即可在秒级完成增量同步并自动刷新 AGY MCP Server；若不在 AGY 终端内执行，同步后在 Antigravity 的 **MCP Servers** 中重启一次 `codex-orchestrator_bridge` 即可生效。
 - **为什么卸载默认保留 `$PLUGIN_DATA`？**
   `$PLUGIN_DATA` 保存了模型与额度策略偏好（`config.json`）、历史运行产物（`runs/*.log` / `.diff` / `.md`）以及统计指标（`metrics.jsonl`）。默认保留便于重装或版本升级；如需彻底清空，请执行 `npm run plugin:uninstall -- --purge-data`。

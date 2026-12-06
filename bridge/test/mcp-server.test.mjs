@@ -60,7 +60,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
   });
 
   it('maintains pure JSON-RPC stdout and exposes exact 5 model tools + codex_ui_open + 4 app_* tools', async () => {
-    assert.equal(client.getServerVersion()?.version, '1.0.0');
+    assert.equal(client.getServerVersion()?.version, '1.1.0');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
@@ -349,7 +349,11 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.ok(jobId);
     assert.ok(disp.structuredContent.worktreePath);
     const active = (await client.callTool({ name: 'app_get_state', arguments: {} })).structuredContent.activeJobs;
-    assert.equal(active.find((job) => job.jobId === jobId)?.reportUri, disp.structuredContent.reportUri);
+    const activeJob = active.find((job) => job.jobId === jobId);
+    assert.equal(activeJob?.reportUri, disp.structuredContent.reportUri);
+    assert.equal(activeJob?.objective, 'Add mul(a, b) export');
+    assert.deepEqual(activeJob?.targetFiles, ['math.mjs']);
+    assert.equal(activeJob?.model, 'gpt-6.2-sol');
 
     const coll = await client.callTool({
       name: 'codex_collect',
@@ -614,5 +618,83 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.equal(domainThreads.length, 2);
     assert.ok(domainThreads.some((t) => t.conversationId === 'conv-session-1'));
     assert.ok(domainThreads.some((t) => t.conversationId === 'conv-session-2'));
+  });
+
+  it('streams live reasoning, timeline, output preview, and token usage on activeJobs and supports Auto (Codex Default) model', async () => {
+    const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).structuredContent;
+
+    // 1. Verify Auto (Codex Default) model selection via selectedModel: null
+    await call('app_set_preferences', { selectedModel: 'gpt-6-luna' });
+    let state = await call('app_get_state');
+    assert.equal(state.models.pinned, 'gpt-6-luna');
+    assert.equal(state.models.selected, 'gpt-6-luna');
+    assert.equal(state.models.defaultModel, 'gpt-6.2-sol');
+
+    await call('app_set_preferences', { selectedModel: null });
+    state = await call('app_get_state');
+    assert.equal(state.models.pinned, null);
+    assert.equal(state.models.defaultModel, 'gpt-6.2-sol');
+    assert.equal(state.models.selected, 'gpt-6.2-sol');
+
+    // 2. Verify live activeJobs telemetry while a job is still running
+    let releaseTurn;
+    const turnGate = new Promise((resolve) => { releaseTurn = resolve; });
+    let eventsEmitted;
+    const emittedReady = new Promise((resolve) => { eventsEmitted = resolve; });
+
+    turnBehavior = async ({ onEvent, onActivity }) => {
+      onActivity?.({ phase: 'thinking', liveActivity: 'Inspecting scheduler invariants' });
+      onEvent?.({
+        type: 'item/reasoning/summaryTextDelta',
+        params: { delta: '**Checking token bucket math**\nVerifying edge cases\n' },
+      });
+      onEvent?.({
+        type: 'item/started',
+        params: { item: { type: 'commandExecution', command: 'node --test math.test.mjs' } },
+      });
+      onEvent?.({
+        type: 'thread/tokenUsage/updated',
+        params: { tokenUsage: { last: { inputTokens: 12000, cachedInputTokens: 9600, outputTokens: 320 } } },
+      });
+      onEvent?.({
+        type: 'item/agentMessage/delta',
+        params: { delta: 'Patched precision clamp and verified tests.' },
+      });
+      eventsEmitted();
+      await turnGate;
+      return {
+        threadId: 'thr_live_1',
+        assistantText: 'Patched precision clamp and verified tests.',
+        usage: { inputTokens: 12000, cachedInputTokens: 9600, outputTokens: 320 },
+      };
+    };
+
+    const disp = await call('codex_dispatch', {
+      scopeKey: 'live-monitor-test',
+      conversationId: 'conv-live-ui',
+      cwd: repoDir,
+      contract: {
+        objective: 'Stream live monitor progress fields',
+        targetFiles: ['math.mjs'],
+        verifyCommand: 'none',
+      },
+    });
+    await emittedReady;
+
+    const liveState = await call('app_get_state');
+    const liveJob = liveState.activeJobs.find((j) => j.jobId === disp.jobId);
+    assert.ok(liveJob, 'Expected running job in app_get_state().activeJobs');
+    assert.equal(liveJob.status, 'running');
+    assert.equal(liveJob.objective, 'Stream live monitor progress fields');
+    assert.deepEqual(liveJob.targetFiles, ['math.mjs']);
+    assert.equal(liveJob.model, 'gpt-6.2-sol');
+    assert.ok(liveJob.reasoningLines.includes('Checking token bucket math'));
+    assert.ok(liveJob.reasoningLines.includes('Verifying edge cases'));
+    assert.ok(liveJob.timeline.some((entry) => entry.includes('node --test math.test.mjs')));
+    assert.match(liveJob.messagePreview, /Patched precision clamp/);
+    assert.deepEqual(liveJob.liveUsage, { inputTokens: 12000, cachedInputTokens: 9600, outputTokens: 320 });
+
+    releaseTurn();
+    await call('codex_collect', { jobId: disp.jobId });
   });
 });

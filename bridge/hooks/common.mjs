@@ -20,6 +20,8 @@ export const UI_TOOLS = new Set([
 ]);
 
 const CODEX_SERVER_NAMES = new Set([
+  'bridge',
+  'codex-orchestrator_bridge',
   'codex-bridge',
   'codex-orchestrator_codex-bridge',
 ]);
@@ -135,6 +137,8 @@ export function isCodexServerName(serverName) {
   const normalized = serverName.trim().toLowerCase();
   return (
     CODEX_SERVER_NAMES.has(normalized) ||
+    normalized.endsWith('_bridge') ||
+    normalized.endsWith('/bridge') ||
     normalized.endsWith('_codex-bridge') ||
     normalized.endsWith('/codex-bridge')
   );
@@ -223,7 +227,7 @@ export function extractCodexToolCall(payload) {
   if (MODEL_TOOLS.has(normalized)) {
     return { isCodexPluginTool: true, toolName: normalized, toolArgs: rawArgs, category: 'model' };
   }
-  if (rawName.includes('codex-bridge') && normalized.startsWith('app_')) {
+  if ((rawName.includes('codex-bridge') || rawName.includes('codex-orchestrator_bridge')) && normalized.startsWith('app_')) {
     return { isCodexPluginTool: true, toolName: normalized, toolArgs: rawArgs, category: 'ui' };
   }
 

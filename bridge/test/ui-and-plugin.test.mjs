@@ -105,6 +105,9 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
     assert.ok(html.includes('plugin-footer'), 'Missing plugin lifecycle footer element');
     assert.ok(html.includes('plugin-drawer'), 'Missing collapsible plugin lifecycle drawer');
     assert.ok(html.includes('updateAvailable'), 'Missing updateAvailable handling in UI bundle');
+    assert.ok(html.includes('job-detail'), 'Missing expandable live Active job monitor drawer');
+    assert.ok(html.includes('job-timeline'), 'Missing live Active job timeline view');
+    assert.ok(html.includes('Auto (Codex Default)'), 'Missing Auto (Codex Default) model option');
   });
 });
 
@@ -133,8 +136,8 @@ describe('Plugin manifests, skills, subagents, and architecture invariants', () 
     assert.ok(typeof pluginJson.description === 'string' && pluginJson.description.length > 10);
 
     const mcpConfig = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'mcp_config.json'), 'utf8'));
-    const srv = mcpConfig.mcpServers?.['codex-bridge'];
-    assert.ok(srv, 'mcp_config.json must define mcpServers["codex-bridge"]');
+    const srv = mcpConfig.mcpServers?.bridge;
+    assert.ok(srv, 'mcp_config.json must define mcpServers.bridge');
     assert.equal(srv.command, 'node');
     assert.ok(srv.args.includes('${PLUGIN_ROOT}/bridge/server.mjs'));
     assert.ok(srv.args.some((a) => a.includes('${PLUGIN_DATA}')));

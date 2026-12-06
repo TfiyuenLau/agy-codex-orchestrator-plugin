@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "codex-bridge": {
+    "bridge": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/bridge/server.mjs",

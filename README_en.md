@@ -8,10 +8,10 @@
 
 Coordinate a single **Antigravity Superagent** with both **native AGY subagents (Gemini family)** and **offline Codex CLI workers (OpenAI Codex family)** — quota-aware, conversation-isolated, zero always-on rules, zero HTTP ports.
 
-[![Version](https://img.shields.io/badge/version-1.0.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.1.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#installation--lifecycle-management)
-[![Tests](https://img.shields.io/badge/tests-65%20passing-16a34a?style=flat-square)](#development-build--testing)
+[![Tests](https://img.shields.io/badge/tests-66%20passing-16a34a?style=flat-square)](#development-build--testing)
 
 [简体中文](README.md) · **English**
 
@@ -93,9 +93,9 @@ Multi-agent collaboration never dumps full chat transcripts into subagents or ra
 Open Antigravity's right side-pane **`+` / Plugins -> `codex-orchestrator`** to launch the zero-port native console (self-contained SEP-1865 single-file HTML, strictly `< 200KB`, `default-src 'none'` CSP, zero external requests, zero browser storage, live light/dark host theming):
 
 - **One-Click Official Auth**: `Sign in with ChatGPT` via official `@openai/codex` OAuth2 PKCE (with automatic Device Code fallback on headless machines).
-- **Dynamic Model & Effort Probing**: Reads live `model/list` capabilities from local Codex CLI, offering `Auto` (Superagent-selected) or pinning any supported tier (`Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`).
+- **Dynamic Model & Effort Probing**: Reads live `model/list` capabilities from local Codex CLI with an **`Auto (Codex Default)`** option that automatically tracks future default model upgrades (e.g. `gpt-6.3-sol`), plus `Auto` (Superagent-selected) or pinned effort tiers (`Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`).
 - **Dual Quota Pool & `Policy` Drawer**: Displays `Codex 5h / 7d` and `AGY 5h / 7d` remaining % bars side by side (hover for reset countdowns and Claude/GPT remaining %), plus an expandable `Policy` drawer to tune low-quota limits, fallback models, and high-effort fallback behavior.
-- **Prompt Cache & Observability**: 7-day cache hit-rate sparkline, live shimmer activity for active jobs, conversation-scoped `Threads` with targeted `Reset`, clickable `RECENT` links to readable `.md` run reports and native `fileView` `[Diff]` panes, full hover tooltips, and a collapsible lifecycle update/uninstall command drawer.
+- **Live Active Worker Monitor & Prompt Cache**: Expandable `ACTIVE` job cards display the task `objective`, `model · effort` tag, live token/cache counters, streaming `THINKING` summaries, scrollable `STEPS` timeline, live `OUTPUT` preview, and running `Log` access with 1.5s adaptive polling (0s when idle) — alongside a 7-day cache sparkline, conversation-scoped `Threads` reset, clickable `RECENT` `.md` reports & `fileView` `[Diff]` panes, full hover tooltips, and a collapsible lifecycle drawer.
 
 ---
 
@@ -229,7 +229,7 @@ npm test                # Run the full node:test suite
 npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 ```
 
-### Automated Test Suites (`bridge/test/` · 65/65 Passing)
+### Automated Test Suites (`bridge/test/` · 66/66 Passing)
 
 | Suite | Coverage |
 | :--- | :--- |
@@ -273,6 +273,6 @@ codex-orchestrator/
 - **Can I activate `/codex` in a conversation that previously ran `/swarm`?**
   Yes. `session-gate.mjs` checks authoritative `.system_generated/swarm/members.json` and `board.jsonl` state: once all task workers are terminated or the coordinator has posted `[done]`, `/codex` unlocks cleanly while reminding the model not to call swarm tools. Active/working swarms remain blocked.
 - **How do I sync edits after modifying or pulling the repository?**
-  Run `npm run plugin:update` for a fast incremental sync and automatic AGY MCP refresh (or restart `codex-orchestrator_codex-bridge` in Antigravity's MCP Servers settings if running outside an AGY terminal).
+  Run `npm run plugin:update` for a fast incremental sync and automatic AGY MCP refresh (or restart `codex-orchestrator_bridge` in Antigravity's MCP Servers settings if running outside an AGY terminal).
 - **Why does `uninstall` preserve `$PLUGIN_DATA` by default?**
   `$PLUGIN_DATA` stores your model & quota policy preferences (`config.json`), run artifacts (`runs/*.log` / `.diff` / `.md`), and metrics (`metrics.jsonl`). Keeping it preserves history across reinstalls and upgrades; pass `--purge-data` when you want a complete wipe.

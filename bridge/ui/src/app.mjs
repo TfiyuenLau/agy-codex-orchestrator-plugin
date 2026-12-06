@@ -5,7 +5,8 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod/v4';
 
-const POLL_INTERVAL_MS = 3000;
+const ACTIVE_POLL_INTERVAL_MS = 1500;
+const AUTH_POLL_INTERVAL_MS = 3000;
 const SHIMMER_PERIOD_MS = 1900;
 
 const ToggleAuxPaneResultSchema = z.object({
@@ -13,7 +14,7 @@ const ToggleAuxPaneResultSchema = z.object({
 }).passthrough();
 
 const app = new App(
-  { name: 'codex-orchestrator-console', version: '1.0.0' },
+  { name: 'codex-orchestrator-console', version: '1.1.0' },
   {},
 );
 
@@ -29,75 +30,85 @@ let pendingDeviceCode = null;
 let authPollTimer = null;
 let pluginDrawerOpen = false;
 let quotaPolicyDrawerOpen = false;
+const expandedJobIds = new Set();
+const collapsedJobIds = new Set();
 const copyResetTimers = new WeakMap();
 
 // DOM references
+const $ = (id) => document.getElementById(id);
+const mk = (tag, cls, text, title) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  if (title) n.title = title;
+  return n;
+};
 const el = {
-  statusDot: document.getElementById('status-dot'),
-  statusLabel: document.getElementById('status-label'),
-  driverBadge: document.getElementById('driver-badge'),
-  btnClearCooldown: document.getElementById('btn-clear-cooldown'),
-  btnRefresh: document.getElementById('btn-refresh'),
+  statusDot: $('status-dot'),
+  statusLabel: $('status-label'),
+  driverBadge: $('driver-badge'),
+  btnClearCooldown: $('btn-clear-cooldown'),
+  btnRefresh: $('btn-refresh'),
 
-  viewLoading: document.getElementById('view-loading'),
-  viewAuth: document.getElementById('view-auth'),
-  viewMain: document.getElementById('view-main'),
+  viewLoading: $('view-loading'),
+  viewAuth: $('view-auth'),
+  viewMain: $('view-main'),
 
-  btnSignIn: document.getElementById('btn-sign-in'),
-  authDeviceBox: document.getElementById('auth-device-box'),
-  authCodeWrap: document.getElementById('auth-code-wrap'),
-  authDeviceCode: document.getElementById('auth-device-code'),
-  btnCopyCode: document.getElementById('btn-copy-code'),
-  authUrlWrap: document.getElementById('auth-url-wrap'),
-  authUrlText: document.getElementById('auth-url-text'),
-  btnCopyUrl: document.getElementById('btn-copy-url'),
-  btnOpenUrl: document.getElementById('btn-open-url'),
-  authHint: document.getElementById('auth-hint'),
+  btnSignIn: $('btn-sign-in'),
+  authDeviceBox: $('auth-device-box'),
+  authCodeWrap: $('auth-code-wrap'),
+  authDeviceCode: $('auth-device-code'),
+  btnCopyCode: $('btn-copy-code'),
+  authUrlWrap: $('auth-url-wrap'),
+  authUrlText: $('auth-url-text'),
+  btnCopyUrl: $('btn-copy-url'),
+  btnOpenUrl: $('btn-open-url'),
+  authHint: $('auth-hint'),
 
-  selectModel: document.getElementById('select-model'),
-  effortGroup: document.getElementById('effort-group'),
+  selectModel: $('select-model'),
+  effortGroup: $('effort-group'),
 
-  quotaSourceBadge: document.getElementById('quota-source-badge'),
-  btnQuotaPolicy: document.getElementById('btn-quota-policy'),
-  quotaPolicyDrawer: document.getElementById('quota-policy-drawer'),
-  inputCodexLow: document.getElementById('input-codex-low'),
-  inputCodexCrit: document.getElementById('input-codex-crit'),
-  selectCodexFallbackModel: document.getElementById('select-codex-fallback-model'),
-  selectCodexFallbackEffort: document.getElementById('select-codex-fallback-effort'),
-  inputAgyLow: document.getElementById('input-agy-low'),
-  selectAgyFallback: document.getElementById('select-agy-fallback'),
-  quotaList: document.getElementById('quota-list'),
+  quotaSourceBadge: $('quota-source-badge'),
+  btnQuotaPolicy: $('btn-quota-policy'),
+  quotaPolicyDrawer: $('quota-policy-drawer'),
+  inputCodexLow: $('input-codex-low'),
+  inputCodexCrit: $('input-codex-crit'),
+  selectCodexFallbackModel: $('select-codex-fallback-model'),
+  selectCodexFallbackEffort: $('select-codex-fallback-effort'),
+  inputAgyLow: $('input-agy-low'),
+  selectAgyFallback: $('select-agy-fallback'),
+  quotaList: $('quota-list'),
 
-  cacheSession: document.getElementById('cache-session'),
-  cache7d: document.getElementById('cache-7d'),
-  cacheSparkline: document.getElementById('cache-sparkline'),
+  cacheSession: $('cache-session'),
+  cache7d: $('cache-7d'),
+  cacheSparkline: $('cache-sparkline'),
 
-  secActive: document.getElementById('sec-active'),
-  activeTitle: document.getElementById('active-title'),
-  activeJobsList: document.getElementById('active-jobs-list'),
-  pendingWorktreesList: document.getElementById('pending-worktrees-list'),
+  secActive: $('sec-active'),
+  activeTitle: $('active-title'),
+  activeJobsList: $('active-jobs-list'),
+  pendingWorktreesList: $('pending-worktrees-list'),
 
-  threadsList: document.getElementById('threads-list'),
-  recentList: document.getElementById('recent-list'),
+  threadsList: $('threads-list'),
+  recentList: $('recent-list'),
 
-  pluginFooter: document.getElementById('plugin-footer'),
-  pluginDrawer: document.getElementById('plugin-drawer'),
-  pluginDrawerMode: document.getElementById('plugin-drawer-mode'),
-  pluginDrawerRoot: document.getElementById('plugin-drawer-root'),
-  pluginDrawerSourceRow: document.getElementById('plugin-drawer-source-row'),
-  pluginDrawerSource: document.getElementById('plugin-drawer-source'),
-  pluginUpdateNote: document.getElementById('plugin-update-note'),
-  pluginVersionText: document.getElementById('plugin-version-text'),
-  pluginUpdatePill: document.getElementById('plugin-update-pill'),
-  btnPluginManage: document.getElementById('btn-plugin-manage'),
-  btnCopyCmdUpdate: document.getElementById('btn-copy-cmd-update'),
-  btnCopyCmdUninstall: document.getElementById('btn-copy-cmd-uninstall'),
-  btnCopyCmdManage: document.getElementById('btn-copy-cmd-manage'),
+  pluginFooter: $('plugin-footer'),
+  pluginDrawer: $('plugin-drawer'),
+  pluginDrawerMode: $('plugin-drawer-mode'),
+  pluginDrawerRoot: $('plugin-drawer-root'),
+  pluginDrawerSourceRow: $('plugin-drawer-source-row'),
+  pluginDrawerSource: $('plugin-drawer-source'),
+  pluginUpdateNote: $('plugin-update-note'),
+  pluginVersionText: $('plugin-version-text'),
+  pluginUpdatePill: $('plugin-update-pill'),
+  btnPluginManage: $('btn-plugin-manage'),
+  btnCopyCmdUpdate: $('btn-copy-cmd-update'),
+  btnCopyCmdUninstall: $('btn-copy-cmd-uninstall'),
+  btnCopyCmdManage: $('btn-copy-cmd-manage'),
 
-  toast: document.getElementById('toast'),
-  toastMsg: document.getElementById('toast-msg'),
-  toastCopy: document.getElementById('toast-copy'),
-  toastClose: document.getElementById('toast-close'),
+  toast: $('toast'),
+  toastMsg: $('toast-msg'),
+  toastCopy: $('toast-copy'),
+  toastClose: $('toast-close'),
 };
 
 function isHiddenFrame() {
@@ -331,6 +342,11 @@ function createSvgIcon(kind) {
     const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     p.setAttribute('d', 'M4.5 4.5l7 7M11.5 4.5l-7 7');
     svg.appendChild(p);
+  } else if (kind === 'chevron') {
+    svg.setAttribute('class', 'icon-12 job-chevron');
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', 'M4.5 6.25 8 9.75l3.5-3.5');
+    svg.appendChild(p);
   }
   return svg;
 }
@@ -553,14 +569,24 @@ function renderEffortControl(models, selectedModelId, normalizedModels = null) {
 
 function renderModelAndEffort(state) {
   const models = state.models || {};
-  const normalized = normalizeModels(models);
-  const selected = models.selected || normalized[0].id;
+  const normalized = normalizeModels(models).filter((m) => m.id);
+  const defaultModelId = models.defaultModel || '';
+  const defaultObj = defaultModelId ? normalized.find((m) => m.id === defaultModelId) : null;
+  const defaultLabel = defaultObj ? defaultObj.label : defaultModelId;
+  const autoOption = {
+    id: '',
+    label: defaultLabel ? `Auto (${defaultLabel})` : 'Auto (Codex Default)',
+  };
+  const options = [autoOption, ...normalized];
+  const pinned = models.pinned || '';
+  const effectiveModelId =
+    models.pinned || models.defaultModel || models.selected || (normalized[0] && normalized[0].id) || '';
 
   // Only rebuild select options if changed to avoid disrupting open native menus
-  const nextSignature = normalized.map((m) => `${m.id}=${m.label}`).join('|');
+  const nextSignature = options.map((m) => `${m.id}=${m.label}`).join('|');
   if (el.selectModel.dataset.sig !== nextSignature) {
     el.selectModel.textContent = '';
-    for (const m of normalized) {
+    for (const m of options) {
       const opt = document.createElement('option');
       opt.value = m.id;
       opt.textContent = m.label;
@@ -568,9 +594,9 @@ function renderModelAndEffort(state) {
     }
     el.selectModel.dataset.sig = nextSignature;
   }
-  el.selectModel.value = selected;
+  el.selectModel.value = pinned;
 
-  renderEffortControl(models, el.selectModel.value, normalized);
+  renderEffortControl(models, effectiveModelId, normalized);
 }
 
 const DEFAULT_QUOTA_POLICY = {
@@ -664,7 +690,8 @@ function renderQuotaPolicy(state) {
   }
   syncSelectOptions(el.selectCodexFallbackModel, modelOptions, policy.codexFallbackModel || '');
 
-  const effortTargetModel = policy.codexFallbackModel || models.selected || '';
+  const effortTargetModel =
+    policy.codexFallbackModel || models.pinned || models.defaultModel || models.selected || '';
   const effortChoices = getFallbackEffortChoices(models, effortTargetModel, normalizedAvailable);
   const effortOptions = effortChoices.map((e) => ({
     value: e.id,
@@ -900,10 +927,26 @@ function appendFileActionButtons(container, item, scopeLabel) {
   }
 }
 
+function formatShortModelTag(model, effort) {
+  const m = typeof model === 'string' && model
+    ? model.replace(/^gpt-\d+(?:\.\d+)?[-\s]+/i, '').toLowerCase()
+    : '';
+  const e = typeof effort === 'string' && effort ? effort.toLowerCase() : '';
+  if (!m && !e) return null;
+  return {
+    text: m && e ? `${m} · ${e}` : m || e,
+    title: m && e ? `${model} (${effort})` : model || `Effort: ${effort}`,
+  };
+}
+
 function renderActive(state) {
   const activeJobs = Array.isArray(state.activeJobs) ? state.activeJobs : [];
   const pendingWorktrees = Array.isArray(state.pendingWorktrees) ? state.pendingWorktrees : [];
   const totalCount = activeJobs.length + pendingWorktrees.length;
+
+  const activeIds = new Set(activeJobs.map((j) => j.jobId || j.scopeKey || '').filter(Boolean));
+  for (const id of expandedJobIds) if (!activeIds.has(id)) expandedJobIds.delete(id);
+  for (const id of collapsedJobIds) if (!activeIds.has(id)) collapsedJobIds.delete(id);
 
   if (totalCount === 0) {
     el.secActive.hidden = true;
@@ -914,89 +957,163 @@ function renderActive(state) {
 
   el.secActive.hidden = false;
   el.activeTitle.textContent = `ACTIVE (${totalCount})`;
-
-  // Render active jobs
   el.activeJobsList.textContent = '';
+
   const shimmerDelayMs = -(Date.now() % SHIMMER_PERIOD_MS);
+  const firstRunning = activeJobs.find((j) => j.status === 'running');
+  const firstRunningKey = firstRunning ? (firstRunning.jobId || firstRunning.scopeKey || '') : '';
+  const timelinesToScroll = [];
 
   for (const job of activeJobs) {
     const isRunning = job.status === 'running';
-    const item = document.createElement('div');
-    item.className = 'job-item' + (isRunning ? ' running' : '');
+    const jobKey = job.jobId || job.scopeKey || '';
+    const jobScopeLabel = job.scopeKey || job.jobId || 'worker';
+    const isExpanded = Boolean(
+      jobKey && (expandedJobIds.has(jobKey) || (jobKey === firstRunningKey && !collapsedJobIds.has(jobKey))),
+    );
 
-    const top = document.createElement('div');
-    top.className = 'job-top';
+    const item = mk('div', 'job-item' + (isRunning ? ' running' : ''));
+    const top = mk('div', 'job-top');
+    const head = mk('div', 'job-head');
 
-    const head = document.createElement('div');
-    head.className = 'job-head';
+    const statusIcon = mk('span', isRunning ? 'spinner' : `dot ${statusToDotClass(job.status)}`);
+    statusIcon.setAttribute('aria-hidden', 'true');
+    head.appendChild(statusIcon);
 
-    if (isRunning) {
-      const spinner = document.createElement('span');
-      spinner.className = 'spinner';
-      spinner.setAttribute('aria-hidden', 'true');
-      head.appendChild(spinner);
-    } else {
-      const dot = document.createElement('span');
-      dot.className = `dot ${statusToDotClass(job.status)}`;
-      dot.setAttribute('aria-hidden', 'true');
-      head.appendChild(dot);
-    }
-
-    const scopeEl = document.createElement('span');
-    scopeEl.className = 'job-scope';
-    scopeEl.textContent = job.scopeKey || job.jobId || 'worker';
-    scopeEl.title = job.scopeKey || job.jobId || '';
-    head.appendChild(scopeEl);
-
-    const metaEl = document.createElement('span');
-    metaEl.className = 'job-meta tabular';
+    head.appendChild(mk('span', 'job-scope', jobScopeLabel, jobKey || jobScopeLabel));
     const phasePart = job.phase ? `${job.phase} · ` : '';
-    metaEl.textContent = `${phasePart}${formatDurationSec(job.elapsedSec)}`;
-    head.appendChild(metaEl);
+    head.appendChild(mk('span', 'job-meta tabular', `${phasePart}${formatDurationSec(job.elapsedSec)}`));
 
-    if (job.worktreePath) {
-      const tag = document.createElement('span');
-      tag.className = 'job-tag';
-      tag.textContent = 'isolated';
-      tag.title = `Running in isolated git worktree: ${job.worktreePath}`;
-      head.appendChild(tag);
+    const modelTag = formatShortModelTag(job.model, job.effort);
+    if (modelTag) {
+      head.appendChild(mk('span', 'job-tag job-tag-model', modelTag.text, modelTag.title));
     }
-
+    if (job.worktreePath) {
+      head.appendChild(mk('span', 'job-tag', 'isolated', `Isolated worktree: ${job.worktreePath}`));
+    }
     top.appendChild(head);
 
-    const actions = document.createElement('div');
-    actions.className = 'job-actions';
-    const jobScopeLabel = job.scopeKey || job.jobId || 'worker';
-
+    const actions = mk('div', 'job-actions');
     if (isRunning) {
+      if (job.logUri) {
+        actions.appendChild(
+          createActionButton('Log', 'Open worker log', `Log for ${jobScopeLabel}`, () => openFileInAuxPane(job.logUri)),
+        );
+      }
       actions.appendChild(
-        createActionButton(
-          'Cancel',
-          'Cancel this running Codex worker',
-          `Cancel ${jobScopeLabel}`,
-          (btn) => runControlAction('cancel_job', { jobId: job.jobId }, btn),
+        createActionButton('Cancel', 'Cancel running worker', `Cancel ${jobScopeLabel}`, (btn) =>
+          runControlAction('cancel_job', { jobId: job.jobId }, btn),
         ),
       );
     } else {
       appendFileActionButtons(actions, job, jobScopeLabel);
     }
 
+    const toggleBtn = mk('button', 'btn-ghost btn-xs job-toggle-btn', null, isExpanded ? 'Hide monitor' : 'Show monitor');
+    toggleBtn.type = 'button';
+    toggleBtn.setAttribute('aria-expanded', String(isExpanded));
+    toggleBtn.setAttribute('aria-label', `${isExpanded ? 'Hide' : 'Show'} details for ${jobScopeLabel}`);
+    toggleBtn.append(mk('span', null, isExpanded ? 'Hide' : 'Details'), createSvgIcon('chevron'));
+    toggleBtn.addEventListener('click', () => {
+      if (!jobKey) return;
+      if (isExpanded) {
+        expandedJobIds.delete(jobKey);
+        collapsedJobIds.add(jobKey);
+      } else {
+        collapsedJobIds.delete(jobKey);
+        expandedJobIds.add(jobKey);
+      }
+      if (currentState) renderActive(currentState);
+    });
+    actions.appendChild(toggleBtn);
     top.appendChild(actions);
     item.appendChild(top);
 
+    if (job.objective) {
+      item.appendChild(mk('div', 'job-objective', job.objective, job.objective));
+    }
+
     if (job.liveActivity) {
-      const activity = document.createElement('div');
-      activity.className = 'job-activity' + (isRunning ? ' animate-shimmer-text' : '');
-      if (isRunning) {
-        activity.style.animationDelay = `${shimmerDelayMs}ms`;
-      }
-      activity.textContent = job.liveActivity;
-      activity.title = job.liveActivity;
+      const activity = mk(
+        'div',
+        'job-activity' + (isRunning ? ' animate-shimmer-text' : ''),
+        job.liveActivity,
+        job.liveActivity,
+      );
+      if (isRunning) activity.style.animationDelay = `${shimmerDelayMs}ms`;
       item.appendChild(activity);
+    }
+
+    if (isExpanded) {
+      const detail = mk('div', 'job-detail');
+      const targetFiles = Array.isArray(job.targetFiles) ? job.targetFiles.filter(Boolean) : [];
+      const reasoningLines = Array.isArray(job.reasoningLines) ? job.reasoningLines.filter(Boolean) : [];
+      const timeline = Array.isArray(job.timeline) ? job.timeline.filter(Boolean) : [];
+      const preview = typeof job.messagePreview === 'string' ? job.messagePreview.trim() : '';
+      const usage = job.liveUsage && typeof job.liveUsage === 'object' ? job.liveUsage : null;
+      const inTok = usage ? Number(usage.inputTokens) || 0 : 0;
+      const cachedTok = usage ? Number(usage.cachedInputTokens) || 0 : 0;
+      const outTok = usage ? Number(usage.outputTokens) || 0 : 0;
+      const hasUsage = inTok > 0 || outTok > 0;
+
+      if (hasUsage || targetFiles.length > 0) {
+        const metaRow = mk('div', 'job-detail-meta tabular');
+        if (hasUsage) {
+          const cachePct = inTok > 0 ? Math.round(Math.min(100, Math.max(0, (cachedTok / inTok) * 100))) : 0;
+          metaRow.appendChild(
+            mk(
+              'span',
+              null,
+              `In ${formatTokens(inTok)} · ${cachePct}% cache · Out ${formatTokens(outTok)}`,
+              `In: ${inTok.toLocaleString()} (${cachedTok.toLocaleString()} cached), Out: ${outTok.toLocaleString()}`,
+            ),
+          );
+        }
+        if (targetFiles.length > 0) {
+          const n = targetFiles.length;
+          metaRow.appendChild(mk('span', null, `${n} target ${n === 1 ? 'file' : 'files'}`, targetFiles.join('\n')));
+        }
+        detail.appendChild(metaRow);
+      }
+
+      if (reasoningLines.length > 0) {
+        const rWrap = mk('div', 'job-reasoning');
+        rWrap.appendChild(mk('div', 'job-detail-label', 'THINKING'));
+        const list = mk('ul', 'job-reasoning-list');
+        for (const line of reasoningLines) list.appendChild(mk('li', null, line, line));
+        rWrap.appendChild(list);
+        detail.appendChild(rWrap);
+      }
+
+      if (timeline.length > 0) {
+        const tWrap = mk('div', 'job-detail-block');
+        tWrap.appendChild(mk('div', 'job-detail-label', `STEPS (${timeline.length})`));
+        const tl = mk('div', 'job-timeline');
+        for (const step of timeline) tl.appendChild(mk('div', 'job-step', step, step));
+        tWrap.appendChild(tl);
+        detail.appendChild(tWrap);
+        timelinesToScroll.push(tl);
+      }
+
+      if (preview) {
+        const pWrap = mk('div', 'job-preview');
+        pWrap.appendChild(mk('div', 'job-detail-label', 'OUTPUT'));
+        pWrap.appendChild(mk('div', 'job-preview-text', preview));
+        detail.appendChild(pWrap);
+      }
+
+      if (!hasUsage && targetFiles.length === 0 && reasoningLines.length === 0 && timeline.length === 0 && !preview) {
+        detail.appendChild(
+          mk('div', 'job-detail-empty', isRunning ? 'Waiting for live worker events...' : 'No detailed worker events recorded.'),
+        );
+      }
+      item.appendChild(detail);
     }
 
     el.activeJobsList.appendChild(item);
   }
+
+  for (const tl of timelinesToScroll) tl.scrollTop = tl.scrollHeight;
 
   // Render pending worktrees
   el.pendingWorktreesList.textContent = '';
@@ -1225,7 +1342,7 @@ function renderPluginFooter(state) {
   }
 
   el.pluginFooter.hidden = false;
-  const version = plugin.version ? `v${plugin.version}` : 'v1.0.0';
+  const version = plugin.version ? `v${plugin.version}` : 'v1.1.0';
   const mode = plugin.mode || 'repo';
   const hasUpdate = Boolean(plugin.updateAvailable);
 
@@ -1293,7 +1410,7 @@ function renderState(state) {
   syncAdaptivePolling(state);
 }
 
-// Adaptive Polling (ZERO polling when idle; 3s interval ONLY while running jobs exist)
+// Adaptive Polling (ZERO polling when idle; 1.5s interval ONLY while running jobs exist)
 function hasRunningJobs(state) {
   if (!state || !state.auth || !state.auth.signedIn) return false;
   return Array.isArray(state.activeJobs) && state.activeJobs.some((j) => j.status === 'running');
@@ -1313,7 +1430,7 @@ function syncAdaptivePolling(state) {
         if (!isHiddenFrame()) {
           refreshState({ silent: true });
         }
-      }, POLL_INTERVAL_MS);
+      }, ACTIVE_POLL_INTERVAL_MS);
     }
   } else {
     stopActivePoll();
@@ -1438,7 +1555,7 @@ async function handleSignIn() {
       if (!isHiddenFrame()) {
         await refreshState({ silent: true });
       }
-    }, POLL_INTERVAL_MS);
+    }, AUTH_POLL_INTERVAL_MS);
   } catch (err) {
     const msg = err && err.message ? err.message : 'Failed to start login';
     showToast(msg, { variant: 'error' });
@@ -1478,13 +1595,21 @@ el.btnOpenUrl.addEventListener('click', async () => {
 });
 
 el.selectModel.addEventListener('change', () => {
-  const selectedModel = el.selectModel.value;
+  const val = el.selectModel.value;
   if (currentState && currentState.models) {
-    currentState.models.selected = selectedModel;
-    renderEffortControl(currentState.models, selectedModel);
+    const models = currentState.models;
+    if (val === '') {
+      models.pinned = null;
+      models.selected = models.defaultModel || '';
+    } else {
+      models.pinned = val;
+      models.selected = val;
+    }
+    const effectiveModelId = models.pinned || models.defaultModel || models.selected || '';
+    renderEffortControl(models, effectiveModelId);
     renderQuotaPolicy(currentState);
   }
-  persistPreferences({ selectedModel });
+  persistPreferences({ selectedModel: val === '' ? null : val });
 });
 
 el.effortGroup.addEventListener('keydown', (event) => {
@@ -1547,7 +1672,8 @@ function handleQuotaPolicyChange(event) {
   const quotaPolicy = readQuotaPolicyFromInputs();
   if (event && event.target === el.selectCodexFallbackModel && currentState) {
     const models = currentState.models || {};
-    const targetModelId = quotaPolicy.codexFallbackModel || models.selected || '';
+    const targetModelId =
+      quotaPolicy.codexFallbackModel || models.pinned || models.defaultModel || models.selected || '';
     quotaPolicy.codexFallbackEffort = resolveFallbackEffortForModel(
       models,
       targetModelId,

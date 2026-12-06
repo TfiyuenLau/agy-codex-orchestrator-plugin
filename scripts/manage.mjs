@@ -17,7 +17,7 @@ import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_PLUGIN_NAME = 'codex-orchestrator';
-export const DEFAULT_MCP_SERVER_NAME = 'codex-orchestrator_codex-bridge';
+export const DEFAULT_MCP_SERVER_NAME = 'codex-orchestrator_bridge';
 export const META_FILENAME = '.install-meta.json';
 
 const isWindows = process.platform === 'win32';
