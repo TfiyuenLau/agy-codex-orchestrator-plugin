@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { readAgySubagents } from '../agy-subagents.mjs';
+import { getLastToolMarkerPath, readTurnEventsMarker } from '../hooks/common.mjs';
 import { createStateStore } from '../state-store.mjs';
 import { detectActiveSwarm } from '../hooks/session-gate.mjs';
 
@@ -39,6 +41,11 @@ function runHook(hookFile, payload, envOverrides = {}) {
     child.stdin.write(JSON.stringify(payload));
     child.stdin.end();
   });
+}
+
+function appendTranscript(file, entry) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
 }
 
 describe('AGY lifecycle hooks & session isolation (real child processes)', () => {
@@ -747,12 +754,9 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     assert.ok(sysStep, 'Expected injected systemMessage step');
     assert.equal(sysStep.systemMessage, '');
     assert.ok(typeof sysStep.metadata?.user_markdown === 'string' && sysStep.metadata.user_markdown.length > 0);
-    assert.ok(sysStep.metadata.user_markdown.includes('backend-sync'));
-    assert.ok(sysStep.metadata.user_markdown.includes('Implement incremental queue sync'));
-    assert.ok(sysStep.metadata.user_markdown.includes('Checking retry backoff invariants'));
-    assert.ok(sysStep.metadata.user_markdown.includes('Edited src/queue.mjs'));
-    assert.ok(sysStep.metadata.user_markdown.includes('codex-orch watch'));
-    assert.equal(sysStep.metadata.user_markdown.includes('sidecar://'), false);
+    assert.match(sysStep.metadata.user_markdown, /Model Allocation Receipt/);
+    assert.match(sysStep.metadata.user_markdown, /\[CODEX\] backend-sync · gpt-6\.2-sol \(medium\)/);
+    assert.doesNotMatch(sysStep.metadata.user_markdown, /Thinking|Recent steps|sidecar:\/\//);
 
     // Subsequent invocation without another codex tool call -> {} (marker consumed)
     const secondRes = await runHook(
@@ -761,6 +765,184 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
       { PLUGIN_DATA: dataDir },
     );
     assert.deepEqual(secondRes.parsed, {});
+  });
+
+  it('prefixes native Roles only in enabled sessions and refreshes the inherited parent model', async () => {
+    const conversationId = 'conv-agy-prefix';
+    const transcriptPath = path.join(tmpDir, 'antigravity', conversationId, 'transcript.jsonl');
+    appendTranscript(transcriptPath, { model: 'gemini-4-neon-high' });
+    appendTranscript(transcriptPath, { model: 'auto' });
+    const payload = { conversationId, transcriptPath, modelName: 'Auto' };
+    const hook = (file, extra) => runHook(file, { ...payload, ...extra }, { PLUGIN_DATA: dataDir });
+    const toolCall = {
+      id: 'inherit-call',
+      name: 'invoke_subagent',
+      arguments: JSON.stringify({ role: 'Schema reviewer', model: ' INHERIT ', typeName: 'reviewer', prompt: 'Objective: Check schema parity' }),
+    };
+    assert.deepEqual((await hook('pre-guard.mjs', { toolCall })).parsed, { decision: 'allow' });
+    assert.deepEqual((await hook('post-audit.mjs', { toolCall })).parsed, {});
+    assert.deepEqual(readAgySubagents(dataDir, conversationId), []);
+    assert.equal(fs.existsSync(getLastToolMarkerPath(dataDir, conversationId)), false);
+
+    await hook('session-gate.mjs', { lastUserInput: '/codex check the schema' });
+    const session = store.getSession(conversationId);
+    assert.equal(session.transcriptPath, transcriptPath);
+    assert.equal(session.clientSurface, 'ide');
+    assert.equal(session.superagentModel, 'gemini-4-neon-high');
+
+    const cliTranscript = path.join(tmpDir, 'antigravity-cli', conversationId, 'transcript.jsonl');
+    appendTranscript(cliTranscript, { model: 'gemini-4-carbon-high' });
+    assert.deepEqual((await hook('pre-guard.mjs', { toolCall, transcriptPath: cliTranscript })).parsed, {
+      decision: 'allow', overwrite: { Role: '[Inherit · Carbon] Schema reviewer' },
+    });
+    const refreshedSession = store.getSession(conversationId);
+    assert.equal(refreshedSession.superagentModel, 'gemini-4-carbon-high');
+    assert.equal(refreshedSession.transcriptPath, cliTranscript);
+    assert.equal(refreshedSession.clientSurface, 'cli');
+    const [record] = readAgySubagents(dataDir, conversationId);
+    assert.equal(record.cleanRole, 'Schema reviewer');
+    assert.equal(record.typeName, 'reviewer');
+    assert.equal(record.toolCallId, toolCall.id);
+    assert.equal(record.requestedModel, 'inherit');
+    assert.equal(record.resolvedModel, 'gemini-4-carbon-high');
+    assert.equal(record.objective, 'Check schema parity');
+    assert.equal(record.status, 'running');
+
+    const prefixed = { name: 'invoke_subagent', id: 'prefixed-call', args: { Role: '[Flash] Auditor', Model: 'flash' } };
+    assert.deepEqual((await hook('pre-guard.mjs', { toolCall: prefixed })).parsed, { decision: 'allow' });
+    assert.equal(readAgySubagents(dataDir, conversationId)[1].role, '[Flash] Auditor');
+
+    await hook('session-gate.mjs', { lastUserInput: '/swarm check the schema' });
+    assert.equal(store.getSession(conversationId).enabled, false);
+    const before = readAgySubagents(dataDir, conversationId);
+    assert.deepEqual((await hook('pre-guard.mjs', { toolCall: { ...toolCall, id: 'swarm-call' } })).parsed, { decision: 'allow' });
+    assert.deepEqual((await hook('post-audit.mjs', { toolCall })).parsed, {});
+    assert.deepEqual(readAgySubagents(dataDir, conversationId), before);
+    assert.equal(fs.existsSync(getLastToolMarkerPath(dataDir, conversationId)), false);
+  });
+
+  it('binds the matching native child and batches parallel dispatches into an IDE receipt with CLI-only progress', async () => {
+    const conversationId = 'conv-dual-hook';
+    const transcriptPath = path.join(tmpDir, 'antigravity', conversationId, 'transcript.jsonl');
+    const childPath = path.join(tmpDir, 'child-hydrogen.jsonl');
+    const childConversationId = 'child-hydrogen';
+    const payload = { conversationId, transcriptPath };
+    const hook = (file, extra) => runHook(file, { ...payload, ...extra }, { PLUGIN_DATA: dataDir });
+    appendTranscript(transcriptPath, { model: 'gemini-4-neon-high' });
+    await hook('session-gate.mjs', { lastUserInput: '/codex run both workers' });
+
+    const native = { name: 'invoke_subagent', id: 'dual-agy', args: { Role: 'UI checks', Model: 'flash' } };
+    const otherNative = { name: 'invoke_subagent', id: 'another-native', args: { Role: 'Docs checks', Model: 'pro' } };
+    for (const [toolCall, role] of [[native, '[Flash] UI checks'], [otherNative, '[Pro] Docs checks']]) {
+      assert.deepEqual((await hook('pre-guard.mjs', { toolCall })).parsed, { decision: 'allow', overwrite: { Role: role } });
+    }
+    appendTranscript(childPath, {
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      model: 'gemini-4-hydrogen-tiered-high',
+      thinking: 'Inspecting layout assumptions',
+      tool_calls: [{ name: 'view_file', args: { Path: 'layout.css' } }],
+    });
+    for (const [step_index, child, logPath] of [[10, childConversationId, childPath], [11, 'child-docs', path.join(tmpDir, 'child-docs.jsonl')]]) {
+      appendTranscript(transcriptPath, {
+        step_index, created_at: new Date().toISOString(),
+        content: 'Created the following subagent:\n' + JSON.stringify({ conversationId: child, logAbsoluteUri: pathToFileURL(logPath).href }),
+      });
+    }
+    store.upsertActiveJob({
+      jobId: 'backend-worker', conversationId, scopeKey: 'backend', status: 'running',
+      model: 'gpt-6.2-sol', effort: 'xhigh', fallbackApplied: true,
+      reasoningLines: ['Checking queue ownership'], timeline: ['Read queue.mjs'],
+    });
+    const dispatch = { name: 'codex_dispatch', args: { scopeKey: 'backend' } };
+    const results = await Promise.all([
+      hook('post-audit.mjs', { toolCall: native, stepIdx: 10 }),
+      hook('post-audit.mjs', { toolCall: otherNative, stepIdx: 11 }),
+      hook('post-audit.mjs', { toolCall: dispatch, stepIdx: 12 }),
+    ]);
+    for (const result of results) assert.equal(result.stderr, '');
+    const records = readAgySubagents(dataDir, conversationId);
+    assert.equal(records[0].toolCallId, native.id);
+    assert.equal(records[0].childConversationId, childConversationId);
+    assert.equal(records[0].logPath, childPath);
+    assert.equal(records[0].logUri, pathToFileURL(childPath).href);
+    assert.equal(records[1].childConversationId, 'child-docs');
+    const marker = readTurnEventsMarker(dataDir, conversationId);
+    assert.equal(marker.events.length, 3);
+    assert.equal(marker.clientSurface, 'ide');
+    assert.equal(marker.transcriptPath, transcriptPath);
+    assert.equal(marker.toolName, 'codex_dispatch');
+    assert.equal(marker.scopeKey, 'backend');
+    const nativeEvent = marker.events.find((event) => event.toolCallId === native.id);
+    assert.equal(nativeEvent.kind, 'agy_subagent');
+    assert.equal(nativeEvent.childConversationId, childConversationId);
+
+    const receipt = (await hook('post-invocation.mjs')).parsed.injectSteps[0].systemMessage;
+    assert.equal(receipt.systemMessage, '');
+    assert.match(receipt.metadata.user_markdown, /Superagent: Gemini 4 Neon/);
+    assert.match(receipt.metadata.user_markdown, /\[AGY\] UI checks · flash · Hydrogen/);
+    assert.match(receipt.metadata.user_markdown, /\[AGY\] Docs checks · pro/);
+    assert.match(receipt.metadata.user_markdown, /\[CODEX\] backend · gpt-6\.2-sol \(xhigh\) \[FALLBACK\]/);
+    assert.doesNotMatch(receipt.metadata.user_markdown, /Thinking|Recent steps/);
+    assert.equal(fs.existsSync(getLastToolMarkerPath(dataDir, conversationId)), false);
+
+    const collect = { name: 'codex_collect', args: { jobId: 'backend-worker' } };
+    await hook('post-audit.mjs', { toolCall: collect });
+    assert.deepEqual((await hook('post-invocation.mjs', { transcriptPath: undefined })).parsed, {});
+
+    const cliTranscript = path.join(tmpDir, 'antigravity-cli', 'parent.jsonl');
+    await hook('post-audit.mjs', { toolCall: collect, transcriptPath: cliTranscript });
+    const progress = (await hook('post-invocation.mjs', { transcriptPath: undefined })).parsed
+      .injectSteps[0].systemMessage.metadata.user_markdown;
+    for (const expected of ['[CODEX] **backend**', '[AGY] **UI checks**', 'Thinking', 'Recent steps',
+      'Checking queue ownership', 'Read queue.mjs', 'Inspecting layout assumptions', String.raw`view\_file layout.css`]) {
+      assert.ok(progress.includes(expected), `Missing ${expected} in ${progress}`);
+    }
+    assert.doesNotMatch(progress, /Model Allocation Receipt/);
+
+    store.upsertActiveJob({
+      jobId: 'pending-worker', conversationId, scopeKey: 'pending edits', status: 'succeeded',
+      worktreePath: workspaceDir, worktreeStatus: 'pending_review',
+    });
+    await hook('post-audit.mjs', { toolCall: collect });
+    const pending = (await hook('post-invocation.mjs')).parsed.injectSteps[0].systemMessage.metadata.user_markdown;
+    assert.match(pending, /Codex Worktree Ready.*pending edits/);
+    assert.doesNotMatch(pending, /Thinking|Recent steps/);
+  });
+
+  it('renders completed run, review, and collect receipts from metrics after active state is removed', async () => {
+    const conversationId = 'conv-finished-receipts';
+    store.setSession(conversationId, { enabled: true, clientSurface: 'ide' });
+    const hook = (file, extra) => runHook(file, { conversationId, ...extra }, { PLUGIN_DATA: dataDir });
+    const markerPath = getLastToolMarkerPath(dataDir, conversationId);
+    fs.writeFileSync(markerPath, JSON.stringify({ conversationId, toolName: 'codex_run', scopeKey: 'build', timestamp: Date.now() }));
+    const cases = [
+      ['build', 'done-run', 'succeeded'],
+      ['code-review', 'done-review', 'failed'],
+      ['migration', 'done-collect', 'succeeded'],
+    ];
+    for (const [scopeKey, jobId, status] of cases) {
+      store.appendMetric({
+        conversationId, scopeKey, jobId, status, family: 'codex', model: 'gpt-6-luna',
+        requestedModel: 'gpt-6.2-sol', resolvedModel: 'gpt-6-luna', effort: 'low',
+        fallbackApplied: true, elapsedSec: 9, inputTokens: 10, cachedInputTokens: 7,
+      });
+    }
+    await hook('post-audit.mjs', {
+      toolCall: { name: 'codex_review' },
+      toolResponse: { structuredContent: { jobId: 'done-review', status: 'failed' } },
+    });
+    await hook('post-audit.mjs', { toolCall: { name: 'codex_collect', args: { jobId: 'done-collect' } } });
+    const marker = readTurnEventsMarker(dataDir, conversationId);
+    assert.deepEqual(marker.events.map((event) => event.toolName), ['codex_run', 'codex_review', 'codex_collect']);
+    assert.equal(marker.jobId, 'done-collect');
+    assert.deepEqual(store.getActiveJobs(conversationId), []);
+    const markdown = (await hook('post-invocation.mjs')).parsed.injectSteps[0].systemMessage.metadata.user_markdown;
+    for (const [scopeKey, , status] of cases) {
+      assert.ok(markdown.includes(`[CODEX] **${scopeKey}** · gpt-6-luna (low) [FALLBACK] · ${status} · 9s · 70% cache`));
+    }
+    assert.doesNotMatch(markdown, /dispatched|Model Allocation Receipt/);
+    assert.deepEqual((await hook('post-invocation.mjs')).parsed, {});
   });
 
   it('stop-check returns continue only for matching unlocked conversationId with active jobs and continuationActive=false', async () => {

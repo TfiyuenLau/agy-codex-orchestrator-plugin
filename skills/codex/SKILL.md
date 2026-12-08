@@ -118,6 +118,7 @@ Every dispatch—whether to Codex MCP or a Gemini native subagent—MUST carry a
 - **Codex threads (Per-Conversation Isolated)**: Codex threads are keyed by `workspaceHash + conversationId + scopeKey`. Starting a new AGY conversation automatically starts fresh Codex threads with zero cross-conversation contamination; within the same AGY conversation, reuse a descriptive, stable `scopeKey` (e.g., `backend-queue`, `auth-tests`) across related turns so Codex hits prompt caching (auto-rotates cleanly at 6 turns, 30 min idle, or model change). Always pass the current `conversationId` when calling `codex_dispatch` / `codex_run` / `codex_review` and specify exact file paths and line ranges in `interfaceContract`.
 - **Gemini subagents**:
   - Static `agents/*.md` roles may be provisioned without file-write tools by the host; whenever a Gemini subagent must create or edit files, call `define_subagent({ Name, Description, SystemPrompt, EnableWriteTools: true })` first and invoke it with `Model: "flash"` (quota-friendly default) or `"inherit"` / `"pro"` when top-tier polish is needed.
+  - **Model-Tagged Native `Role` Titles**: Always prefix `invoke_subagent`'s `Role` with the assigned model tier—e.g., `[Flash] Codebase Researcher`, `[Flash Lite] Quick Auditor`, `[Pro] Architecture Reviewer`, or `[Inherit] Frontend Builder`—so native AGY chat subagent cards immediately identify which model is running. (In active `/codex` sessions, `pre-guard.mjs` automatically prepends the tag if omitted.)
   - Reuse an existing domain specialist via `send_message` for follow-up tweaks on the same module to keep its warm prefix cache.
   - Keep one-off codebase research (`repo-researcher`) on `flash` / `flash_lite` and ephemeral so it never pollutes long-lived implementation subagents.
 
@@ -144,11 +145,11 @@ Before any parallel dispatch, enforce the **Disjoint Write-Set Invariant**:
 
 ## 6. Native-Grade Progress UX & Waiting Discipline
 
-- **Gemini Native Subagents**: Rely on AGY's native `await subagent` card and **Reactive Wakeup**—never poll in a loop.
+- **Gemini Native Subagents**: Rely on AGY's native `await subagent` card and **Reactive Wakeup**—never poll in a loop. In active `/codex` sessions, AGY native subagents are mirrored read-only into the `codex-orchestrator` side pane and `codex-orch watch` alongside Codex workers (with `[AGY]`/`[CODEX]` family badges, resolved model names, live thinking/steps/tokens, and readable `.md` run reports) while keeping native AGY chat cards completely intact.
 - **Codex MCP Workers**:
   1. Pair every `codex_dispatch` and `codex_collect` call in parallel with `update_focus` (e.g., `"Awaiting Codex worker: backend-sync"`) and, for 3+ stage workflows, `update_steps` (marking the Codex step `in_progress` while running and `done` when merged).
   2. Respect the bounded wait cap (`waitSec <= 45`, default `45`). Complete parallel Master/Gemini work *before* entering `codex_collect(jobId, waitSec=45)` so you minimize empty polling turns.
-  3. The `PostInvocation` hook renders 0-model-token inline progress summaries (`metadata.user_markdown`) after Codex dispatch/heartbeat/manage turns, and the side pane (`codex_ui_open`) streams live shimmer activity and native `fileView` `[Diff]`/`[Report]` links.
+  3. The `PostInvocation` hook renders 0-model-token adaptive inline receipts (`metadata.user_markdown`): compact model-allocation & completion cards in IDE chat (dispatch + completion only, zero polling spam) and live Thinking/Steps progress snapshots in `agy-cli`, while the side pane (`codex_ui_open`) and `codex-orch watch` stream live unified dual-family progress.
 
 ---
 

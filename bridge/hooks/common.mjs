@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const MODEL_TOOLS = new Set([
   'codex_run',
@@ -48,6 +49,55 @@ export function getSessionFilePath(dataDir, conversationId) {
 
 export function getLastToolMarkerPath(dataDir, conversationId) {
   return path.join(dataDir, 'sessions', `${sanitizeId(conversationId)}.last-tool.json`);
+}
+
+export function readTurnEventsMarker(dataDir, conversationId) {
+  const marker = readJsonSafe(getLastToolMarkerPath(dataDir, conversationId));
+  if (!marker || typeof marker !== 'object') return null;
+  if (Array.isArray(marker.events)) return marker;
+  return { ...marker, events: marker.toolName ? [marker] : [] };
+}
+
+// PostToolUse hooks can run in separate processes for parallel tool calls.
+export async function withTurnEventsLock(dataDir, conversationId, update) {
+  const lockPath = `${getLastToolMarkerPath(dataDir, conversationId)}.lock`;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + 2000;
+  let fd;
+  while (fd === undefined) {
+    try {
+      fd = fs.openSync(lockPath, 'wx');
+    } catch (error) {
+      if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error;
+      const lock = fs.statSync(lockPath, { throwIfNoEntry: false });
+      if (lock && Date.now() - lock.mtimeMs > 10_000) {
+        fs.rmSync(lockPath, { force: true });
+      }
+      await delay(10);
+    }
+  }
+  try {
+    return update();
+  } finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(lockPath);
+  }
+}
+
+export function appendTurnEventMarker(dataDir, conversationId, event, { clientSurface, transcriptPath } = {}) {
+  const previous = readTurnEventsMarker(dataDir, conversationId);
+  const latestLegacyEvent = event.kind === 'agy_subagent' && previous?.toolName && previous.toolName !== 'invoke_subagent'
+    ? previous
+    : event;
+  const { toolName, stepIdx, scopeKey, jobId, action, error, timestamp } = latestLegacyEvent;
+  writeAtomicJsonSync(getLastToolMarkerPath(dataDir, conversationId), {
+    conversationId,
+    clientSurface: clientSurface && clientSurface !== 'unknown' ? clientSurface : previous?.clientSurface || 'unknown',
+    transcriptPath: transcriptPath || previous?.transcriptPath || null,
+    updatedAt: Date.now(),
+    toolName, stepIdx, scopeKey, jobId, action, error, timestamp,
+    events: [...(previous?.events || []), event],
+  });
 }
 
 export function getActiveJobsFilePath(dataDir, conversationId) {
@@ -232,6 +282,21 @@ export function extractCodexToolCall(payload) {
   }
 
   return { isCodexPluginTool: false, toolName: rawName, toolArgs: rawArgs, category: 'other' };
+}
+
+export function extractSubagentToolCall(payload) {
+  const toolCall = payload?.toolCall;
+  if (toolCall?.name !== 'invoke_subagent') return null;
+  return { id: toolCall.id || null, args: parseMaybeJsonObject(toolCall.args ?? toolCall.arguments) };
+}
+
+export function sortActiveJobs(jobs, nowMs = Date.now()) {
+  const startedAt = (job) => job.startedAtMs
+    || (typeof job.startedAt === 'number' ? job.startedAt : Date.parse(job.startedAt))
+    || nowMs - (Number(job.elapsedSec) || 0) * 1000;
+  return jobs.sort((a, b) =>
+    Number(b.status === 'running') - Number(a.status === 'running') || startedAt(b) - startedAt(a),
+  );
 }
 
 /**

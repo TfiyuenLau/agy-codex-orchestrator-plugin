@@ -14,6 +14,7 @@
         <span class="dot dot-neutral" id="status-dot" aria-hidden="true"></span>
         <span class="status-label" id="status-label">Connecting</span>
         <span class="driver-badge" id="driver-badge" hidden></span>
+        <span class="superagent-badge" id="superagent-badge" hidden></span>
       </div>
       <div class="status-right">
         <button
@@ -293,7 +294,7 @@
           <span
             class="section-title"
             id="active-title"
-            title="Currently running Codex workers and isolated git worktrees awaiting review or cleanup"
+            title="Currently running AGY subagents, Codex workers, and isolated git worktrees awaiting review or cleanup"
           >ACTIVE</span>
         </div>
         <div class="active-list" id="active-jobs-list"></div>
@@ -316,7 +317,7 @@
         <div class="section-header">
           <span
             class="section-title"
-            title="Latest completed, failed, or cancelled Codex runs. Click a row to open its readable Markdown report (or raw log)."
+            title="Latest completed, failed, or cancelled AGY and Codex runs. Click a row to open its readable Markdown report (or raw log)."
           >RECENT</span>
         </div>
         <div class="list-rows" id="recent-list"></div>

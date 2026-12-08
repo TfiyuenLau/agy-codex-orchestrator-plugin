@@ -8,10 +8,10 @@
 
 Coordinate a single **Antigravity Superagent** with both **native AGY subagents (Gemini family)** and **offline Codex CLI workers (OpenAI Codex family)** — quota-aware, conversation-isolated, zero always-on rules, zero HTTP ports.
 
-[![Version](https://img.shields.io/badge/version-1.1.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.2.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#installation--lifecycle-management)
-[![Tests](https://img.shields.io/badge/tests-77%20passing-16a34a?style=flat-square)](#development-build--testing)
+[![Tests](https://img.shields.io/badge/tests-86%20passing-16a34a?style=flat-square)](#development-build--testing)
 
 [简体中文](README.md) · **English**
 

@@ -366,11 +366,16 @@ async function main() {
   }
 
   // Activate /codex session lock for this Master conversationId
+  const { detectClientSurface, readLastModelFromTranscript } = await import('../agy-subagents.mjs');
   writeAtomicJsonSync(sessionPath, {
     conversationId,
     enabled: true,
     lastInitialNumSteps: payload.initialNumSteps ?? null,
     modelName: modelName || null,
+    transcriptPath: payload.transcriptPath || null,
+    clientSurface: detectClientSurface(payload),
+    superagentModel: readLastModelFromTranscript(payload.transcriptPath)
+      || (modelName && !/^auto$/i.test(modelName) ? modelName : null),
     workspacePaths: Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [],
     activatedAt: Date.now(),
     updatedAt: Date.now(),

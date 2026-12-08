@@ -61,9 +61,29 @@ const trimUnusedZodPlugin = {
         'export default function () { return { localeError: (i) => `Invalid ${i?.code || "input"}` }; }\n',
       loader: 'js',
     }));
-    // Strip unused schema .describe("...") docstrings from ext-apps (~6.7KB saved).
-    buildApi.onLoad({ filter: /[\\/]@modelcontextprotocol[\\/]ext-apps[\\/]dist[\\/]src[\\/]app\.js$/ }, async (args) => ({
-      contents: stripDescribeLiterals(await fs.readFile(args.path, 'utf8')),
+    // Strip unused schema .describe("...") docstrings and mark schema builders pure in ext-apps.
+    buildApi.onLoad({ filter: /[\\/]@modelcontextprotocol[\\/]ext-apps[\\/]dist[\\/]src[\\/]app\.js$/ }, async (args) => {
+      let code = stripDescribeLiterals(await fs.readFile(args.path, 'utf8'));
+      code = code.replace(/\bQ\.(?=[a-zA-Z_$])/g, '/*@__PURE__*/Q.');
+      return { contents: code, loader: 'js' };
+    });
+    // Mark MCP SDK types.js schema builders pure so unused server-only schemas tree-shake.
+    buildApi.onLoad({ filter: /[\\/]@modelcontextprotocol[\\/]sdk[\\/]dist[\\/]esm[\\/]types\.js$/ }, async (args) => {
+      let code = await fs.readFile(args.path, 'utf8');
+      code = code.replace(/\bz\.(?=[a-zA-Z_$])/g, '/*@__PURE__*/z.');
+      code = code.replace(/([A-Z]\w*Schema)\.(extend|loose|strict|pick|omit|partial)\(/g, '/*@__PURE__*/$1.$2(');
+      return { contents: code, loader: 'js' };
+    });
+    // Browser UI never validates Zod format regexes (email/uuid/ipv4/emoji/datetime).
+    buildApi.onLoad({ filter: /[\\/]zod[\\/]v4[\\/]core[\\/]regexes\.js$/ }, () => ({
+      contents:
+        'const r=/.*/,fn=()=>r;\n' +
+        'export const cuid=r,cuid2=r,ulid=r,xid=r,ksuid=r,nanoid=r,duration=r,extendedDuration=r,' +
+        'guid=r,uuid4=r,uuid6=r,uuid7=r,email=r,html5Email=r,rfc5322Email=r,unicodeEmail=r,' +
+        'browserEmail=r,_emoji="",ipv4=r,ipv6=r,cidrv4=r,cidrv6=r,base64=r,base64url=r,hostname=r,' +
+        'domain=r,e164=r,date=r,bigint=r,integer=r,number=r,boolean=r,lowercase=r,uppercase=r;\n' +
+        'export const uuid=fn,emoji=fn,time=fn,datetime=fn,string=fn;\n' +
+        'export { r as null, r as undefined };\n',
       loader: 'js',
     }));
     // Both @modelcontextprotocol/ext-apps and @modelcontextprotocol/sdk/types.js

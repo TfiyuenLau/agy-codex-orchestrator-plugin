@@ -14,7 +14,7 @@ const ToggleAuxPaneResultSchema = z.object({
 }).passthrough();
 
 const app = new App(
-  { name: 'codex-orchestrator-console', version: '1.1.0' },
+  { name: 'codex-orchestrator-console', version: '1.2.0' },
   {},
 );
 
@@ -47,6 +47,7 @@ const el = {
   statusDot: $('status-dot'),
   statusLabel: $('status-label'),
   driverBadge: $('driver-badge'),
+  superagentBadge: $('superagent-badge'),
   btnClearCooldown: $('btn-clear-cooldown'),
   btnRefresh: $('btn-refresh'),
 
@@ -389,6 +390,16 @@ function renderStatusBar(state) {
     el.driverBadge.hidden = false;
   } else {
     el.driverBadge.hidden = true;
+  }
+
+  const sa = state.superagent;
+  const saLabel = sa && (sa.shortName || sa.displayName);
+  if (saLabel) {
+    el.superagentBadge.textContent = `Super: ${saLabel}`;
+    el.superagentBadge.title = `Superagent: ${sa.displayName || sa.modelId || saLabel}`;
+    el.superagentBadge.hidden = false;
+  } else {
+    el.superagentBadge.hidden = true;
   }
 
   el.btnClearCooldown.hidden = !showReset;
@@ -939,6 +950,41 @@ function formatShortModelTag(model, effort) {
   };
 }
 
+function shortenAgyResolvedModel(resolvedModel) {
+  if (typeof resolvedModel !== 'string' || !resolvedModel.trim()) return '';
+  return resolvedModel
+    .trim()
+    .replace(/^gemini-\d+(?:\.\d+)*-/i, '')
+    .replace(/(?:-(?:tiered|high|low))+$/i, '');
+}
+
+function formatJobModelTag(item) {
+  if (item && item.family === 'agy') {
+    const tier = typeof item.requestedModel === 'string' && item.requestedModel.trim()
+      ? item.requestedModel.trim().toLowerCase()
+      : (typeof item.model === 'string' && item.model.trim() ? item.model.trim().toLowerCase() : '');
+    const resolved = typeof item.resolvedModel === 'string' && item.resolvedModel.trim()
+      ? item.resolvedModel.trim()
+      : '';
+    const shortResolved = shortenAgyResolvedModel(resolved);
+    if (!tier && !shortResolved) return null;
+    const text = tier && shortResolved
+      ? (tier === shortResolved.toLowerCase() ? tier : `${tier} · ${shortResolved}`)
+      : (tier || shortResolved);
+    const title = tier && resolved
+      ? `AGY ${tier} (${resolved})`
+      : (tier ? `AGY ${tier}` : `AGY (${resolved})`);
+    return { text, title };
+  }
+  return formatShortModelTag(item && item.model, item && item.effort);
+}
+
+function createFamilyBadge(family, mini = false) {
+  const isAgy = family === 'agy';
+  const cls = `job-tag ${mini ? 'job-tag-mini ' : ''}${isAgy ? 'job-tag-agy' : 'job-tag-codex'}`;
+  return mk('span', cls, isAgy ? 'AGY' : 'CODEX', isAgy ? 'AGY native subagent' : 'Codex CLI worker');
+}
+
 function renderActive(state) {
   const activeJobs = Array.isArray(state.activeJobs) ? state.activeJobs : [];
   const pendingWorktrees = Array.isArray(state.pendingWorktrees) ? state.pendingWorktrees : [];
@@ -965,6 +1011,7 @@ function renderActive(state) {
   const timelinesToScroll = [];
 
   for (const job of activeJobs) {
+    const family = job.family === 'agy' ? 'agy' : 'codex';
     const isRunning = job.status === 'running';
     const jobKey = job.jobId || job.scopeKey || '';
     const jobScopeLabel = job.scopeKey || job.jobId || 'worker';
@@ -980,13 +1027,19 @@ function renderActive(state) {
     statusIcon.setAttribute('aria-hidden', 'true');
     head.appendChild(statusIcon);
 
+    head.appendChild(createFamilyBadge(family, false));
     head.appendChild(mk('span', 'job-scope', jobScopeLabel, jobKey || jobScopeLabel));
     const phasePart = job.phase ? `${job.phase} · ` : '';
     head.appendChild(mk('span', 'job-meta tabular', `${phasePart}${formatDurationSec(job.elapsedSec)}`));
 
-    const modelTag = formatShortModelTag(job.model, job.effort);
+    const modelTag = formatJobModelTag({ ...job, family });
     if (modelTag) {
       head.appendChild(mk('span', 'job-tag job-tag-model', modelTag.text, modelTag.title));
+    }
+    if (job.fallbackApplied === true) {
+      head.appendChild(
+        mk('span', 'job-tag job-tag-fallback', 'FALLBACK', job.fallbackReason || 'Downgraded by quota policy'),
+      );
     }
     if (job.worktreePath) {
       head.appendChild(mk('span', 'job-tag', 'isolated', `Isolated worktree: ${job.worktreePath}`));
@@ -995,16 +1048,25 @@ function renderActive(state) {
 
     const actions = mk('div', 'job-actions');
     if (isRunning) {
+      if (job.reportUri) {
+        actions.appendChild(
+          createActionButton('Report', 'Open readable Markdown run report', `Report for ${jobScopeLabel}`, () =>
+            openFileInAuxPane(job.reportUri),
+          ),
+        );
+      }
       if (job.logUri) {
         actions.appendChild(
           createActionButton('Log', 'Open worker log', `Log for ${jobScopeLabel}`, () => openFileInAuxPane(job.logUri)),
         );
       }
-      actions.appendChild(
-        createActionButton('Cancel', 'Cancel running worker', `Cancel ${jobScopeLabel}`, (btn) =>
-          runControlAction('cancel_job', { jobId: job.jobId }, btn),
-        ),
-      );
+      if (family !== 'agy') {
+        actions.appendChild(
+          createActionButton('Cancel', 'Cancel running worker', `Cancel ${jobScopeLabel}`, (btn) =>
+            runControlAction('cancel_job', { jobId: job.jobId }, btn),
+          ),
+        );
+      }
     } else {
       appendFileActionButtons(actions, job, jobScopeLabel);
     }
@@ -1255,18 +1317,17 @@ function statusToDotClass(status) {
 }
 
 function renderRecent(state) {
-  const runs = Array.isArray(state.recentRuns) ? state.recentRuns.slice(0, 5) : [];
+  const runs = Array.isArray(state.recentRuns) ? state.recentRuns.slice(0, 8) : [];
   el.recentList.textContent = '';
 
   if (runs.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty-line';
-    empty.textContent = 'No recent runs';
+    const empty = mk('div', 'empty-line', 'No recent runs');
     el.recentList.appendChild(empty);
     return;
   }
 
   for (const run of runs) {
+    const family = run.family === 'agy' ? 'agy' : 'codex';
     const runLabel = run.scopeKey || run.jobId || 'run';
     const statusLabel = run.status || 'completed';
     const targetUri = run.reportUri || run.logUri || null;
@@ -1280,49 +1341,49 @@ function renderRecent(state) {
       ? `Open readable Markdown report for ${runLabel} (${statusLabel})`
       : targetUri
         ? `Open raw run log for ${runLabel} (${statusLabel})`
-        : `${runLabel} (${statusLabel}) — no report or log available`;
+        : `${runLabel} (${statusLabel}) - no report or log available`;
     btn.setAttribute(
       'aria-label',
-      `${runLabel}, ${statusLabel}, ${isReport ? 'open Markdown report' : targetUri ? 'open log' : 'no file available'}`,
+      `${family.toUpperCase()} ${runLabel}, ${statusLabel}, ${isReport ? 'open Markdown report' : targetUri ? 'open log' : 'no file available'}`,
     );
     btn.addEventListener('click', () => openFileInAuxPane(targetUri));
 
-    const dot = document.createElement('span');
-    dot.className = `dot ${statusToDotClass(run.status)}`;
+    const mainRow = mk('div', 'recent-main');
+    const dot = mk('span', `dot ${statusToDotClass(run.status)}`);
     dot.setAttribute('aria-hidden', 'true');
-    btn.appendChild(dot);
+    mainRow.appendChild(dot);
 
-    const name = document.createElement('span');
-    name.className = 'row-name';
-    name.textContent = runLabel;
-    btn.appendChild(name);
+    mainRow.appendChild(createFamilyBadge(family, true));
+    mainRow.appendChild(mk('span', 'row-name', runLabel, runLabel));
 
-    const elapsed = document.createElement('span');
-    elapsed.className = 'row-stat tabular';
-    elapsed.textContent = formatDurationSec(run.elapsedSec);
-    btn.appendChild(elapsed);
-
-    const hit = document.createElement('span');
-    hit.className = 'row-stat tabular';
-    hit.textContent = formatHitRate(run.hitRate, 0);
-    btn.appendChild(hit);
-
-    const rel = document.createElement('span');
-    rel.className = 'row-time tabular';
-    rel.textContent = formatRelativeTime(run.finishedAt);
-    btn.appendChild(rel);
-
-    const kind = document.createElement('span');
-    kind.className = 'row-kind';
-    kind.setAttribute('aria-hidden', 'true');
-    if (isReport) {
-      kind.textContent = 'MD';
-    } else if (targetUri) {
-      kind.textContent = 'LOG';
-    } else {
-      kind.hidden = true;
+    if (isReport || targetUri) {
+      const kind = mk('span', 'row-kind', isReport ? 'MD' : 'LOG');
+      kind.setAttribute('aria-hidden', 'true');
+      mainRow.appendChild(kind);
     }
-    btn.appendChild(kind);
+    btn.appendChild(mainRow);
+
+    const subRow = mk('div', 'recent-sub');
+    const badges = mk('div', 'recent-badges');
+    const modelTag = formatJobModelTag({ ...run, family });
+    if (modelTag) {
+      badges.appendChild(mk('span', 'job-tag job-tag-model recent-model', modelTag.text, modelTag.title));
+    }
+    if (run.fallbackApplied === true) {
+      badges.appendChild(
+        mk('span', 'job-tag job-tag-mini job-tag-fallback', 'FB', run.fallbackReason || 'Downgraded by quota policy'),
+      );
+    }
+    if (badges.childElementCount > 0) {
+      subRow.appendChild(badges);
+    }
+
+    const stats = mk('div', 'recent-stats');
+    stats.appendChild(mk('span', 'row-stat tabular', formatDurationSec(run.elapsedSec)));
+    stats.appendChild(mk('span', 'row-stat tabular', formatHitRate(run.hitRate, 0)));
+    stats.appendChild(mk('span', 'row-time tabular', formatRelativeTime(run.finishedAt)));
+    subRow.appendChild(stats);
+    btn.appendChild(subRow);
 
     el.recentList.appendChild(btn);
   }
@@ -1342,7 +1403,7 @@ function renderPluginFooter(state) {
   }
 
   el.pluginFooter.hidden = false;
-  const version = plugin.version ? `v${plugin.version}` : 'v1.1.0';
+  const version = plugin.version ? `v${plugin.version}` : 'v1.2.0';
   const mode = plugin.mode || 'repo';
   const hasUpdate = Boolean(plugin.updateAvailable);
 

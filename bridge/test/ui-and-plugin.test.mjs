@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -108,6 +109,280 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
     assert.ok(html.includes('job-detail'), 'Missing expandable live Active job monitor drawer');
     assert.ok(html.includes('job-timeline'), 'Missing live Active job timeline view');
     assert.ok(html.includes('Auto (Codex Default)'), 'Missing Auto (Codex Default) model option');
+    assert.ok(html.includes('id="superagent-badge"') || html.includes('id=superagent-badge'), 'Missing #superagent-badge element');
+    assert.ok(html.includes('.job-tag-agy') && html.includes('job-tag-agy'), 'Missing .job-tag-agy badge styling and usage');
+    assert.ok(html.includes('.job-tag-codex') && html.includes('job-tag-codex'), 'Missing .job-tag-codex badge styling and usage');
+    assert.ok(html.includes('.job-tag-fallback') && html.includes('job-tag-fallback'), 'Missing .job-tag-fallback badge styling and usage');
+    assert.ok(html.includes('.recent-model') && html.includes('recent-model'), 'Missing .recent-model pill styling and usage');
+  });
+
+  it('renders superagent badge, dual-family ACTIVE cards, and up to 8 RECENT runs in bundled runtime', async () => {
+    const html = fs.readFileSync(distPath, 'utf8');
+    const scriptMatch = /<script>([\s\S]*)<\/script>/i.exec(html);
+    assert.ok(scriptMatch, 'Expected inline <script> in console.html');
+
+    const byId = new Map();
+    const mkNode = (tag, id = null) => {
+      const children = [];
+      const attrs = new Map();
+      const listeners = new Map();
+      const classes = new Set();
+      let _text = '';
+      const node = {
+        tagName: String(tag).toUpperCase(),
+        id: id || '',
+        hidden: false,
+        disabled: false,
+        value: '',
+        scrollTop: 0,
+        scrollHeight: 0,
+        title: '',
+        dataset: {},
+        style: { setProperty() {}, getBoundingClientRect: () => ({ height: 400 }) },
+        children,
+        get childElementCount() { return children.length; },
+        get className() { return [...classes].join(' '); },
+        set className(v) {
+          classes.clear();
+          for (const c of String(v || '').split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        classList: {
+          add: (...cs) => cs.forEach((c) => classes.add(c)),
+          remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+          toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : f ? classes.add(c) : classes.delete(c)),
+          contains: (c) => classes.has(c),
+        },
+        get textContent() { return _text; },
+        set textContent(v) {
+          _text = v == null ? '' : String(v);
+          if (_text === '') children.length = 0;
+        },
+        setAttribute(k, v) {
+          attrs.set(k, String(v));
+          if (k === 'class') node.className = v;
+        },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        appendChild(c) { children.push(c); return c; },
+        append(...items) { for (const c of items) children.push(typeof c === 'string' ? { textContent: c, children: [] } : c); },
+        addEventListener(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        removeEventListener() {},
+        querySelectorAll(sel) {
+          const out = [];
+          const cls = sel.startsWith('.') ? sel.slice(1) : null;
+          const walk = (n) => {
+            for (const c of n.children || []) {
+              if (cls && c.classList && c.classList.contains(cls)) out.push(c);
+              walk(c);
+            }
+          };
+          walk(node);
+          return out;
+        },
+        getBoundingClientRect: () => ({ height: 400 }),
+        closest: () => null,
+      };
+      if (id) byId.set(id, node);
+      return node;
+    };
+
+    for (const m of html.matchAll(/\bid=(?:"([^"]+)"|([a-zA-Z0-9_-]+))/g)) {
+      const id = m[1] || m[2];
+      if (!byId.has(id)) mkNode('div', id);
+    }
+
+    const rootDocEl = mkNode('html');
+    const bodyEl = mkNode('body');
+    const msgListeners = [];
+    const mockState = {
+      auth: { signedIn: true },
+      driver: { status: 'ready', active: 'exec' },
+      superagent: {
+        conversationId: 'conv-1',
+        modelId: 'gemini-3-neon',
+        displayName: 'Gemini 3 Neon',
+        shortName: 'Neon',
+        clientSurface: 'ide',
+      },
+      models: { defaultModel: 'gpt-5.4', selected: 'gpt-5.4', pinned: null, effort: 'high', available: [{ id: 'gpt-5.4', label: 'gpt-5.4' }] },
+      quota: { source: 'local', fiveHour: { calls: 1, tokens: 100 }, weekly: { calls: 2, tokens: 200 }, policy: {} },
+      cache: { sessionHitRate: 0.75, sevenDayHitRate: 0.65, dailySparkline: [0.5, 0.7] },
+      activeJobs: [
+        {
+          family: 'agy',
+          jobId: 'agy-1',
+          scopeKey: 'ui-audit',
+          mode: 'subagent',
+          model: 'flash',
+          requestedModel: 'flash',
+          resolvedModel: 'gemini-3-Hydrogen-high',
+          effort: null,
+          fallbackApplied: true,
+          fallbackReason: 'AGY quota <= 30%',
+          objective: 'Audit UI layout',
+          targetFiles: ['bridge/ui/src/app.mjs'],
+          status: 'running',
+          phase: 'executing',
+          liveActivity: 'Checking CSS tokens',
+          timeline: ['Started'],
+          reasoningLines: ['Verifying SEP-1865'],
+          messagePreview: 'Inspecting styles',
+          liveUsage: { inputTokens: 1200, cachedInputTokens: 600, outputTokens: 300 },
+          elapsedSec: 12,
+          worktreePath: null,
+          logUri: 'file:///tmp/agy.log',
+          diffUri: null,
+          reportUri: 'file:///tmp/agy.md',
+        },
+        {
+          family: 'codex',
+          jobId: 'codex-1',
+          scopeKey: 'bridge-fix',
+          mode: 'execute',
+          model: 'gpt-5.4',
+          requestedModel: 'gpt-5.4',
+          resolvedModel: 'gpt-5.4',
+          effort: 'xhigh',
+          fallbackApplied: false,
+          fallbackReason: null,
+          objective: 'Fix bridge',
+          targetFiles: [],
+          status: 'running',
+          phase: 'executing',
+          liveActivity: 'Running tests',
+          timeline: [],
+          reasoningLines: [],
+          messagePreview: '',
+          liveUsage: null,
+          elapsedSec: 25,
+          worktreePath: null,
+          logUri: 'file:///tmp/codex.log',
+          diffUri: null,
+          reportUri: null,
+        },
+      ],
+      pendingWorktrees: [],
+      threads: [],
+      recentRuns: Array.from({ length: 10 }, (_, idx) => ({
+        family: idx % 2 === 0 ? 'agy' : 'codex',
+        jobId: `job-${idx}`,
+        scopeKey: `scope-${idx}`,
+        status: 'completed',
+        model: idx % 2 === 0 ? 'pro' : 'gpt-5.4',
+        requestedModel: idx % 2 === 0 ? 'pro' : 'gpt-5.4',
+        resolvedModel: idx % 2 === 0 ? 'gemini-2.5-Carbon-tiered' : 'gpt-5.4',
+        effort: idx % 2 === 0 ? null : 'xhigh',
+        fallbackApplied: idx === 0,
+        fallbackReason: idx === 0 ? 'Quota low' : null,
+        elapsedSec: 10 + idx,
+        hitRate: idx % 2 === 0 ? null : 0.82,
+        finishedAt: Date.now() - idx * 60_000,
+        logUri: `file:///tmp/run-${idx}.log`,
+        diffUri: null,
+        reportUri: `file:///tmp/run-${idx}.md`,
+      })),
+    };
+
+    const windowObj = {
+      innerWidth: 340,
+      innerHeight: 600,
+      addEventListener(ev, fn) { if (ev === 'message') msgListeners.push(fn); },
+      removeEventListener(ev, fn) {
+        const i = msgListeners.indexOf(fn);
+        if (i !== -1) msgListeners.splice(i, 1);
+      },
+      parent: {
+        postMessage(msg) {
+          if (msg && msg.method === 'ui/initialize') {
+            queueMicrotask(() => {
+              const resp = {
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  protocolVersion: '2026-01-26',
+                  hostInfo: { name: 'agy-test', version: '1.0.0' },
+                  hostCapabilities: { openLinks: {}, serverTools: {} },
+                  hostContext: { theme: 'dark' },
+                },
+              };
+              for (const fn of [...msgListeners]) fn({ data: resp, source: windowObj.parent });
+            });
+          } else if (msg && msg.method === 'tools/call' && msg.params?.name === 'app_get_state') {
+            queueMicrotask(() => {
+              const resp = {
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { content: [{ type: 'text', text: JSON.stringify(mockState) }] },
+              };
+              for (const fn of [...msgListeners]) fn({ data: resp, source: windowObj.parent });
+            });
+          }
+        },
+      },
+    };
+
+    const ctx = {
+      window: windowObj,
+      self: windowObj,
+      document: {
+        hidden: false,
+        documentElement: rootDocEl,
+        head: mkNode('head'),
+        body: bodyEl,
+        activeElement: null,
+        getElementById: (id) => byId.get(id) || null,
+        createElement: (tag) => mkNode(tag),
+        createElementNS: (_ns, tag) => mkNode(tag),
+        createTextNode: (t) => ({ textContent: String(t), children: [] }),
+        addEventListener() {},
+      },
+      navigator: {},
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: (cb) => setTimeout(cb, 0).unref(),
+      console: { debug() {}, log() {}, warn() {}, error() {} },
+      setTimeout: (fn, ms, ...args) => setTimeout(fn, ms, ...args).unref(),
+      clearTimeout,
+      setInterval: () => 0,
+      clearInterval() {},
+      URL,
+    };
+    ctx.window.window = windowObj;
+    vm.createContext(ctx, { codeGeneration: { strings: false, wasm: false } });
+    vm.runInContext(scriptMatch[1], ctx);
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    const saBadge = byId.get('superagent-badge');
+    assert.equal(saBadge.hidden, false, '#superagent-badge should be visible');
+    assert.equal(saBadge.textContent, 'Super: Neon');
+    assert.equal(saBadge.title, 'Superagent: Gemini 3 Neon');
+
+    const activeList = byId.get('active-jobs-list');
+    assert.equal(activeList.children.length, 2, 'Expected 2 active jobs (1 AGY + 1 CODEX)');
+    const agyCard = activeList.children[0];
+    const codexCard = activeList.children[1];
+    assert.equal(agyCard.querySelectorAll('.job-tag-agy').length, 1);
+    assert.equal(agyCard.querySelectorAll('.job-tag-fallback').length, 1);
+    assert.equal(agyCard.querySelectorAll('.job-tag-model')[0].textContent, 'flash · Hydrogen');
+    assert.equal(agyCard.querySelectorAll('.job-tag-fallback')[0].title, 'AGY quota <= 30%');
+    const agyActionLabels = agyCard.querySelectorAll('.btn-ghost').map((b) => b.textContent);
+    assert.equal(agyActionLabels.includes('Cancel'), false, 'Running AGY subagent must NOT show Cancel button');
+    assert.ok(agyActionLabels.includes('Report') && agyActionLabels.includes('Log'));
+    assert.equal(codexCard.querySelectorAll('.job-tag-codex').length, 1);
+    assert.equal(codexCard.querySelectorAll('.job-tag-model')[0].textContent, 'gpt-5.4 · xhigh');
+    const codexActionLabels = codexCard.querySelectorAll('.btn-ghost').map((b) => b.textContent);
+    assert.ok(codexActionLabels.includes('Cancel'), 'Running Codex worker must keep Cancel button');
+
+    const recentList = byId.get('recent-list');
+    assert.equal(recentList.children.length, 8, 'RECENT RUNS must render up to 8 dual-family runs');
+    assert.equal(recentList.children[0].querySelectorAll('.job-tag-agy').length, 1);
+    assert.equal(recentList.children[0].querySelectorAll('.recent-model')[0].textContent, 'pro · Carbon');
+    assert.equal(recentList.children[0].querySelectorAll('.job-tag-fallback')[0].textContent, 'FB');
+    assert.equal(recentList.children[1].querySelectorAll('.job-tag-codex').length, 1);
+    assert.equal(recentList.children[1].querySelectorAll('.recent-model')[0].textContent, 'gpt-5.4 · xhigh');
+    assert.equal(recentList.children[1].querySelectorAll('.job-tag-fallback').length, 0);
   });
 });
 

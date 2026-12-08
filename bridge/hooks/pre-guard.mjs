@@ -2,10 +2,13 @@ import path from 'node:path';
 import { isPathInsideWorkspace } from '../platform.mjs';
 import {
   extractCodexToolCall,
+  extractSubagentToolCall,
   getSessionFilePath,
   readJsonSafe,
   readStdinJson,
   resolvePluginDataDir,
+  withTurnEventsLock,
+  writeAtomicJsonSync,
   writeOutput,
 } from './common.mjs';
 
@@ -64,8 +67,64 @@ function collectCandidatePaths(toolArgs, baseCwd) {
 
 const UNLOCKED_CONFIG_ACTIONS = new Set(['status', 'get_config', 'set_config']);
 
+async function prepareSubagent(payload, { id, args }) {
+  const allow = { decision: 'allow' };
+  if (!payload.conversationId) return allow;
+  const conversationId = String(payload.conversationId);
+  const dataDir = resolvePluginDataDir(process.env);
+  const sessionPath = getSessionFilePath(dataDir, conversationId);
+  if (readJsonSafe(sessionPath)?.enabled !== true) return allow;
+
+  const {
+    detectClientSurface,
+    extractAgyObjective,
+    formatRoleWithModelPrefix,
+    readLastModelFromTranscript,
+    upsertAgySubagent,
+  } = await import('../agy-subagents.mjs');
+  return withTurnEventsLock(dataDir, conversationId, () => {
+    const session = readJsonSafe(sessionPath);
+    if (session?.enabled !== true) return allow;
+    const parentModel = readLastModelFromTranscript(payload.transcriptPath)
+      || session.superagentModel
+      || (payload.modelName && !/^auto$/i.test(payload.modelName) ? payload.modelName : null);
+    const transcriptPath = payload.transcriptPath || session.transcriptPath || null;
+    const detected = detectClientSurface(payload);
+    const clientSurface = detected === 'unknown' ? session.clientSurface || detected : detected;
+    if (session.superagentModel !== parentModel || session.transcriptPath !== transcriptPath
+      || session.clientSurface !== clientSurface) {
+      writeAtomicJsonSync(sessionPath, {
+        ...session, superagentModel: parentModel, transcriptPath, clientSurface, updatedAt: Date.now(),
+      });
+    }
+
+    const requestedTier = String(args.Model || args.model || 'inherit').trim().toLowerCase() || 'inherit';
+    const formatted = formatRoleWithModelPrefix(args.Role || args.role || args.TypeName || 'Subagent', requestedTier, parentModel);
+    upsertAgySubagent(dataDir, conversationId, {
+      toolCallId: id,
+      role: formatted.role,
+      cleanRole: formatted.cleanRole,
+      typeName: args.TypeName || args.typeName || null,
+      requestedModel: requestedTier,
+      resolvedModel: requestedTier === 'inherit' ? parentModel : null,
+      objective: extractAgyObjective(args.Prompt || args.prompt, formatted.cleanRole),
+      parentTranscriptPath: payload.transcriptPath || null,
+      status: 'running',
+      phase: 'starting',
+      liveActivity: 'Starting AGY subagent',
+      startedAtMs: Date.now(),
+    });
+    return formatted.changed ? { ...allow, overwrite: { Role: formatted.role } } : allow;
+  });
+}
+
 async function main() {
   const payload = await readStdinJson();
+  const subagentCall = extractSubagentToolCall(payload);
+  if (subagentCall) {
+    writeOutput(await prepareSubagent(payload, subagentCall));
+    return;
+  }
   const { isCodexPluginTool, toolName, toolArgs, category } = extractCodexToolCall(payload);
 
   // Fast exit for all non-codex tools

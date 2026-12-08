@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { getActiveSuperagentInfo, syncAgySubagentsState } from './agy-subagents.mjs';
 import { createDriverManager, isRateLimitSignal } from './driver/interface.mjs';
 import {
   buildClosedWorldPrompt,
@@ -14,6 +15,7 @@ import {
   evaluateExecutionOutcome,
   shouldRotateThread,
 } from './guard-policy.mjs';
+import { sortActiveJobs } from './hooks/common.mjs';
 import { isWindows, normalizePathForCompare, spawnSafe, toFileUri } from './platform.mjs';
 import { createStateStore, DEFAULT_QUOTA_POLICY, normalizeQuotaPolicy } from './state-store.mjs';
 import { buildExecutionReceipt, buildReadableRunReport, createLogOffloader, formatHeartbeat } from './summarizer.mjs';
@@ -337,6 +339,18 @@ function runArtifacts({ logPath = null, diffPath = null, reportPath = null, logU
   };
 }
 
+function modelTelemetry(run, family = run.family || 'codex') {
+  return {
+    family,
+    model: run.model || null,
+    requestedModel: run.requestedModel || null,
+    resolvedModel: run.resolvedModel || null,
+    effort: run.effort || null,
+    fallbackApplied: Boolean(run.fallbackApplied),
+    fallbackReason: run.fallbackReason || null,
+  };
+}
+
 function runVerifyCommand(command, cwd, { extraPath = null, timeoutMs = 60000, signal = null } = {}) {
   const trimmed = String(command || '').trim();
   if (!trimmed || /^none\b/i.test(trimmed)) {
@@ -575,7 +589,7 @@ export function getPluginLifecycleMetadata({ pluginRoot = null, env = process.en
   const meta = readJsonFileQuiet(path.join(resolvedRoot, '.install-meta.json'));
 
   const name = String(meta?.name || manifest.name || 'codex-orchestrator');
-  const version = String(manifest.version || meta?.version || '1.1.0');
+  const version = String(manifest.version || meta?.version || '1.2.0');
   const installedAt =
     typeof meta?.installedAt === 'string' && meta.installedAt.trim() ? meta.installedAt : null;
 
@@ -672,7 +686,7 @@ export function createCodexBridgeServer({
   const mcpServer = new McpServer(
     {
       name: 'codex-bridge',
-      version: '1.1.0',
+      version: '1.2.0',
     },
     {
       capabilities: {
@@ -769,8 +783,8 @@ export function createCodexBridgeServer({
       finishedAt: job.finishedAt ? new Date(job.finishedAt).toISOString() : null,
       collected: job.collected,
       threadId: job.threadId,
-      model: job.model,
-      effort: job.effort,
+      ...modelTelemetry(job),
+      requestedEffort: job.requestedEffort,
       isolated: job.isolated,
       worktreePath: job.worktreePath,
       worktreeStatus: job.worktreeStatus,
@@ -787,6 +801,48 @@ export function createCodexBridgeServer({
     } catch (err) {
       process.stderr.write(`[codex-bridge] upsertActiveJob error: ${err?.message || err}\n`);
     }
+  }
+
+  function getUnifiedActiveJobs(agyJobs, { includePending = false } = {}) {
+    const now = Date.now();
+    const codexJobs = new Map();
+    for (const job of stateStore.getActiveJobs()) {
+      if (!job?.jobId) continue;
+      if (job.status === 'running' || job.collected === false || includePending) codexJobs.set(job.jobId, job);
+    }
+    for (const job of jobs.values()) {
+      if (job.status === 'running' || !job.collected || (includePending && job.worktreeStatus === 'pending_review')) {
+        codexJobs.set(job.jobId, toPersistedActiveJob(job));
+      }
+    }
+    const activeJobs = [...codexJobs.values()].map((job) => {
+      const startedMs = typeof job.startedAt === 'number' ? job.startedAt : Date.parse(job.startedAt);
+      return {
+        jobId: job.jobId,
+        scopeKey: job.scopeKey || job.jobId,
+        mode: job.mode || 'execute',
+        ...modelTelemetry(job),
+        objective: job.objective || '',
+        targetFiles: Array.isArray(job.targetFiles) ? job.targetFiles : [],
+        status: job.status,
+        phase: job.phase || job.status,
+        liveActivity: job.liveActivity || '',
+        timeline: Array.isArray(job.timeline) ? job.timeline : [],
+        reasoningLines: Array.isArray(job.reasoningLines) ? job.reasoningLines : [],
+        messagePreview: job.messagePreview || '',
+        liveUsage: job.liveUsage || null,
+        elapsedSec: job.status === 'running' && Number.isFinite(startedMs)
+          ? Math.max(0, Math.round((now - startedMs) / 1000))
+          : Number(job.elapsedSec) || 0,
+        startedAtMs: startedMs,
+        worktreePath: job.worktreePath || null,
+        worktreeStatus: job.worktreeStatus || null,
+        ...runArtifacts(job),
+      };
+    });
+    const agyStarts = new Map(agyJobs.allRecords.map((record) => [record.jobId, record.startedAtMs]));
+    activeJobs.push(...agyJobs.activeJobs.map((job) => ({ ...job, startedAtMs: agyStarts.get(job.jobId) })));
+    return sortActiveJobs(activeJobs, now).map(({ startedAtMs, ...job }) => job);
   }
 
   function checkCircuitBreaker() {
@@ -936,7 +992,9 @@ export function createCodexBridgeServer({
     const config = stateStore.getConfig();
     const policy = normalizeQuotaPolicy(config.quotaPolicy);
     const initialAdvisory = getQuotaAdvisory(undefined, policy);
-    let effectiveModel = args.model || config.selectedModel || modelsInfo.defaultModel || null;
+    const requestedModel = args.model || config.selectedModel || modelsInfo.defaultModel || null;
+    const requestedEffort = args.effort || config.defaultEffort || 'auto';
+    let effectiveModel = requestedModel;
     const fallbackModel = policy.codexFallbackModel;
     if (
       !args.model && initialAdvisory.pressure === 'low' && fallbackModel &&
@@ -946,15 +1004,27 @@ export function createCodexBridgeServer({
     }
     const modelInfo = modelsInfo.available.find((model) => model.id === effectiveModel);
     const supportedEfforts = modelInfo?.supportedEfforts;
-    const effectiveEffort = resolveEffort({
+    const effortOptions = {
       requested: args.effort,
       configured: config.defaultEffort,
       mode,
       supportedEfforts,
-      quotaPressure: initialAdvisory.pressure,
       defaultReasoningEffort: modelInfo?.defaultReasoningEffort,
       policy,
-    });
+    };
+    const effectiveEffort = resolveEffort({ ...effortOptions, quotaPressure: initialAdvisory.pressure });
+    const fallbackChanges = [];
+    if (initialAdvisory.pressure === 'low') {
+      if (requestedModel !== effectiveModel) {
+        fallbackChanges.push(`model ${requestedModel || 'CLI default'} → ${effectiveModel}`);
+      }
+      const normalEffort = resolveEffort(effortOptions);
+      if (normalEffort !== effectiveEffort) {
+        fallbackChanges.push(`effort ${normalEffort || 'CLI default'} → ${effectiveEffort}`);
+      }
+    }
+    const fallbackApplied = fallbackChanges.length > 0;
+    const fallbackReason = fallbackApplied ? `Low Codex quota: ${fallbackChanges.join(', ')}` : null;
     const sandbox = mode === 'review' ? 'read-only' : String(args.sandbox || DEFAULT_SANDBOX);
     const isolated = mode === 'review' ? false : Boolean(args.isolated);
 
@@ -1016,8 +1086,14 @@ export function createCodexBridgeServer({
       worktreePath,
       worktreeStatus: worktreePath ? 'active' : null,
       extraPath,
+      family: 'codex',
       model: effectiveModel,
+      requestedModel,
+      resolvedModel: effectiveModel,
+      requestedEffort,
       effort: effectiveEffort,
+      fallbackApplied,
+      fallbackReason,
       objective: String(contract.objective || '').trim().slice(0, 240),
       targetFiles: Array.isArray(contract.targetFiles) ? contract.targetFiles.slice(0, 12) : [],
       threadId,
@@ -1341,7 +1417,7 @@ export function createCodexBridgeServer({
         ? Math.min(1, Math.max(0, totalUsage.cachedInputTokens / totalUsage.inputTokens))
         : null;
       try {
-        offloader.writeReport(buildReadableRunReport({
+        const report = buildReadableRunReport({
           jobId,
           status: finalStatus,
           model: effectiveModel,
@@ -1357,7 +1433,16 @@ export function createCodexBridgeServer({
           timeline: offloader.getTimeline(),
           logPath: job.logPath,
           diffPath: fs.existsSync(job.diffPath) ? job.diffPath : null,
-        }));
+        });
+        // Extend the shared report with allocation telemetry from this server.
+        const escape = (value) => String(value).replace(/\s+/g, ' ').replace(/[\\`*_\[\]<>|]/g, '\\$&');
+        const allocation = [
+          `- **Family**: ${job.family}`,
+          `- **Requested Model**: ${escape(job.requestedModel || 'CLI default')}`,
+          `- **Resolved Model**: ${escape(job.resolvedModel || 'CLI default')}`,
+          ...(job.fallbackApplied ? [`- **Quota Fallback**: ${escape(job.fallbackReason)}`] : []),
+        ].join('\n');
+        offloader.writeReport(report.replace('\n\n', () => `\n\n${allocation}\n\n`));
       } catch (err) {
         job.reportPath = null;
         job.reportUri = null;
@@ -1412,8 +1497,8 @@ export function createCodexBridgeServer({
         mode,
         status: finalStatus,
         driverUsed,
-        model: effectiveModel,
-        effort: effectiveEffort,
+        ...modelTelemetry(job),
+        requestedEffort: job.requestedEffort,
         inputTokens: totalUsage.inputTokens,
         cachedInputTokens: totalUsage.cachedInputTokens,
         outputTokens: totalUsage.outputTokens,
@@ -1700,9 +1785,11 @@ export function createCodexBridgeServer({
       const selected = config.selectedModel || modelsInfo.defaultModel;
       const supportedEfforts = modelsInfo.available.find((model) => model.id === selected)?.supportedEfforts;
       const circuit = stateStore.getCircuitState();
-      const activeJobs = stateStore.getActiveJobs().map((j) => ({
+      const agy = syncAgySubagentsState(dataDir, { stateStore });
+      const activeJobs = getUnifiedActiveJobs(agy, { includePending: true }).map((j) => ({
         jobId: j.jobId,
         scopeKey: j.scopeKey,
+        ...modelTelemetry(j),
         status: j.status,
         phase: j.phase,
         worktreePath: j.worktreePath || null,
@@ -1716,6 +1803,7 @@ export function createCodexBridgeServer({
         quota: computeQuotaAdvisory({ quota, circuit, supportedEfforts, policy, agyQuota }),
         runningCount: getRunningJobsCount(),
         maxConcurrency: LOCAL_CONCURRENCY,
+        superagent: getActiveSuperagentInfo(dataDir),
         activeJobs,
         pendingWorktrees: worktreeManager.listPendingWorktrees().map((w) => ({
           jobId: w.jobId,
@@ -2022,9 +2110,10 @@ export function createCodexBridgeServer({
       const defaultModel = modelsInfo.defaultModel || null;
       const selected = pinnedModel || defaultModel || '';
       const circuit = stateStore.getCircuitState();
-      const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
-      const metrics = stateStore.readMetrics({ sinceMs: sevenDaysAgo });
-      const { localQuota, cache } = buildCacheAndLocalQuota(metrics, sessionStartMs);
+      const agy = syncAgySubagentsState(dataDir, { stateStore });
+      const activeJobs = getUnifiedActiveJobs(agy);
+      const metrics = stateStore.readMetrics().filter(Boolean);
+      const { localQuota, cache } = buildCacheAndLocalQuota(metrics.filter((m) => m.family !== 'agy'), sessionStartMs);
 
       const cooldownUntilMs =
         circuit.status === 'cooldown' && circuit.cooldownUntil
@@ -2040,63 +2129,9 @@ export function createCodexBridgeServer({
         effectiveDriverStatus = 'error';
       }
 
-      // Merge in-memory and persisted active jobs (only running or uncollected)
-      const activeJobMap = new Map();
-      for (const persisted of stateStore.getActiveJobs()) {
-        if (!persisted?.jobId) continue;
-        if (persisted.status === 'running' || persisted.collected === false) {
-          const startedMs = persisted.startedAt ? Date.parse(persisted.startedAt) : Date.now();
-          activeJobMap.set(persisted.jobId, {
-            jobId: persisted.jobId,
-            scopeKey: persisted.scopeKey || persisted.jobId,
-            mode: persisted.mode || 'execute',
-            model: persisted.model || null,
-            effort: persisted.effort || null,
-            objective: persisted.objective || '',
-            targetFiles: Array.isArray(persisted.targetFiles) ? persisted.targetFiles : [],
-            status: persisted.status,
-            phase: persisted.phase || persisted.status,
-            liveActivity: persisted.liveActivity || '',
-            timeline: Array.isArray(persisted.timeline) ? persisted.timeline : [],
-            reasoningLines: Array.isArray(persisted.reasoningLines) ? persisted.reasoningLines : [],
-            messagePreview: persisted.messagePreview || '',
-            liveUsage: persisted.liveUsage || null,
-            elapsedSec:
-              persisted.status === 'running' && Number.isFinite(startedMs)
-                ? Math.max(0, Math.round((Date.now() - startedMs) / 1000))
-                : Number(persisted.elapsedSec) || 0,
-            worktreePath: persisted.worktreePath || null,
-            ...runArtifacts(persisted),
-          });
-        }
-      }
-      for (const memJob of jobs.values()) {
-        if (memJob.status === 'running' || !memJob.collected) {
-          activeJobMap.set(memJob.jobId, {
-            jobId: memJob.jobId,
-            scopeKey: memJob.scopeKey,
-            mode: memJob.mode || 'execute',
-            model: memJob.model || null,
-            effort: memJob.effort || null,
-            objective: memJob.objective || '',
-            targetFiles: Array.isArray(memJob.targetFiles) ? memJob.targetFiles : [],
-            status: memJob.status,
-            phase: memJob.phase,
-            liveActivity: memJob.liveActivity,
-            timeline: Array.isArray(memJob.timeline) ? memJob.timeline : [],
-            reasoningLines: Array.isArray(memJob.reasoningLines) ? memJob.reasoningLines : [],
-            messagePreview: memJob.messagePreview || '',
-            liveUsage: memJob.liveUsage || null,
-            elapsedSec: formatElapsedSec(memJob),
-            worktreePath: memJob.worktreePath || null,
-            ...runArtifacts(memJob),
-          });
-        }
-      }
-
       // Pending worktrees (only those not currently running)
       const runningJobIds = new Set(
-        [...activeJobMap.values()].filter((j) => j.status === 'running').map((j) => j.jobId),
+        activeJobs.filter((j) => j.family === 'codex' && j.status === 'running').map((j) => j.jobId),
       );
       const pendingWorktrees = worktreeManager
         .listPendingWorktrees()
@@ -2122,12 +2157,13 @@ export function createCodexBridgeServer({
       }));
 
       const recentRuns = metrics
-        .slice(-5)
+        .slice(-8)
         .reverse()
         .map((m) => ({
           jobId: m.jobId || '',
           scopeKey: m.scopeKey || 'default',
           status: m.status || 'completed',
+          ...modelTelemetry(m),
           elapsedSec: Number(m.elapsedSec) || 0,
           hitRate:
             m.hitRate != null
@@ -2180,7 +2216,8 @@ export function createCodexBridgeServer({
           ...(agyQuota ? { agy: agyQuota } : {}),
         },
         cache,
-        activeJobs: [...activeJobMap.values()],
+        superagent: getActiveSuperagentInfo(dataDir),
+        activeJobs,
         pendingWorktrees,
         threads,
         recentRuns,

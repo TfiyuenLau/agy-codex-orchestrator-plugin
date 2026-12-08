@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|.*codex_.*",
+        "matcher": "call_mcp_tool|.*codex_.*|invoke_subagent",
         "hooks": [
           {
             "type": "command",
@@ -21,7 +21,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "call_mcp_tool|.*codex_.*",
+        "matcher": "call_mcp_tool|.*codex_.*|invoke_subagent",
         "hooks": [
           {
             "type": "command",

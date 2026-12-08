@@ -7,6 +7,8 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify, stripVTControlCharacters } from 'node:util';
+import { extractModelShortName, formatAgyModelBadge, getActiveSuperagentInfo, syncAgySubagentsState } from './agy-subagents.mjs';
+import { sortActiveJobs } from './hooks/common.mjs';
 import { isWindows } from './platform.mjs';
 import { createStateStore, normalizeQuotaPolicy, sanitizeId } from './state-store.mjs';
 
@@ -130,22 +132,33 @@ function quotaDisplay(codexQuota, agyQuota) {
   ];
 }
 
+function watchModel(job, { short = false } = {}) {
+  const resolved = job.resolvedModel || job.model;
+  const model = job.family === 'agy'
+    ? formatAgyModelBadge(job.requestedModel, job.resolvedModel || (resolved !== job.requestedModel ? resolved : null)).text
+    : (short ? extractModelShortName(resolved) : resolved) || AUTO_MODEL;
+  const effort = job.effort || (job.family === 'agy' ? null : 'auto');
+  return `${oneLine(model)}${effort ? DOT + oneLine(effort) : ''}${job.fallbackApplied ? ' [FALLBACK]' : ''}`;
+}
+
 export function renderWatchSnapshot({
   dataDir, config = {}, activeJobs = [], pendingWorktrees = [], threads = [], recentRuns = [],
-  circuit, agyQuota, codexQuota, useColor = false, interactive = false,
+  superagent, circuit, agyQuota, codexQuota, useColor = false, interactive = false,
 }) {
   const heading = (text) => useColor ? `\x1b[1m${text}\x1b[22m` : text;
   const lines = [
     heading(`codex-orchestrator${DOT}CLI Monitor`),
     `${oneLine(config.selectedModel) || AUTO_MODEL}${DOT}Effort: ${oneLine(config.defaultEffort) || 'auto'}${DOT}Circuit: ${oneLine(circuit?.status) || 'ready'}`,
   ];
+  if (superagent?.displayName) lines.push(`Superagent: ${oneLine(superagent.displayName)}`);
   if (dataDir) lines.push(oneLine(dataDir));
   lines.push('', heading('QUOTA'), ...quotaDisplay(codexQuota, agyQuota),
     `  ${quotaPolicyLine(normalizeQuotaPolicy(config.quotaPolicy))}`, '', heading('ACTIVE'));
 
   if (activeJobs.length === 0) lines.push('  (no active jobs)');
   for (const job of activeJobs) {
-    lines.push(`  ${oneLine(job.scopeKey || job.jobId)}${DOT}${oneLine(job.model) || AUTO_MODEL}${DOT}${oneLine(job.effort) || 'auto'}`,
+    const family = job.family === 'agy' ? 'AGY' : 'CODEX';
+    lines.push(`  [${family}] ${oneLine(job.scopeKey || job.jobId)}${DOT}${watchModel(job)}`,
       `    ${oneLine(job.phase || job.status) || 'running'}${DOT}${formatDuration(job.elapsedSec)}`);
     if (job.objective) lines.push(`    ${oneLine(job.objective, 200)}`);
     if (job.liveUsage) {
@@ -173,10 +186,11 @@ export function renderWatchSnapshot({
   }
   lines.push('', heading('RECENT RUNS'));
   if (!recentRuns.length) lines.push('  (none)');
-  for (const run of recentRuns.slice(0, 5)) {
+  for (const run of recentRuns.slice(0, 8)) {
+    const family = run.family === 'agy' ? 'AGY' : 'CODEX';
     const hitRate = run.hitRate ?? (run.inputTokens > 0 ? (run.cachedInputTokens ?? 0) / run.inputTokens : null);
     const report = /\.md$/i.test(run.reportPath ?? '') ? `${DOT}${oneLine(run.reportPath)}` : '';
-    lines.push(`  ${oneLine(run.scopeKey || run.jobId || 'default')}${DOT}${oneLine(run.status || 'completed')}${DOT}${formatDuration(run.elapsedSec)}${DOT}${rateText(hitRate)} cache${report}`);
+    lines.push(`  [${family}] ${oneLine(run.scopeKey || run.jobId || 'default')}${DOT}${watchModel(run, { short: true })}${DOT}${oneLine(run.status || 'completed')}${DOT}${formatDuration(run.elapsedSec)}${DOT}${rateText(hitRate)} cache${report}`);
   }
   if (interactive) lines.push('', '[q] Quit  [r] Refresh quota  [c] Config');
   return `${lines.join('\n')}\n`;
@@ -251,24 +265,34 @@ function readLoggedCodexQuota(dataDir, jobId) {
 function readWatchSnapshot(store, quota, noQuota, now) {
   const { dataDir } = store;
   const config = store.getConfig();
-  const activeJobs = store.getActiveJobs().filter((job) => job && (job.status === 'running' || job.collected === false));
+  const nowMs = now();
+  const agy = syncAgySubagentsState(dataDir, { stateStore: store, nowMs });
+  const codexJobs = store.getActiveJobs().filter((job) => job && (job.status === 'running' || job.collected === false))
+    .map((job) => ({ ...job, family: 'codex' }));
   const runningIds = new Set();
-  for (const job of activeJobs) {
+  for (const job of codexJobs) {
     if (job.status !== 'running') continue;
     runningIds.add(job.jobId);
     const startedAt = typeof job.startedAt === 'number' ? job.startedAt : Date.parse(job.startedAt);
-    if (Number.isFinite(startedAt)) job.elapsedSec = Math.max(0, Math.round((now() - startedAt) / 1000));
+    if (Number.isFinite(startedAt)) job.elapsedSec = Math.max(0, Math.round((nowMs - startedAt) / 1000));
   }
-  const recentRuns = store.readMetrics().filter(Boolean).slice(-5).reverse();
+  const agyStarts = new Map(agy.allRecords.map((record) => [record.jobId, record.startedAtMs]));
+  const activeJobs = sortActiveJobs([
+    ...codexJobs,
+    ...agy.activeJobs.map((job) => ({ ...job, startedAtMs: agyStarts.get(job.jobId) })),
+  ], nowMs);
+  const recentRuns = store.readMetrics().filter(Boolean).slice(-8).reverse()
+    .map((run) => ({ ...run, family: run.family || 'codex' }));
   let codexQuota = null;
   if (!noQuota) {
-    for (const job of [...activeJobs, ...recentRuns]) {
+    for (const job of [...codexJobs, ...recentRuns]) {
+      if (job.family === 'agy') continue;
       codexQuota = codexQuotaFrom(job.codexQuota ?? job.rateLimits) ?? readLoggedCodexQuota(dataDir, job.jobId);
       if (codexQuota) break;
     }
   }
   return {
-    dataDir, config, activeJobs, recentRuns, codexQuota,
+    dataDir, config, activeJobs, recentRuns, codexQuota, superagent: getActiveSuperagentInfo(dataDir),
     pendingWorktrees: readPendingWorktrees(dataDir, runningIds),
     threads: store.getThreads(),
     circuit: store.getCircuitState(),

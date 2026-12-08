@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { upsertAgySubagent } from '../agy-subagents.mjs';
 import { applyConfigFlags, main, renderWatchSnapshot, resolveCliDataDir } from '../cli.mjs';
 import { createStateStore, DEFAULT_QUOTA_POLICY } from '../state-store.mjs';
 
@@ -151,7 +152,7 @@ test('renderWatchSnapshot formats quota, live details, pending worktrees, thread
     'gpt-test \u00b7 high', 'editing \u00b7 12s', 'Update the integration', 'In 200 \u00b7 75% cache \u00b7 Out 17',
     'THINKING:', 'Check behavior', 'Inspect the changes', 'STEPS:', 'Step one', 'Step five', 'OUTPUT: Verification is underway',
     'PENDING WORKTREES', 'scope-pending', 'path/to/pending', 'THREADS', 'scope-thread \u00b7 2 turns \u00b7 80% cache',
-    'RECENT RUNS', 'scope-run \u00b7 failed \u00b7 1m 9s \u00b7 24% cache \u00b7 runs/failed.md',
+    'RECENT RUNS', '[CODEX] scope-run', 'failed \u00b7 1m 9s \u00b7 24% cache \u00b7 runs/failed.md',
   ]) assert.ok(snapshot.includes(expected), `Missing ${expected}`);
   assert.doesNotMatch(snapshot, /Discard earlier|\x1b|\[q\]/);
   assert.doesNotMatch(snapshot, DECORATIVE_EMOJI);
@@ -165,9 +166,19 @@ test('watch --once reads shared files, lists only uncollected and running jobs, 
   const dir = tempDir(t);
   const store = createStateStore(dir);
   store.updateConfig({ selectedModel: 'gpt-test' });
-  store.upsertActiveJob(liveJob);
+  store.upsertActiveJob({ ...liveJob, model: 'gpt-6.2-sol', fallbackApplied: true });
   store.upsertActiveJob({ jobId: 'waiting-collection', scopeKey: 'waiting-collection', status: 'completed', collected: false });
   store.upsertActiveJob({ jobId: 'already-collected', scopeKey: 'already-collected', status: 'completed', collected: true });
+  const conversationId = 'cli-master';
+  store.setSession(conversationId, { enabled: true, superagentModel: 'gemini-4-neon-high', clientSurface: 'cli' });
+  const agyPath = path.join(dir, 'agy-live.jsonl');
+  fs.writeFileSync(agyPath, JSON.stringify({
+    type: 'PLANNER_RESPONSE', status: 'RUNNING', model: 'gemini-4-hydrogen-tiered-high',
+    tool_calls: [{ name: 'view_file', args: { Path: 'layout.css' } }],
+  }) + '\n');
+  const agyJob = upsertAgySubagent(dir, conversationId, {
+    childConversationId: 'native-live', cleanRole: 'Layout check', logPath: agyPath, requestedModel: 'flash', status: 'running',
+  });
   const worktrees = store.getWorktreesDir();
   const pendingPath = path.join(worktrees, 'needs-review');
   fs.mkdirSync(pendingPath);
@@ -177,11 +188,22 @@ test('watch --once reads shared files, lists only uncollected and running jobs, 
   store.writeAtomicJson(staleMeta, { jobId: 'stale', worktreePath: path.join(worktrees, 'missing') });
   for (let i = 0; i < 6; i += 1) {
     store.upsertThread({ scopeKey: `thread-${i}`, turns: i, cacheHitRate: 0.55, lastUsedAt: new Date(i * 1000).toISOString() });
+  }
+  for (let i = 0; i < 9; i += 1) {
     store.appendMetric({ scopeKey: `metric-${i}`, status: 'ok', elapsedSec: 18, inputTokens: 10, cachedInputTokens: 7 });
   }
   const reportPath = path.join(store.getRunsDir(), 'review.md');
   fs.writeFileSync(reportPath, '# Review\n');
-  store.appendMetric({ scopeKey: 'latest-run', status: 'completed', elapsedSec: 30, hitRate: 0.6, reportPath });
+  store.appendMetric({
+    scopeKey: 'latest-run', status: 'completed', elapsedSec: 30, hitRate: 0.6, reportPath,
+    model: 'gpt-6.2-sol', effort: 'xhigh', fallbackApplied: true,
+  });
+  const agyDonePath = path.join(dir, 'agy-done.jsonl');
+  fs.writeFileSync(agyDonePath, '{"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-krypton-high","content":"Reviewed."}\n');
+  const agyDone = upsertAgySubagent(dir, conversationId, {
+    childConversationId: 'native-done', cleanRole: 'Docs review', logPath: agyDonePath,
+    requestedModel: 'flash_lite', status: 'running', fallbackApplied: true,
+  });
   fs.writeFileSync(path.join(store.getRunsDir(), `${liveJob.jobId}.log`),
     '[2026-01-01T00:00:00Z] {"type":"rate_limits","rate_limits":{"primary":{"used_percent":18},"secondary":{"used_percent":4}}}\n');
 
@@ -189,20 +211,30 @@ test('watch --once reads shared files, lists only uncollected and running jobs, 
   assert.equal(once.status, 0, once.stderr);
   for (const expected of [
     liveJob.objective, 'Inspect the changes', 'Step five', liveJob.messagePreview, 'In 200 \u00b7 75% cache \u00b7 Out 17',
-    'waiting-collection', 'scope-pending', pendingPath, 'thread-5', 'metric-2', 'latest-run', reportPath,
+    'Superagent: Gemini 4 Neon', '[CODEX] scope-active · gpt-6.2-sol · high [FALLBACK]',
+    '[AGY] Layout check · flash · Hydrogen', 'view_file layout.css',
+    '[AGY] Docs review · flash-lite · Krypton [FALLBACK] · succeeded',
+    '[CODEX] latest-run · sol 6.2 · xhigh [FALLBACK]',
+    'waiting-collection', 'scope-pending', pendingPath, 'thread-5', 'metric-3', reportPath,
     '5h [########--] 82%', '7d [##########] 96%',
   ]) assert.ok(once.stdout.includes(expected), `Missing ${expected}`);
-  assert.doesNotMatch(once.stdout, /already-collected|still-running|thread-0|metric-1|\[q\]|\x1b/);
-  assert.ok(fs.existsSync(staleMeta), 'A read-only watch leaves stale metadata on disk');
+  assert.doesNotMatch(once.stdout, /already-collected|still-running|thread-0|metric-[012]|\[q\]|\x1b/);
+  assert.ok(fs.existsSync(staleMeta), 'Watch leaves stale worktree metadata on disk');
 
   const json = runCli(['watch', '--once', '--json', '--no-quota', `--data-dir=${dir}`]);
   assert.equal(json.status, 0, json.stderr);
   const decoded = JSON.parse(json.stdout);
   assert.equal(decoded.config.selectedModel, 'gpt-test');
-  assert.deepEqual(decoded.activeJobs.map(({ jobId }) => jobId).sort(), ['active-job', 'waiting-collection']);
+  assert.equal(decoded.superagent.displayName, 'Gemini 4 Neon');
+  assert.deepEqual(decoded.activeJobs.map(({ jobId, family }) => [jobId, family]).sort(), [
+    ['active-job', 'codex'], [agyJob.jobId, 'agy'], ['waiting-collection', 'codex'],
+  ]);
   assert.equal(decoded.pendingWorktrees[0].worktreePath, pendingPath);
-  assert.equal(decoded.recentRuns.length, 5);
-  assert.equal(decoded.recentRuns[0].reportPath, reportPath);
+  assert.equal(decoded.recentRuns.length, 8);
+  assert.equal(decoded.recentRuns[0].jobId, agyDone.jobId);
+  assert.equal(decoded.recentRuns[0].family, 'agy');
+  assert.equal(decoded.recentRuns[1].family, 'codex');
+  assert.equal(decoded.recentRuns[1].reportPath, reportPath);
   assert.equal(decoded.codexQuota, null);
   assert.equal(decoded.agyQuota, null);
 });

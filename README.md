@@ -8,10 +8,10 @@
 
 以 **单模型 Superagent 主控** 统一编排 **AGY 原生子代理（Gemini 模型族）** 与 **Codex 离线子代理（OpenAI Codex CLI）** 的异构单跳协同插件。
 
-[![Version](https://img.shields.io/badge/version-1.1.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.2.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#安装与生命周期管理)
-[![Tests](https://img.shields.io/badge/tests-77%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
+[![Tests](https://img.shields.io/badge/tests-86%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
 
 **简体中文** · [English](README_en.md)
 

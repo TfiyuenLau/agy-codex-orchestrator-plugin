@@ -17,6 +17,7 @@ import {
   UI_MIME_TYPE,
 } from '../server.mjs';
 import { RateLimitError } from '../driver/interface.mjs';
+import { upsertAgySubagent } from '../agy-subagents.mjs';
 import { DEFAULT_QUOTA_POLICY } from '../state-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -60,7 +61,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
   });
 
   it('maintains pure JSON-RPC stdout and exposes exact 5 model tools + codex_ui_open + 4 app_* tools', async () => {
-    assert.equal(client.getServerVersion()?.version, '1.1.0');
+    assert.equal(client.getServerVersion()?.version, '1.2.0');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
@@ -193,7 +194,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
       assert.equal(staleMtime.updateAvailable, true);
 
       // 3. Copy mode with version bump -> updateAvailable: true even with future installedAt
-      fs.writeFileSync(path.join(srcDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '1.1.0' }));
+      fs.writeFileSync(path.join(srcDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '1.2.0' }));
       fs.writeFileSync(
         path.join(copyDir, '.install-meta.json'),
         JSON.stringify({
@@ -567,13 +568,62 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.deepEqual(status.quota.policy, policy);
     assert.match(status.quota.advisory, /gpt-6-luna/);
 
-    const routed = await dispatch();
+    const completeTurn = turnBehavior;
+    let releaseTurn;
+    const runningTurn = new Promise((resolve) => { releaseTurn = resolve; });
+    turnBehavior = async (args) => {
+      await runningTurn;
+      return completeTurn(args);
+    };
+    const pending = await call('codex_dispatch', { scopeKey: 'quota-policy', cwd: repoDir, effort: 'auto' });
+    try {
+      const persisted = bridge.stateStore.getActiveJobs().find((row) => row.jobId === pending.jobId);
+      assert.equal(persisted.family, 'codex');
+      assert.equal(persisted.requestedModel, 'gpt-6.2-sol');
+      assert.equal(persisted.resolvedModel, 'gpt-6-luna');
+      assert.equal(persisted.requestedEffort, 'auto');
+      assert.equal(persisted.effort, 'low');
+      assert.equal(persisted.fallbackApplied, true);
+      assert.match(persisted.fallbackReason, /Low Codex quota/);
+      const active = (await call('app_get_state')).activeJobs.find((row) => row.jobId === pending.jobId);
+      assert.equal(active.status, 'running');
+      assert.equal(active.fallbackReason, persisted.fallbackReason);
+      assert.equal(active.fallbackApplied, true);
+    } finally {
+      releaseTurn();
+      turnBehavior = completeTurn;
+    }
+    const routed = await call('codex_collect', { jobId: pending.jobId });
     assert.deepEqual(calls.at(-1), { model: 'gpt-6-luna', effort: 'low', threadId: null });
     assert.equal(routed.quotaPressure, 'low');
     assert.match(routed.quotaAdvisory, /gpt-6-luna/);
+    const metric = bridge.stateStore.readMetrics().find((row) => row.jobId === routed.jobId);
+    assert.equal(metric.family, 'codex');
+    assert.equal(metric.requestedModel, 'gpt-6.2-sol');
+    assert.equal(metric.resolvedModel, 'gpt-6-luna');
+    assert.equal(metric.requestedEffort, 'auto');
+    assert.equal(metric.fallbackApplied, true);
+    assert.match(metric.fallbackReason, /Low Codex quota.*model gpt-6\.2-sol → gpt-6-luna.*effort medium → low/);
+    assert.match(fs.readFileSync(routed.reportPath, 'utf8'), /- \*\*Quota Fallback\*\*: Low Codex quota/);
+    const recent = (await call('app_get_state')).recentRuns.find((row) => row.jobId === routed.jobId);
+    assert.equal(recent.family, 'codex');
+    assert.equal(recent.model, 'gpt-6-luna');
+    assert.equal(recent.effort, 'low');
+    assert.equal(recent.requestedModel, metric.requestedModel);
+    assert.equal(recent.resolvedModel, metric.resolvedModel);
+    assert.equal(recent.fallbackApplied, true);
+    assert.equal(recent.fallbackReason, metric.fallbackReason);
 
-    await dispatch({ model: 'gpt-6.2-sol' });
+    const effortOnly = await dispatch({ model: 'gpt-6.2-sol' });
     assert.equal(calls.at(-1).model, 'gpt-6.2-sol');
+    assert.match(bridge.stateStore.readMetrics().find((row) => row.jobId === effortOnly.jobId).fallbackReason,
+      /^Low Codex quota: effort medium → low$/);
+
+    const explicit = await dispatch({ model: 'gpt-6.2-sol', effort: 'xhigh' });
+    const explicitMetric = bridge.stateStore.readMetrics().find((row) => row.jobId === explicit.jobId);
+    assert.equal(explicitMetric.fallbackApplied, false);
+    assert.equal(explicitMetric.fallbackReason, null);
+    assert.doesNotMatch(fs.readFileSync(explicit.reportPath, 'utf8'), /Quota Fallback/);
 
     await call('app_set_preferences', { quotaPolicy: { codexFallbackEffort: 'medium' } });
     usedQuota = 85;
@@ -581,6 +631,115 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.equal(critical.quotaPressure, 'critical');
     assert.equal(calls.at(-1).model, 'gpt-6.2-sol');
     assert.equal(calls.at(-1).effort, 'medium');
+  });
+
+  it('unifies Superagent, active workers, and recent runs while generating native AGY reports', async () => {
+    const store = bridge.stateStore;
+    const conversationId = 'conv-unified-monitor';
+    const parentPath = path.join(tmpDir, 'parent-monitor.jsonl');
+    const childPath = path.join(tmpDir, 'child-monitor.jsonl');
+    const now = Date.now();
+    fs.writeFileSync(parentPath, '{"model":"gemini-4-carbon-high"}\n');
+    store.setSession('disabled-monitor', { enabled: false, superagentModel: 'gemini-4-krypton-high' });
+    store.setSession(conversationId, {
+      enabled: true, modelName: 'Auto', superagentModel: 'gemini-4-neon-high', transcriptPath: parentPath, clientSurface: 'ide',
+    });
+    const liveRecord = upsertAgySubagent(dataDir, conversationId, {
+      childConversationId: 'child-monitor-live', logPath: childPath,
+      role: '[Flash] Audit setup', cleanRole: 'Audit setup', typeName: 'reviewer',
+      requestedModel: 'flash', objective: 'Check local setup', status: 'running', startedAtMs: now - 1000,
+    });
+    const planner = {
+      type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-tiered-high',
+      thinking: 'Checking configuration defaults', input_tokens: 100, cache_read_tokens: 50, output_tokens: 8,
+      tool_calls: [{ name: 'view_file', args: { Path: 'settings.json' } }], status: 'RUNNING',
+    };
+    fs.writeFileSync(childPath, `${JSON.stringify(planner)}\n`);
+    store.upsertActiveJob({
+      jobId: 'codex-monitor-active', conversationId, scopeKey: 'Fix quota fallback',
+      startedAt: new Date(now - 5000).toISOString(), status: 'running',
+      family: 'codex', model: 'gpt-6-luna', requestedModel: 'gpt-6.2-sol', resolvedModel: 'gpt-6-luna',
+      effort: 'low', fallbackApplied: true, fallbackReason: 'Low Codex quota',
+    });
+    store.upsertActiveJob({
+      jobId: 'codex-monitor-uncollected', conversationId, status: 'succeeded', collected: false,
+      startedAt: new Date(now).toISOString(),
+    });
+    for (let i = 0; i < 8; i += 1) {
+      store.appendMetric({ jobId: `codex-history-${i}`, conversationId, status: 'succeeded', model: 'gpt-6.2-sol' });
+    }
+
+    const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).structuredContent;
+    try {
+      const state = await call('app_get_state');
+      assert.deepEqual(state.superagent, {
+        conversationId, modelId: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon', shortName: 'Carbon', clientSurface: 'ide',
+      });
+      const relevant = state.activeJobs.filter((job) => job.jobId === liveRecord.jobId || job.jobId.startsWith('codex-monitor'));
+      assert.deepEqual(relevant.map((job) => [job.family, job.jobId]), [
+        ['agy', liveRecord.jobId], ['codex', 'codex-monitor-active'], ['codex', 'codex-monitor-uncollected'],
+      ]);
+      const [agy, codex] = relevant;
+      assert.equal(agy.mode, 'subagent');
+      assert.equal(agy.scopeKey, 'Audit setup');
+      assert.equal(agy.model, 'gemini-4-hydrogen-tiered-high');
+      assert.equal(agy.requestedModel, 'flash');
+      assert.equal(agy.resolvedModel, agy.model);
+      assert.equal(agy.effort, null);
+      assert.equal(agy.fallbackApplied, false);
+      assert.equal(agy.fallbackReason, null);
+      assert.equal(agy.logUri, pathToFileURL(childPath).href);
+      assert.equal(agy.diffUri, null);
+      assert.equal(agy.reportUri, null);
+      assert.deepEqual(agy.reasoningLines, ['Checking configuration defaults']);
+      assert.deepEqual(agy.timeline, ['view_file settings.json']);
+      assert.deepEqual(agy.liveUsage, { inputTokens: 100, cachedInputTokens: 50, outputTokens: 8 });
+      assert.equal(codex.model, 'gpt-6-luna');
+      assert.equal(codex.resolvedModel, 'gpt-6-luna');
+      assert.equal(codex.requestedModel, 'gpt-6.2-sol');
+      assert.equal(codex.fallbackApplied, true);
+      assert.equal(codex.fallbackReason, 'Low Codex quota');
+
+      const status = await call('codex_manage', { action: 'status' });
+      assert.deepEqual(status.superagent, state.superagent);
+      assert.ok(status.activeJobs.some((job) => job.jobId === liveRecord.jobId && job.family === 'agy'));
+      assert.ok(status.activeJobs.some((job) => job.jobId === codex.jobId && job.family === 'codex'
+        && job.model === 'gpt-6-luna' && job.effort === 'low' && job.fallbackApplied));
+
+      fs.appendFileSync(childPath, `${JSON.stringify({
+        type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Configuration checked.', created_at: new Date().toISOString(),
+      })}\n`);
+      const completed = await call('app_get_state');
+      assert.ok(!completed.activeJobs.some((job) => job.jobId === liveRecord.jobId));
+      assert.equal(completed.recentRuns.length, 8);
+      const [agyRun, legacyRun] = completed.recentRuns;
+      assert.equal(agyRun.family, 'agy');
+      assert.equal(agyRun.jobId, liveRecord.jobId);
+      assert.equal(agyRun.status, 'succeeded');
+      assert.equal(agyRun.model, 'gemini-4-hydrogen-tiered-high');
+      assert.equal(agyRun.requestedModel, 'flash');
+      assert.equal(agyRun.resolvedModel, agyRun.model);
+      assert.equal(agyRun.effort, null);
+      assert.equal(agyRun.hitRate, 0.5);
+      assert.equal(agyRun.fallbackApplied, false);
+      assert.equal(agyRun.logUri, agy.logUri);
+      assert.equal(legacyRun.family, 'codex');
+      assert.equal(legacyRun.jobId, 'codex-history-7');
+      assert.equal(legacyRun.requestedModel, null);
+      assert.equal(legacyRun.resolvedModel, null);
+      assert.equal(legacyRun.fallbackApplied, false);
+      assert.equal(completed.recentRuns.at(-1).jobId, 'codex-history-1');
+      assert.match(agyRun.reportUri, /\.md$/);
+      const report = fs.readFileSync(fileURLToPath(agyRun.reportUri), 'utf8');
+      assert.match(report, /AGY Subagent Run: Audit setup/);
+      assert.match(report, /flash · Hydrogen/);
+      assert.match(report, /Configuration checked\./);
+      await call('app_get_state');
+      assert.equal(store.readMetrics().filter((row) => row.jobId === liveRecord.jobId).length, 1);
+    } finally {
+      store.removeActiveJob(conversationId, 'codex-monitor-active');
+      store.removeActiveJob(conversationId, 'codex-monitor-uncollected');
+    }
   });
 
   it('isolates Codex threads per conversationId while reusing threads within the same conversation', async () => {
