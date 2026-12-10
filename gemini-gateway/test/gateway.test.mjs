@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,9 +12,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createApp } from '../server.mjs';
-import { createStore, readProjectFiles } from '../store.mjs';
-import { createTasks } from '../tasks.mjs';
-import { runCodexReview, WorkerError } from '../workers.mjs';
+import { createStore, readProjectFiles, validateVerifyCommand } from '../store.mjs';
+import { createTasks, selectAutoWorker } from '../tasks.mjs';
+import { createWorkers, runCodexReview, WorkerError } from '../workers.mjs';
 import { bridgeEntry } from '../paths.mjs';
 import { acquireLock, startCloudflared } from '../cli.mjs';
 import { createOAuth } from '../oauth.mjs';
@@ -38,12 +38,12 @@ function fixture(t) {
   const calls = [];
   const workers = {
     async codex(task, files) {
-      calls.push([task.worker, files.map(({ name }) => name)]);
+      calls.push([task.selectedWorker, files.map(({ name }) => name)]);
       if (task.objective === 'limit') throw new WorkerError('rate_limited', '2027-01-01T00:00:00.000Z');
       return `Review complete.\n${files[0].text}\nfile:///a/private/path`;
     },
     async agy(task, files) {
-      calls.push([task.worker, files.map(({ name }) => name)]);
+      calls.push([task.selectedWorker, files.map(({ name }) => name)]);
       return 'AGY review complete.';
     },
     async agyQuota() { return { weeklyRemainingPct: 21, fiveHourRemainingPct: 60 }; },
@@ -186,17 +186,26 @@ test('requires OAuth with PKCE and exposes only gateway tools over HTTP', async 
   t.after(() => client.close());
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), [
-    'gateway_ping', 'gateway_task_status', 'project_context', 'quota_status', 'submit_task', 'task_status',
+    'gateway_ping', 'gateway_task_status', 'project_context', 'project_tree', 'quota_status', 'submit_task', 'task_status',
   ]);
   assert.equal((await client.callTool({ name: 'gateway_ping' })).structuredContent.message, 'Gemini Gateway is connected.');
   const context = await client.callTool({ name: 'project_context', arguments: { projectId: 'test' } });
-  assert.deepEqual(context.structuredContent.projects, [{ projectId: 'test', targetFiles: ['source.txt'] }]);
+  assert.deepEqual(context.structuredContent.projects, [{ projectId: 'test', scopeMode: 'files', targetFiles: ['source.txt'] }]);
+  const tree = await client.callTool({ name: 'project_tree', arguments: { projectId: 'test', prefix: 'source', limit: 1 } });
+  assert.deepEqual(tree.structuredContent.files.map(({ path: name }) => name), ['source.txt']);
+  assert.equal(tools.find(({ name }) => name === 'project_tree').annotations.readOnlyHint, true);
+  const rejectedWrite = await client.callTool({ name: 'submit_task', arguments: {
+    ...input, mode: 'write', targetFiles: ['new.txt'], verifyCommand: 'node --test; npm test',
+  } });
+  assert.equal(rejectedWrite.isError, true);
   const queued = await client.callTool({ name: 'submit_task', arguments: input });
   await tasks.drained();
   const status = await client.callTool({
     name: 'gateway_task_status', arguments: { projectId: 'test', taskId: queued.structuredContent.taskId },
   });
   assert.equal(status.structuredContent.status, 'completed');
+  assert.equal(status.structuredContent.mode, 'read');
+  assert.equal(status.structuredContent.selectedWorker, 'codex');
   const refresh = await token({ grant_type: 'refresh_token', refresh_token, resource });
   assert.equal(refresh.status, 200);
   const rotated = await refresh.json();
@@ -312,6 +321,235 @@ test('normalizes Windows paths, previews tracked globs, and rejects oversize sub
   const removed = JSON.parse(cli(dataDir, 'project', 'remove', 'test', 'bridge/**/*.mjs'));
   assert.deepEqual(removed.files, ['source.txt']);
   assert.throws(() => store.registerProject('test', repo, ['../*.txt']), /project-relative/);
+});
+
+test('repo-wide project trees are dynamic, filter secrets, and stat files without reading contents', (t) => {
+  const { repo, dataDir, store } = fixture(t);
+  const registration = JSON.parse(cli(dataDir, 'project', 'repo', repo));
+  assert.equal(registration.mode, 'repo');
+  assert.deepEqual(registration.files, []);
+  fs.mkdirSync(path.join(repo, 'src'));
+  const tracked = ['src/a.mjs', 'src/b.mjs', 'src/client.pem', 'src/private.KEY', 'backup.p12', 'site.pfx',
+    'id_rsa.pub', 'id_ed25519-work', '.npmrc', 'src/credentials.json', 'src/secrets-local.txt'];
+  for (const name of [...tracked, 'src/untracked.mjs']) fs.writeFileSync(path.join(repo, name), 'private data');
+  const git = (...args) => execFileSync('git', args, { cwd: repo });
+  git('add', '--', ...tracked);
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    assert.ok(!String(file).startsWith(repo), 'project_tree must not open a source file');
+    return open(file, ...args);
+  });
+  assert.deepEqual(store.getProjectTree('repo', { prefix: 'src\\', limit: 1 }), {
+    projectId: 'repo', scopeMode: 'repo', files: [{ path: 'src/a.mjs', bytes: 12 }], truncated: true,
+  });
+  assert.deepEqual(store.getProjectTree('repo').files.map(({ path: name }) => name), ['source.txt', 'src/a.mjs', 'src/b.mjs']);
+  assert.deepEqual(store.getProjectTree('test').files.map(({ path: name }) => name), ['source.txt']);
+  assert.throws(() => store.getProjectTree('repo', { prefix: '../outside' }), /project-relative/);
+  t.mock.restoreAll();
+  assert.equal(readProjectFiles(store.getProject('repo'), ['src/a.mjs'])[0].text, 'private data');
+  assert.throws(() => readProjectFiles(store.getProject('repo'), ['src/untracked.mjs']), /registered scope/);
+  assert.throws(() => readProjectFiles(store.getProject('repo'), ['src/client.pem']), /project-relative/);
+});
+
+test('auto routing compares the weaker window of each pool and falls back to Codex on ties or unknowns', () => {
+  const quota = (fiveHourRemainingPct, weeklyRemainingPct) => ({ fiveHourRemainingPct, weeklyRemainingPct });
+  const choose = (agyQuota, codexQuota, status = 'closed') => selectAutoWorker({
+    agyQuota, codexQuota, codexCircuit: { status }, threshold: 25,
+  });
+  assert.equal(choose(quota(80, 65), quota(90, 40)), 'agy');
+  assert.equal(choose(quota(80, 35), quota(90, 40)), 'codex');
+  assert.equal(choose(quota(80, 40), quota(40, 90)), 'codex');
+  assert.equal(choose(quota(80, 90), quota(50)), 'codex');
+  assert.equal(choose(quota(80, 90), quota(50), 'cooldown'), 'agy');
+  assert.equal(choose(quota(80, 25), quota(20, 10), 'cooldown'), 'codex');
+  assert.equal(choose(quota(80, NaN), quota(20, 10), 'cooldown'), 'codex');
+  assert.equal(choose(quota(Infinity, 80), quota(20, 10)), 'codex');
+});
+
+test('an auto-selected AGY worker still requires approval if quota falls before dispatch', async (t) => {
+  const { store, workers, calls } = fixture(t);
+  let probes = 0;
+  workers.agyQuota = async () => ({ fiveHourRemainingPct: ++probes === 1 ? 85 : 24, weeklyRemainingPct: 80 });
+  workers.codexQuota = async () => ({ quota: { fiveHourRemainingPct: 45, weeklyRemainingPct: 50 } });
+  const tasks = createTasks({ store, workers, account: 'default' });
+  const { taskId } = tasks.submit(input);
+  await tasks.drained();
+  assert.equal(tasks.status('test', taskId).selectedWorker, 'agy');
+  assert.equal(tasks.status('test', taskId).status, 'awaiting_approval');
+  assert.deepEqual(calls, []);
+  store.approve(taskId, 'default');
+  tasks.processApprovals();
+  await tasks.drained();
+  assert.equal(tasks.status('test', taskId).status, 'completed');
+  assert.deepEqual(calls, [['agy', ['source.txt']]]);
+});
+
+test('write tasks verify offline, resume across workers, and support local review, merge, conflicts and discard', async (t) => {
+  const { repo, dataDir, store } = fixture(t);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  git('config', '--local', 'core.autocrlf', 'false');
+  fs.writeFileSync(path.join(repo, 'large.txt'), 'x'.repeat(70_000) + '\n');
+  fs.writeFileSync(path.join(repo, 'conflict.txt'), 'original\n');
+  fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ scripts: { test: 'node --test verify.test.mjs' } }));
+  fs.writeFileSync(path.join(repo, 'verify.test.mjs'), `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import test from 'node:test';
+    test('offline worktree', () => {
+      assert.equal(process.env.GATEWAY_VERIFY_SECRET, undefined);
+      assert.equal(process.env.HTTPS_PROXY, undefined);
+      assert.equal(process.env.npm_config_offline, 'true');
+      assert.ok(fs.existsSync('.git'));
+      assert.notEqual(fs.readFileSync('conflict.txt', 'utf8').trim(), 'worker conflict');
+    });
+  `);
+  git('add', '--', 'large.txt', 'conflict.txt', 'package.json', 'verify.test.mjs');
+  const baseline = git('-c', 'user.name=Gateway Test', '-c', 'user.email=test@local',
+    'commit-tree', git('write-tree'), '-m', 'Test baseline');
+  git('update-ref', 'HEAD', baseline);
+  store.registerProject('test', repo, []);
+  const initialSecret = process.env.GATEWAY_VERIFY_SECRET;
+  process.env.GATEWAY_VERIFY_SECRET = 'local credential';
+  t.after(() => {
+    if (initialSecret === undefined) delete process.env.GATEWAY_VERIFY_SECRET;
+    else process.env.GATEWAY_VERIFY_SECRET = initialSecret;
+  });
+
+  let codexPath;
+  let calls = 0;
+  const agyPaths = [];
+  const workers = createWorkers({
+    dataDir,
+    async codexWriteCall(tool, args) {
+      calls += 1;
+      if (tool === 'codex_collect') {
+        assert.equal(args.jobId, 'job-write');
+        return { status: 'succeeded', summary: `Edited ${codexPath} and /opt/private/fixture.` };
+      }
+      assert.equal(tool, 'codex_dispatch');
+      assert.equal(args.isolated, false);
+      assert.equal(args.sandbox, 'workspace-write');
+      assert.equal(args.verifyCommand, undefined);
+      assert.deepEqual(args.targetFiles, ['large.txt', 'new file.txt']);
+      codexPath = args.cwd;
+      assert.notEqual(codexPath, repo);
+      fs.appendFileSync(path.join(codexPath, 'large.txt'), 'codex\n');
+      fs.writeFileSync(path.join(codexPath, 'new file.txt'), 'created\n');
+      return { status: 'running', jobId: 'job-write' };
+    },
+    agyWorker: {
+      async readQuota() { return { gemini: { fiveHourRemainingPct: 80, weeklyRemainingPct: 78 } }; },
+      async write({ objective, cwd, targetFiles }) {
+        agyPaths.push(cwd);
+        if (objective === 'Resume edits') {
+          assert.equal(cwd, codexPath);
+          const pending = JSON.parse(cli(dataDir, 'worktrees'));
+          assert.equal(pending.length, 0, 'an active continuation must hold the worktree out of local review');
+          assert.deepEqual(targetFiles, ['new file.txt']);
+          const file = path.join(cwd, targetFiles[0]);
+          assert.equal(fs.readFileSync(file, 'utf8'), 'created\n');
+          fs.appendFileSync(file, 'agy\n');
+        } else if (objective === 'Out of scope') {
+          fs.writeFileSync(path.join(cwd, 'unexpected.txt'), 'outside target list\n');
+        } else {
+          fs.writeFileSync(path.join(cwd, 'conflict.txt'), 'worker conflict\n');
+        }
+        return `Edited in ${cwd}.`;
+      },
+    },
+  });
+  t.after(() => workers.close());
+  workers.codexQuota = async () => ({ quota: { fiveHourRemainingPct: 93, weeklyRemainingPct: 92 } });
+  const tasks = createTasks({ store, workers, account: 'default' });
+  const write = { ...input, mode: 'write', targetFiles: ['large.txt', 'new file.txt'], verifyCommand: 'node --test verify.test.mjs' };
+  for (const verifyCommand of ['', 'node --testing', 'node --test verify.test.mjs && npm test', 'node --test\n',
+    'node --test --import=data:code', 'node --test ../outside.mjs', 'npm run test-malicious']) {
+    assert.throws(() => tasks.submit({ ...write, verifyCommand }), /verification|allowlist/i);
+  }
+  assert.throws(() => tasks.submit({ ...write, targetFiles: ['new.key'] }), /registered scope/);
+  assert.throws(() => tasks.submit({ ...input, verifyCommand: 'npm test' }), /write mode/);
+  assert.equal(calls, 0);
+  assert.equal(store.listPendingWorktrees().length, 0);
+  const first = tasks.submit(write);
+  await tasks.drained();
+  const firstStatus = tasks.status('test', first.taskId);
+  assert.equal(firstStatus.status, 'completed', JSON.stringify(firstStatus));
+  assert.equal(firstStatus.selectedWorker, 'codex');
+  assert.deepEqual(firstStatus.filesChanged, ['large.txt', 'new file.txt']);
+  assert.equal(firstStatus.insertions, 2);
+  assert.equal(firstStatus.deletions, 0);
+  assert.equal(firstStatus.verifyPassed, true);
+  assert.match(firstStatus.diffStat, /large.txt/);
+  assert.equal(firstStatus.worktreeStatus, 'pending_review');
+  assert.equal(store.getTask(first.taskId).workerJobId, 'job-write');
+  assert.equal(calls, 2);
+  assert.ok(!JSON.stringify(firstStatus).includes('worktreePath'));
+  assert.ok(!JSON.stringify(firstStatus).includes('/opt/private'));
+  assert.ok(!JSON.stringify(firstStatus).includes(JSON.stringify(codexPath).slice(1, -1)));
+  assert.equal(fs.existsSync(path.join(repo, 'new file.txt')), false);
+  assert.ok(!fs.readFileSync(path.join(repo, 'large.txt'), 'utf8').includes('codex'));
+  assert.throws(() => tasks.submit({ ...write, mode: 'read' }), /different task/);
+
+  const configured = JSON.parse(cli(dataDir, 'project', 'allow-cmd', 'test', 'npm test', 'node --test verify.test.mjs'));
+  assert.deepEqual(configured.allowedVerifyCommands, ['npm test', 'node --test verify.test.mjs']);
+  assert.throws(() => validateVerifyCommand(store.getProject('test'), 'node --test another.mjs'), /allowlist/);
+  assert.throws(() => tasks.submit({ ...write, resumeTaskId: first.taskId, projectId: 'other' }), /Unknown project/);
+  assert.throws(() => tasks.submit({ ...write, resumeTaskId: 'T-0000000000000000', requestId: 'unknown-parent' }), /pending-review/);
+  const resumed = tasks.submit({ ...write, requestId: 'resume', objective: 'Resume edits', worker: 'agy',
+    resumeTaskId: first.taskId, targetFiles: ['new file.txt'], verifyCommand: 'npm test' });
+  await tasks.drained();
+  const resumedStatus = tasks.status('test', resumed.taskId);
+  assert.equal(resumedStatus.status, 'completed', JSON.stringify(resumedStatus));
+  assert.equal(resumedStatus.verifyPassed, true, JSON.stringify(resumedStatus));
+  assert.equal(resumedStatus.selectedWorker, 'agy');
+  assert.equal(resumedStatus.resumedFromTaskId, first.taskId);
+  assert.equal(resumedStatus.insertions, 3);
+  assert.deepEqual(store.getTask(resumed.taskId).history.map(({ worker }) => worker), ['codex', 'agy']);
+  assert.deepEqual(store.listPendingWorktrees().map(({ id }) => id), [resumed.taskId]);
+  assert.deepEqual(agyPaths, [codexPath]);
+  assert.throws(() => tasks.submit({ ...write, requestId: 'stale', resumeTaskId: first.taskId }), /pending-review/);
+
+  const conflict = tasks.submit({ ...write, requestId: 'conflict', worker: 'agy', objective: 'Change conflict',
+    targetFiles: ['conflict.txt'] });
+  const rejected = tasks.submit({ ...write, requestId: 'unexpected', worker: 'agy', objective: 'Out of scope',
+    targetFiles: ['conflict.txt'] });
+  await tasks.drained();
+  const failure = tasks.status('test', conflict.taskId);
+  assert.equal(failure.status, 'completed');
+  assert.equal(failure.verifyPassed, false);
+  assert.match(failure.verifyOutputSummary, /exit code/);
+  assert.equal(tasks.status('test', rejected.taskId).errorCode, 'out_of_scope_changes');
+  const blockedMerge = spawnSync(process.execPath, [cliPath, '--data-dir', dataDir, 'merge', rejected.taskId], { encoding: 'utf8' });
+  assert.equal(blockedMerge.status, 1);
+  assert.match(blockedMerge.stderr, /blocked from merge/);
+  assert.equal(JSON.parse(cli(dataDir, 'discard', rejected.taskId)).worktreeStatus, 'discarded');
+
+  const listed = JSON.parse(cli(dataDir, 'worktrees'));
+  assert.equal(listed.length, 2);
+  assert.deepEqual(listed.find(({ taskId }) => taskId === resumed.taskId), {
+    taskId: resumed.taskId, projectId: 'test', filesChanged: ['large.txt', 'new file.txt'],
+    insertions: 3, deletions: 0, verifyPassed: true,
+  });
+  const diff = cli(dataDir, 'diff', resumed.taskId);
+  assert.match(diff, /Verification: passed/);
+  assert.match(diff, /^\+agy$/m);
+  assert.match(diff, /^\+codex$/m);
+  assert.equal(JSON.parse(cli(dataDir, 'merge', resumed.taskId)).worktreeStatus, 'merged');
+  assert.equal(fs.readFileSync(path.join(repo, 'new file.txt'), 'utf8'), 'created\nagy\n');
+  assert.equal(fs.existsSync(codexPath), false);
+  assert.equal(tasks.status('test', resumed.taskId).worktreeStatus, 'merged');
+
+  fs.writeFileSync(path.join(repo, 'conflict.txt'), 'local conflict\n');
+  const merge = spawnSync(process.execPath, [cliPath, '--data-dir', dataDir, 'merge', conflict.taskId], { encoding: 'utf8' });
+  assert.equal(merge.status, 1);
+  assert.match(merge.stderr, /worktree was preserved/i);
+  assert.equal(fs.readFileSync(path.join(repo, 'conflict.txt'), 'utf8'), 'local conflict\n');
+  const conflictPath = store.getTask(conflict.taskId).worktreePath;
+  assert.equal(fs.existsSync(conflictPath), true);
+  assert.equal(JSON.parse(cli(dataDir, 'discard', conflict.taskId)).worktreeStatus, 'discarded');
+  assert.equal(fs.existsSync(conflictPath), false);
+  assert.equal(tasks.status('test', conflict.taskId).worktreeStatus, 'discarded');
+  assert.deepEqual(JSON.parse(cli(dataDir, 'worktrees')), []);
 });
 
 test('checks the identity of the opened file and rejects an ancestor junction', (t) => {

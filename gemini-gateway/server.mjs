@@ -30,18 +30,27 @@ export function makeMcpServer(tasks) {
   }, () => result({ message: 'Gemini Gateway is connected.' }));
   if (!tasks) return server;
   server.registerTool('project_context', {
-    description: 'List locally registered project IDs and allowed relative file paths. Use these values to submit a review.',
+    description: 'List locally registered projects and their scope mode. Use project_tree to discover tracked paths.',
     inputSchema: { projectId: projectId.optional() },
     annotations: readOnly,
   }, (args) => result({ projects: tasks.projects(args?.projectId) }));
+  server.registerTool('project_tree', {
+    description: 'List tracked project-relative paths and byte sizes. Use a prefix to narrow the results.',
+    inputSchema: { projectId, prefix: z.string().max(240).optional(), limit: z.number().int().min(1).max(500).optional() },
+    annotations: readOnly,
+  }, ({ projectId, ...options }) => result(tasks.projectTree(projectId, options)));
   server.registerTool('submit_task', {
-    description: 'Queue a read-only code review for registered files. Supply a unique request ID and reuse it only when retrying the same request.',
+    description: 'Queue a read-only review or isolated worktree edit. Reuse the request ID only to retry the same request.',
     inputSchema: {
       projectId,
       requestId: z.string().regex(/^[\w-]{1,64}$/),
-      worker: z.enum(['codex', 'agy']).optional(),
+      mode: z.enum(['read', 'write']).optional(),
+      worker: z.enum(['auto', 'codex', 'agy']).optional(),
       objective: z.string().trim().min(1).max(2000),
-      targetFiles: z.array(z.string().min(1).max(240)).min(1).max(12),
+      targetFiles: z.array(z.string().min(1).max(240)).min(0).max(24),
+      resumeTaskId: taskId.optional(),
+      verifyCommand: z.string().max(240).refine((command) => !/[\r\n]/.test(command))
+        .pipe(z.string().trim().max(240)).optional(),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, (args) => result(tasks.submit(args)));

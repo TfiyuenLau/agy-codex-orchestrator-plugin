@@ -61,7 +61,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
   });
 
   it('maintains pure JSON-RPC stdout and exposes exact 5 model tools + codex_ui_open + 4 app_* tools', async () => {
-    assert.equal(client.getServerVersion()?.version, '1.3.0');
+    assert.equal(client.getServerVersion()?.version, '1.4.0');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
@@ -194,7 +194,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
       assert.equal(staleMtime.updateAvailable, true);
 
       // 3. Copy mode with version bump -> updateAvailable: true even with future installedAt
-      fs.writeFileSync(path.join(srcDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '1.3.0' }));
+      fs.writeFileSync(path.join(srcDir, 'plugin.json'), JSON.stringify({ name: 'codex-orchestrator', version: '1.4.0' }));
       fs.writeFileSync(
         path.join(copyDir, '.install-meta.json'),
         JSON.stringify({

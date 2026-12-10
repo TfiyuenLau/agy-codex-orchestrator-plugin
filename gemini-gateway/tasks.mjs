@@ -1,24 +1,54 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { normalizeFile, readProjectFiles } from './store.mjs';
-import { WorkerError } from './workers.mjs';
+import { isProjectPath, normalizeFile, projectRoot, projectScopeMode, readProjectFiles,
+  validateVerifyCommand, validateWriteTargets } from './store.mjs';
+import { withWorktreeLock, WorkerError } from './workers.mjs';
 
 function publicTask(task) {
-  const { id, projectId, worker, targetFiles, status, summary, errorCode, resetAt, approvalReason } = task;
-  return { taskId: id, projectId, worker, targetFiles, status, summary, errorCode, resetAt, approvalReason };
+  const { id, projectId, worker, targetFiles, status, summary, errorCode, resetAt, approvalReason,
+    mode = 'read', selectedWorker, filesChanged, insertions, deletions, diffStat, verifyCommand,
+    verifyPassed, verifyOutputSummary, worktreeStatus, resumedFromTaskId } = task;
+  return { taskId: id, projectId, worker, targetFiles, status,
+    summary: summary === undefined ? undefined : sanitizeText(summary), errorCode, resetAt, approvalReason,
+    mode, selectedWorker: selectedWorker ?? (worker === 'auto' ? undefined : worker),
+    filesChanged: filesChanged?.filter(isProjectPath), insertions, deletions,
+    diffStat: diffStat === undefined ? undefined : sanitizeText(diffStat),
+    verifyCommand: verifyCommand === undefined ? undefined : sanitizeText(verifyCommand),
+    verifyPassed, verifyOutputSummary: verifyOutputSummary === undefined ? undefined : sanitizeText(verifyOutputSummary),
+    worktreeStatus, resumedFromTaskId };
 }
 
-function summaryForGemini(summary, files) {
+function sanitizeText(text, localPaths = []) {
+  for (const location of localPaths.filter(Boolean)) {
+    text = text.replaceAll(location, '[path omitted]').replaceAll(normalizeFile(location), '[path omitted]');
+  }
+  return text.replace(/\b(?:https?:\/\/|file:\/\/)[^\s)>`]+/gi, '[link omitted]')
+    .replace(/(?:[A-Z]:[\\/]|\\\\|(?<![\p{L}\p{N}_.@+/-])\/)[^\s)>`]+/giu, '[path omitted]');
+}
+
+function summaryForGemini(summary, files, mode, localPaths) {
   // Worker output is untrusted. Omit fenced code and lines copied from the supplied files.
   const sourceLines = files.flatMap(({ text }) => text.split(/\r?\n/))
     .map((line) => line.trim()).filter((line) => line.length >= 12);
-  return String(summary ?? '').replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, '')
+  const prose = String(summary ?? '').replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, '')
     .split(/\r?\n/).filter((line) => !sourceLines.some((source) => line.includes(source)))
-    .join('\n').replace(/\b(?:https?:\/\/|file:\/\/)[^\s)>`]+/gi, '[link omitted]')
-    .replace(/(?:[A-Z]:[\\/]|\\\\|\/(?:home|Users|var|tmp|etc|mnt)\/)[^\s)>`]+/gi, '[path omitted]')
-    .trim().slice(0, 1600) || 'The read-only review finished. Details are available locally.';
+    .join('\n');
+  return sanitizeText(prose, localPaths).trim().slice(0, 1600) || (mode === 'write'
+    ? 'The write task finished. Review the changes locally.'
+    : 'The read-only review finished. Details are available locally.');
 }
 
-export function createTasks({ store, workers, account }) {
+const hasQuota = (quota) => Number.isFinite(quota?.fiveHourRemainingPct) && Number.isFinite(quota?.weeklyRemainingPct);
+const poolHealth = (quota) => Math.min(quota?.fiveHourRemainingPct ?? -1, quota?.weeklyRemainingPct ?? -1);
+
+export function selectAutoWorker({ agyQuota, codexQuota, codexCircuit, threshold }) {
+  const cooldown = codexCircuit?.status === 'cooldown';
+  const codexHealth = cooldown ? -1 : poolHealth(codexQuota);
+  const agyHealth = poolHealth(agyQuota);
+  const agyEligible = hasQuota(agyQuota) && agyHealth > threshold;
+  return agyEligible && (cooldown || (hasQuota(codexQuota) && agyHealth > codexHealth)) ? 'agy' : 'codex';
+}
+
+export function createTasks({ store, workers, account, dataDir = store.dataDir }) {
   const scheduled = new Set();
   const waiters = new Map();
   const awaitingApproval = new Map(store.listAwaitingApprovals()
@@ -35,9 +65,77 @@ export function createTasks({ store, workers, account }) {
     return task;
   }
 
-  async function execute(task) {
+  function pendingResume(projectId, id) {
+    const previous = store.listPendingWorktrees().find((task) => task.id === id && task.projectId === projectId);
+    if (!previous?.worktreePath || previous.worktreeBlocked) {
+      throw new Error('Select a resumable pending-review worktree from this project.');
+    }
+    return previous;
+  }
+
+  function fail(task, error) {
+    task.status = error?.code === 'rate_limited' ? 'rate_limited' : 'failed';
+    task.errorCode = error instanceof WorkerError ? error.code : 'task_failed';
+    task.resetAt = error instanceof WorkerError ? error.resetAt : null;
+  }
+
+  function retire(previous, task) {
+    if (!previous) return;
+    delete previous.worktreeStatus;
+    previous.supersededByTaskId = task.id;
+    store.putTask(previous);
+  }
+
+  async function executeWrite(task, project, setWorkerJobId, previous) {
+    validateWriteTargets(project, task.targetFiles);
+    if (task.verifyCommand !== undefined) validateVerifyCommand(project, task.verifyCommand);
+    const root = projectRoot(project);
+    const { worktreeId, worktreePath, worktreeBase } = previous ?? {};
+    const worktreeTargetFiles = [...new Set([...(previous?.worktreeTargetFiles ?? []), ...task.targetFiles])];
+    Object.assign(task, { worktreeId, worktreePath, worktreeBase, worktreeTargetFiles });
+    const setWorktree = (worktree) => {
+      Object.assign(task, worktree);
+      store.putTask(task);
+    };
     try {
-      if (task.worker === 'agy') {
+      const { summary, workerError, ...writeResult } = await workers.write({
+        task, project, projectRoot: root, existingWorktreePath: worktreePath,
+        verifyCommand: task.verifyCommand, workerName: task.selectedWorker, setWorkerJobId, setWorktree,
+      });
+      Object.assign(task, writeResult);
+      if (workerError) fail(task, workerError);
+      else task.status = 'completed';
+      task.summary = summaryForGemini(summary, [], 'write', [root, task.worktreePath]);
+    } catch (error) {
+      fail(task, error);
+      if (task.worktreePath) task.worktreeBlocked = true;
+    }
+    // Local review cannot race a worker whose termination was never confirmed.
+    if (task.worktreePath && task.errorCode !== 'worker_termination_unconfirmed') {
+      task.worktreeStatus = 'pending_review';
+    }
+    task.history = [...(previous?.history ?? []), {
+      taskId: task.id, worker: task.selectedWorker, status: task.status, targetFiles: task.targetFiles,
+      verifyCommand: task.verifyCommand, verifyPassed: task.verifyPassed,
+    }];
+    store.putTask(task);
+    retire(previous, task);
+  }
+
+  async function execute(task) {
+    let persisted = false;
+    try {
+      if (!task.selectedWorker) {
+        if (task.worker === 'auto') {
+          const [agyQuota, codex] = await Promise.all([
+            workers.agyQuota().catch(() => null), workers.codexQuota().catch(() => null),
+          ]);
+          task.selectedWorker = selectAutoWorker({
+            agyQuota, codexQuota: codex?.quota, codexCircuit: codex?.circuit, threshold: store.getThreshold(account),
+          });
+        } else task.selectedWorker = task.worker ?? 'codex';
+      }
+      if (task.selectedWorker === 'agy') {
         const quota = await workers.agyQuota().catch(() => null);
         const remaining = quota?.weeklyRemainingPct;
         const shortRemaining = quota?.fiveHourRemainingPct;
@@ -63,23 +161,31 @@ export function createTasks({ store, workers, account }) {
         }
       }
       const project = store.getProject(task.projectId);
-      const files = readProjectFiles(project, task.targetFiles);
+      delete task.approvalReason;
       task.status = 'running';
       store.putTask(task);
-      const result = await workers[task.worker](task, files, {
-        setWorkerJobId(id) {
-          task.workerJobId = id;
-          store.putTask(task);
-        },
-      });
-      task.summary = summaryForGemini(result, files);
+      const setWorkerJobId = (id) => {
+        task.workerJobId = id;
+        store.putTask(task);
+      };
+      if (task.mode === 'write') {
+        if (task.resumedFromTaskId) {
+          const previous = pendingResume(task.projectId, task.resumedFromTaskId);
+          await withWorktreeLock(dataDir, previous.worktreeId, () => executeWrite(
+            task, project, setWorkerJobId, pendingResume(task.projectId, task.resumedFromTaskId),
+          ));
+        } else await executeWrite(task, project, setWorkerJobId);
+        persisted = true;
+        return;
+      }
+      const files = readProjectFiles(project, task.targetFiles);
+      const result = await workers[task.selectedWorker](task, files, { setWorkerJobId });
+      task.summary = summaryForGemini(result, files, 'read', [project.root]);
       task.status = 'completed';
     } catch (error) {
-      task.status = error.code === 'rate_limited' ? 'rate_limited' : 'failed';
-      task.errorCode = error instanceof WorkerError ? error.code : 'task_failed';
-      task.resetAt = error instanceof WorkerError ? error.resetAt : null;
+      fail(task, error);
     } finally {
-      store.putTask(task);
+      if (!persisted) store.putTask(task);
       for (const done of waiters.get(task.id) ?? []) done();
     }
   }
@@ -96,20 +202,38 @@ export function createTasks({ store, workers, account }) {
   }
 
   return {
-    submit({ projectId, requestId, worker = 'codex', objective, targetFiles }) {
+    submit({ projectId, requestId, mode = 'read', worker = 'auto', objective, targetFiles, verifyCommand, resumeTaskId }) {
       const id = `T-${createHash('sha256').update(JSON.stringify([projectId, requestId])).digest('hex').slice(0, 16)}`;
-      const files = [...new Set(targetFiles.map(normalizeFile))];
       const existing = load(projectId, id);
+      const submittedFiles = [...new Set(targetFiles.map(normalizeFile))];
+      const contract = (task) => [task.mode ?? 'read', task.worker, task.objective,
+        task.submittedFiles ?? task.targetFiles, task.verifyCommand, task.resumedFromTaskId];
+      const task = { id, projectId, account, mode, worker, objective, submittedFiles,
+        resumedFromTaskId: resumeTaskId, verifyCommand, history: [] };
       if (existing) {
-        if (JSON.stringify([existing.worker, existing.objective, existing.targetFiles]) !== JSON.stringify([worker, objective, files])) {
+        if (!existing.mode && existing.worker === 'codex' && worker === 'auto') task.worker = 'codex';
+        if (JSON.stringify(contract(existing)) !== JSON.stringify(contract(task))) {
           throw new Error('The request ID was already used for a different task.');
         }
         return this.status(projectId, id);
       }
       const project = store.getProject(projectId);
-      if (!project || files.some((name) => !project.files.includes(name))) throw new Error('Select files registered for this project.');
-      readProjectFiles(project, files);
-      const task = { id, projectId, account, worker, objective, targetFiles: files };
+      if (!project) throw new Error('Unknown project.');
+      if (mode === 'write') {
+        const previous = resumeTaskId ? pendingResume(projectId, resumeTaskId) : null;
+        task.targetFiles = submittedFiles.length ? submittedFiles : previous?.targetFiles ?? [];
+        if (!task.targetFiles.length || targetFiles.length > 24 || !objective?.trim()) {
+          throw new Error('Write tasks require an objective and 1 to 24 target files.');
+        }
+        validateWriteTargets(project, task.targetFiles);
+        if (verifyCommand !== undefined) validateVerifyCommand(project, verifyCommand);
+      } else {
+        if (resumeTaskId !== undefined || verifyCommand !== undefined) throw new Error('Resume and verification require write mode.');
+        if (!submittedFiles.length || targetFiles.length > 12) throw new Error('Read tasks require 1 to 12 tracked files.');
+        task.targetFiles = submittedFiles;
+        readProjectFiles(project, task.targetFiles);
+      }
+      if (worker !== 'auto') task.selectedWorker = worker;
       schedule(task);
       return publicTask(task);
     },
@@ -143,15 +267,18 @@ export function createTasks({ store, workers, account }) {
     },
     projects(projectId) {
       const projects = projectId ? [store.getProject(projectId)].filter(Boolean) : store.listProjects();
-      return projects.map(({ id, files }) => ({ projectId: id, targetFiles: files }));
+      return projects.map((project) => ({
+        projectId: project.id, scopeMode: projectScopeMode(project), targetFiles: project.files,
+      }));
     },
+    projectTree: (projectId, options) => store.getProjectTree(projectId, options),
     async quota() {
       const [agy, codex] = await Promise.all([
         workers.agyQuota().catch(() => null),
         workers.codexQuota().catch(() => null),
       ]);
       return {
-        agy: { ...agy, weeklyApprovalThreshold: store.getThreshold(account), known: Number.isFinite(agy?.fiveHourRemainingPct) && Number.isFinite(agy?.weeklyRemainingPct) },
+        agy: { ...agy, weeklyApprovalThreshold: store.getThreshold(account), known: hasQuota(agy) },
         codex: {
           fiveHourRemainingPct: codex?.quota?.fiveHourRemainingPct ?? null,
           weeklyRemainingPct: codex?.quota?.weeklyRemainingPct ?? null,

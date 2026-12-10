@@ -113,6 +113,39 @@ function approvalPreview(task) {
     agyAccount: task.account, approvalReason: task.approvalReason ?? 'Local approval requested by a previous gateway version.' };
 }
 
+async function reviewWorktree(command, id, dataDir, store) {
+  const { createGatewayWorktrees, withWorktreeLock } = await import('./workers.mjs');
+  const pending = () => store.listPendingWorktrees().find((task) => task.id === id);
+  const initial = pending();
+  if (!initial?.worktreeId) throw new Error('No pending-review worktree for this task.');
+  return withWorktreeLock(dataDir, initial.worktreeId, async () => {
+    const task = pending();
+    if (!task) throw new Error('No pending-review worktree for this task.');
+    const project = store.getProject(task.projectId);
+    const worktrees = createGatewayWorktrees(dataDir);
+    if (command === 'diff') {
+      const { diffStat, fullDiff } = await worktrees.diffWorktree(project, task);
+      const status = task.verifyPassed === undefined ? 'not run' : task.verifyPassed ? 'passed' : 'failed';
+      const label = task.verifyCommand ? ` (${task.verifyCommand})` : '';
+      const notes = [task.verifyOutputSummary, task.worktreeBlocked ? 'This worktree is blocked from merge.' : null];
+      process.stdout.write([`Verification: ${status}${label}`, ...notes, diffStat, fullDiff].filter(Boolean).join('\n') + '\n');
+      return;
+    }
+    if (command === 'merge') {
+      if (task.worktreeBlocked) throw new Error('This worktree is blocked from merge. Inspect it locally or discard it.');
+      const result = await worktrees.mergeWorktree(project, task);
+      if (!result.merged) throw new Error(`Merge failed. The worktree was preserved. ${result.error ?? ''}`.trim());
+      task.worktreeStatus = 'merged';
+    } else {
+      const result = await worktrees.discardWorktree(project, task);
+      if (!result.discarded) throw new Error('The worktree could not be discarded.');
+      task.worktreeStatus = 'discarded';
+    }
+    store.putTask(task);
+    return { taskId: id, worktreeStatus: task.worktreeStatus };
+  });
+}
+
 async function serve({ values, dataDir, account, store }) {
   const port = Number(values.port ?? '8789');
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('Invalid port.');
@@ -203,11 +236,20 @@ async function main() {
   });
   if (values.help || !command) {
     process.stdout.write(`Usage: gemini-gateway <command> [options]
-  project <id> <git-root> <file>...    Register the tracked files available to the workers
-  project add|remove <id> <pattern>... Update tracked file selection\n  project show <id>                   Preview files and total bytes\n  projects                            List registered projects
+  project <id> <git-root> [<pattern>...]  Register a repository or explicit tracked files
+  project add|remove <id> <pattern>...    Update an explicit tracked file selection
+  project allow-cmd <id> <prefix>...      Set allowed verification command prefixes
+  project show <id>                     Show registration and verification settings
+  projects                              List registered projects
   threshold [0-100]                   Read or set the AGY five-hour and weekly threshold
   approve <task-id>                   Approve a pending AGY task on this computer
-  pending                             List tasks awaiting local approval\n  pair                                Rotate the running gateway's pairing code\n  serve [--tunnel cloudflared | --public-url <origin>] [--re-pair]
+  pending                             List tasks awaiting local approval
+  worktrees                           List worktrees pending review
+  diff <task-id>                      Show verification status and the local patch
+  merge <task-id>                     Apply the reviewed patch to the repository
+  discard <task-id>                   Remove the worktree and its changes
+  pair                                Rotate the running gateway's pairing code
+  serve [--tunnel cloudflared | --public-url <origin>] [--re-pair]
 
 Options: --data-dir <path>, --agy-account <name>, --agy-model <slug>,
          --port <number>, --probe-only
@@ -230,11 +272,13 @@ Options: --data-dir <path>, --agy-account <name>, --agy-model <slug>,
     return;
   } else if (command === 'project' && args[0] === 'show' && args.length === 2) {
     result = store.previewProject(store.getProject(args[1]));
+  } else if (command === 'project' && args[0] === 'allow-cmd' && args.length >= 3) {
+    result = { projectId: args[1], allowedVerifyCommands: store.setAllowedVerifyCommands(args[1], args.slice(2)) };
   } else if (command === 'project' && ['add', 'remove'].includes(args[0]) && args.length >= 3 && projectIdPattern.test(args[1])) {
     const project = store.getProject(args[1]);
     if (!project) throw new Error('Unknown project.');
     result = store.registerProject(project.id, project.root, args.slice(2), args[0]);
-  } else if (command === 'project' && args.length >= 3) {
+  } else if (command === 'project' && args.length >= 2 && !['show', 'allow-cmd', 'add', 'remove'].includes(args[0])) {
     result = store.registerProject(args[0], args[1], args.slice(2));
   } else if (command === 'projects' && !args.length) {
     result = store.listProjects();
@@ -243,6 +287,14 @@ Options: --data-dir <path>, --agy-account <name>, --agy-model <slug>,
     result = { account, weeklyApprovalThreshold: store.getThreshold(account) };
   } else if (command === 'pending' && !args.length) {
     result = store.listAwaitingApprovals().filter((task) => task.account === account).map(approvalPreview);
+  } else if (command === 'worktrees' && !args.length) {
+    result = store.listPendingWorktrees().map(({ id, projectId, filesChanged, insertions, deletions, verifyPassed }) => ({
+      taskId: id, projectId, filesChanged: filesChanged ?? [], insertions: insertions ?? 0,
+      deletions: deletions ?? 0, verifyPassed: verifyPassed ?? null,
+    }));
+  } else if (['diff', 'merge', 'discard'].includes(command) && args.length === 1) {
+    result = await reviewWorktree(command, args[0], dataDir, store);
+    if (result === undefined) return;
   } else if (command === 'approve' && args.length === 1) {
     const task = store.getTask(args[0]);
     if (task?.status !== 'awaiting_approval' || task.account !== account) throw new Error('No pending approval for this AGY account.');

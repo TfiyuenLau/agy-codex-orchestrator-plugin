@@ -8,10 +8,10 @@
 
 以 **单模型 Superagent 主控** 统一编排 **AGY 原生子代理（Gemini 模型族）** 与 **Codex 离线子代理（OpenAI Codex CLI）** 的异构单跳协同插件。
 
-[![Version](https://img.shields.io/badge/version-1.3.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.4.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#安装与生命周期管理)
-[![Tests](https://img.shields.io/badge/tests-117%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
+[![Tests](https://img.shields.io/badge/tests-121%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
 
 **简体中文** · [English](README_en.md)
 
@@ -27,6 +27,7 @@
 - [前置条件](#前置条件)
 - [安装与生命周期管理](#安装与生命周期管理)
 - [日常使用指南](#日常使用指南)
+- [Gemini Gateway（远程受控读写闭环）](#gemini-gateway远程受控读写闭环)
 - [架构总览与安全红线](#架构总览与安全红线)
 - [开发、构建与测试验证](#开发构建与测试验证)
 - [仓库结构](#仓库结构)
@@ -139,9 +140,9 @@ agy-orch plugin status
 agy-orch agy-mcp
 ```
 
-`config` 读取 `$PLUGIN_DATA/config.json` 和 Gateway 状态，交互菜单编辑模型、思考档位和额度策略。`--gateway-threshold` 为指定 AGY 账号设置审批阈值（0–100，账号默认为 `default`）。`watch` 在 IDE 任务下方显示 Gateway 项目数、待审批数和任务 ID。两条命令均支持 `--data-dir` 和 `--gateway-data-dir`，Gateway 默认使用 `~/.gemini-codex-gateway`。
+`config` 读取 `$PLUGIN_DATA/config.json` 和 Gateway 状态，交互菜单编辑模型、思考档位和额度策略。`--gateway-threshold` 为指定 AGY 账号设置审批阈值（0–100，账号默认为 `default`）。`watch` 在 IDE 任务下方显示 Gateway 项目数、待审批任务 ID 与待审阅 Worktree 任务 ID（支持 `--json`）。两条命令均支持 `--data-dir` 和 `--gateway-data-dir`，Gateway 默认使用 `~/.gemini-codex-gateway`。
 
-`plugin` 提供安装、更新、卸载、状态和体检。`agy-mcp` 为 Codex CLI 等 MCP 宿主启动 Stdio 服务。拷贝安装可通过源仓库运行 Gateway 命令，也可使用独立发行包。[Gemini Gateway 指南](gemini-gateway/README.md)
+`plugin` 提供安装、更新、卸载、状态和体检。`agy-mcp` 为 Codex CLI 等 MCP 宿主启动 Stdio 服务。`gateway` 管理仓库注册、配对、本地审批以及隔离 Worktree 的 `worktrees` / `diff` / `merge` / `discard` 审阅合入（拷贝安装可通过源仓库或独立发行包运行）。完整参数见 [Gemini Gateway 指南](gemini-gateway/README.md)。
 
 | 命令 | 等价调用 | 功能说明 |
 | :--- | :--- | :--- |
@@ -194,16 +195,38 @@ agy-orch agy-mcp
 
 ---
 
+## Gemini Gateway（远程受控读写闭环）
+
+通过 Streamable HTTP MCP 与 OAuth2 PKCE，可将 **Gemini Apps（定制 Gem）** 安全接入本地 Git 仓库，完成只读侦察、动态双池路由及隔离 `git worktree` 受控改写闭环（完整部署与独立打包见 [Gemini Gateway 指南](gemini-gateway/README.md)，开箱即用的 Gem 系统指令见 [`gemini-gateway/GEM_PROMPT.md`](gemini-gateway/GEM_PROMPT.md)）。
+
+1. **启动网关、配对与全仓库注册**：
+   - 运行 `agy-orch gateway serve --tunnel cloudflared`（或 `--public-url <origin>`）启动本地网关并生成 10 分钟一次性配对码（可用 `agy-orch gateway pair` 轮换）；在 Gemini Apps 连接后调用 `gateway_ping` 校验连通性。
+   - 执行 `agy-orch gateway project <id> <git-root>` 注册**全仓库动态范围**（默认随 Git 索引动态同步；也可传入具体文件/glob，并通过 `project add|remove`、`project show <id>` 与 `projects` 精细管理）。
+   - 远端 Gem 通过 `project_context` 与只读 `project_tree`（默认 200 条、上限 500 条，支持 `prefix` 前缀过滤）浏览项目相对路径与文件字节大小，系统自动过滤 `.env`、`.git`、`.gemini`、`.codex`、`.agents`、`.aws`、`.ssh`、`.npmrc`、`AGENTS.md`、凭据及 `.pem`/`.key`/`.p12`/`.pfx` 等敏感路径。
+2. **动态双池 `worker: "auto"` 路由与本地 AGY 审批**：
+   - `quota_status` 同步查询 Codex（5h/7d 与冷却状态）及 AGY Gemini（5h/7d 与审批阈值）额度窗口。
+   - `submit_task` 默认 `worker: "auto"`（亦可指定 `codex` 或 `agy`）：比较两池 5h 与 7d 中较弱窗口的剩余百分比，自动路由至更健康的执行池；平局或遥测不全时优先 Codex，Codex 冷却时可由健康 AGY 池接管。
+   - 若选中 `agy` 且任一窗口缺失或 `<= 阈值`（默认 `25%`，可通过 `agy-orch gateway threshold` 或 `agy-orch config --gateway-threshold` 调整），任务会停留在 `awaiting_approval`，需本地执行 `agy-orch gateway pending` 与 `agy-orch gateway approve <TASK_ID>` 放行。
+3. **隔离 `git worktree` 受控写闭环、离线验证与跨 Worker 续跑**：
+   - `submit_task` 支持 `mode: "read"`（1–12 个已跟踪 UTF-8 文件，单文件 `<= 32,768` 字节、总计 `<= 64,000` 字节）与 `mode: "write"`（1–24 个项目相对目标路径，支持新建文件，在隔离 `git worktree` 中直接编辑）。
+   - 写任务支持可选 `verifyCommand`，经每项目离线白名单校验后以无 Shell、离线环境变量及 60 秒超时在 Worktree 内执行（默认允许 `npm test`、`npm run test`、`node --test`、`pytest`、`cargo test`、`go test`、`npx tsc --noEmit`、`pnpm test`、`yarn test`；可用 `agy-orch gateway project allow-cmd <id> <prefix>...` 自定义）。
+   - 需要多轮返工时，提交新写任务并传入 `resumeTaskId` 即可在同一 Worktree 上接续（支持在 `codex` 与 `agy` 间切换 Worker；`targetFiles: []` 自动复用上轮目标），并通过 `gateway_task_status`（别名 `task_status`）等待或查询状态。
+4. **本地审阅、合入与实时监看**：
+   - `agy-orch gateway worktrees`（及 `agy-orch watch`）集中展示待审阅 Worktree 任务 ID、变更文件与验证状态。
+   - 本机依次执行 `agy-orch gateway diff <TASK_ID>` 查看验证结果与完整补丁、确认后 `agy-orch gateway merge <TASK_ID>` 合入主仓库（遇冲突自动保留 Worktree 现场），或 `agy-orch gateway discard <TASK_ID>` 丢弃清理。
+
+---
+
 ## 架构总览与安全红线
 
 ```mermaid
 flowchart TB
-    U["用户（单模型对话 /codex · /codex-off · 侧栏 codex-orchestrator）"]
+    U["用户（单模型对话 /codex · /codex-off · 侧栏 codex-orchestrator · Gemini Apps Gem）"]
 
     subgraph CTRL["Antigravity 控制面（Superagent 单模型主控）"]
         M["Superagent 主控\n规划 / 写集互斥拆单 / 额度感知路由 / Diff 终审与合入"]
-        SK["skills/codex & skills/codex-off\n按需加载（平时 0 常驻 rules/AGENTS.md）"]
-        HG["Lifecycle Hooks (hooks.json)\nPreInvocation: /codex 锁、多斜杠串联、Orchestrator/活跃 Swarm 排斥\nPreToolUse: 仅允许已解锁主会话 conversationId 调用 codex_*\nPostToolUse + PostInvocation: 0 Token user_markdown 进度\nStop: 未回收任务 / 待合入 Worktree 防漏提醒"]
+        SK["skills/codex & skills/codex-off & skills/codex-config\n按需加载（平时 0 常驻 rules/AGENTS.md）"]
+        HG["Lifecycle Hooks (hooks.json)\nPreInvocation · PreToolUse · PostToolUse · PostInvocation · Stop"]
         M -.-> SK
         M -.-> HG
     end
@@ -211,6 +234,20 @@ flowchart TB
     subgraph GEM["AGY 原生子代理族（Gemini AI Pro 额度）"]
         G_RES["repo-researcher（只读调研 · Flash）"]
         G_UI["前端 / UI / 通用写子代理（define_subagent · 写集互斥）"]
+    end
+
+    subgraph CORE["共享核心与统一控制层（packages/）"]
+        PC["packages/core\n平台路径 · 原子状态存储 · agy usage 解析"]
+        PW["packages/agy-worker\nAGY 执行器 · Stdio MCP (agy-mcp: agy_quota / agy_review)"]
+        PCLI["packages/cli (agy-orch / codex-orch)\nconfig · watch · gateway · plugin · agy-mcp"]
+        PC --> PW
+        PC --> PCLI
+    end
+
+    subgraph GW["Gemini Gateway（gemini-gateway/）"]
+        GWS["server.mjs & cli.mjs\nOAuth2 PKCE · Streamable HTTP MCP · worktrees/diff/merge/discard"]
+        GWT["tasks.mjs & store.mjs & workers.mjs\nSecret-Safe project_tree · auto 双池路由 · worktree 写闭环与离线 verifyCommand"]
+        GWS --> GWT
     end
 
     subgraph BRIDGE["跨平台零端口 Stdio MCP Proxy（bridge/）"]
@@ -227,8 +264,13 @@ flowchart TB
     UI["原生侧栏 MCP App (aux_pane · ui://codex/console.html)\nCodex + AGY 双额度条 · Policy 抽屉 · Shimmer · .md 报告 · fileView Diff"]
 
     U <--> M
+    U <-->|"HTTPS MCP + OAuth2 PKCE"| GWS
     M <-->|"invoke_subagent / send_message"| GEM
     M <-->|"Stdio MCP (<=45s 等待上限)"| MCP
+    GWT -->|"Codex Stdio MCP"| MCP
+    GWT -->|"Worktree / AGY Driver"| PW
+    GWT -->|"git worktree"| WT
+    MCP --> PC
     U <-->|"0 主控 Token"| UI
     UI <-->|"postMessage -> app_*"| MCP
     UI -.->|"toggle-aux-pane (fileView)"| U
@@ -238,6 +280,7 @@ flowchart TB
 1. **100% 官方链路鉴权**：仅调用官方 `@openai/codex` CLI 与 `codex login`（OAuth2 PKCE / Device Code），**绝不**读取/解析 `auth.json`、**绝不**抓取网页 Cookie、**绝不**走第三方反代；AGY 额度仅通过只读 `agy usage` 命令读取。
 2. **离线沙箱硬约束**：Codex 执行强制 `sandbox: workspace-write` + `network_access: false` + `approval_policy: never`（禁止联网、禁止装包、禁止 `git commit/push`），遇缺依赖或外部服务立即返回单行结构化 `BLOCKER:` 交由主控在用户许可下解决。
 3. **1-Hop 防套娃硬隔离**：`pre-guard.mjs` 仅放行已解锁主控会话的 `conversationId`，所有 AGY 原生子代理在物理层面均无法调用 `codex_*` 工具。
+4. **Gemini Gateway 最小暴露与本地终审**：`project_tree` 自动排除敏感路径且不泄露文件正文；返回给远端 Gem 的结果剥离本地绝对路径与源码块；`verifyCommand` 严格按白名单无 Shell 离线运行；所有写入均在隔离 `git worktree` 完成，仅本地终端可执行 `diff` / `merge` / `discard`。
 
 ---
 
@@ -247,12 +290,13 @@ flowchart TB
 
 ```bash
 npm run build:ui        # 使用 esbuild 重建单文件 bridge/ui/dist/console.html (<200KB)
-npm test                # 运行 bridge 测试（含统一 CLI）
-npm run test:all        # 运行 bridge 和 Gateway 测试
+npm test                # 运行 bridge 测试套件（103 项，含统一 CLI 与 AGY Worker）
+npm run gateway:test    # 运行 Gemini Gateway 测试套件（18 项）
+npm run test:all        # 运行全仓全部测试（121 项通过）
 npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --strict
 ```
 
-### 自动化测试套件（`bridge/test/`）
+### 自动化测试套件（`bridge/test/` · 103 项）
 
 | 测试文件 | 覆盖范围与验证要点 |
 | :--- | :--- |
@@ -263,14 +307,22 @@ npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --s
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | 真实 Stdio JSON-RPC 客户端联调：Stdout 纯净度、10 个工具与 `codex-orchestrator` `aux_pane` 元数据、`ui://codex/console.html` 资源读取、低额度默认高思考与自定义降级路由、按 `conversationId` 线程隔离及完整派活-回收-合入闭环 |
 | [`manage.test.mjs`](bridge/test/manage.test.mjs) | `scripts/manage.mjs` 全流程实测：纯净拷贝挂载、跳过重复 `npm ci` 的秒级增量更新、过期残留清理、保留数据与 `--purge-data` 卸载、无损 `dev-link` 与 `agy plugin validate --strict` 零告警验证 |
 | [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | 单文件 UI 包体积（`<200KB`）、严格 `default-src 'none'` CSP、零 Emoji、零 `sidecar://`、零浏览器存储、SEP-1865 变量回退、`assets/logo.svg`、`skills/codex` / `codex-off` / `codex-config` 元数据校验、零 `rules/AGENTS.md` 与零 `console.log` 审计 |
+| [`agy-subagents.test.mjs`](bridge/test/agy-subagents.test.mjs) | 动态模型名称格式化、角色前缀标注、转录遥测解析、可读子代理报告生成与幂等指标同步 |
+| [`agy-worker.test.mjs`](bridge/test/agy-worker.test.mjs) | `packages/core` 与 `bridge/*` 兼容层导出一致性、`packages/agy-worker` 双池额度读取与沙箱 `stream-json` 评审，以及 `agy_quota` / `agy_review` Stdio MCP 服务 |
 | [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs` 的数据目录发现、`config.json` 原子写入、看板渲染与交互快捷键 |
-| [`unified-cli.test.mjs`](bridge/test/unified-cli.test.mjs) | 统一配置、Gateway 审批监看、子命令转发与 AGY MCP Stdio 会话 |
+| [`unified-cli.test.mjs`](bridge/test/unified-cli.test.mjs) | 统一配置、Gateway 审批与待审阅 Worktree 监看、子命令转发与 AGY MCP Stdio 会话 |
+
+### Gemini Gateway 测试套件（`gemini-gateway/test/` · 18 项）
+
+| 测试文件 | 覆盖范围与验证要点 |
+| :--- | :--- |
+| [`gateway.test.mjs`](gemini-gateway/test/gateway.test.mjs) | OAuth2 PKCE 与 14 天滑动刷新/重放吊销、全仓库动态 `project_tree` 敏感路径过滤与句柄/Junction 校验、`worker: "auto"` 双池余量比较与本地阈值审批、隔离 `git worktree` 写闭环 + 离线白名单 `verifyCommand` + 跨 Worker `resumeTaskId` + `diff`/`merge`/`discard`、PID 锁恢复与 `cloudflared` Quick Tunnel 启停 |
 
 ---
 
 ## 仓库结构
 
-Plan A 让 Gemini Gateway 复用 Codex 驱动，并与 Stdio MCP 服务共用 AGY 执行器。统一 CLI 从 IDE 和 Gateway 各自的数据目录读取状态。
+`packages/core` 与 `packages/agy-worker` 为 `bridge`、`gemini-gateway` 与 `agy-orch` 统一 CLI 提供共享的底层平台、状态、额度与 AGY 执行能力。
 
 ```text
 codex-orchestrator/
@@ -288,11 +340,11 @@ codex-orchestrator/
 │   └── codex-config/SKILL.md          # /codex-config 全局模型与额度策略配置技能（IDE / agy-cli 互通）
 ├── agents/                            # 静态 AGY 子代理模板（repo-researcher / frontend-ui）
 ├── bridge/                            # Antigravity /codex MCP、驱动、Hook 与侧栏 UI
-├── gemini-gateway/                    # Gemini Apps MCP 网关
+├── gemini-gateway/                    # Gemini Apps 远程 MCP 网关（Stage-2 受控读写闭环 · GEM_PROMPT.md）
 └── packages/
-    ├── core/                          # 共享平台、状态和额度逻辑
-    ├── agy-worker/                    # AGY 执行器与 Stdio MCP 服务
-    └── cli/                           # agy-orch 统一 CLI
+    ├── core/                          # 共享平台、原子状态与额度逻辑
+    ├── agy-worker/                    # AGY 执行器与 Stdio MCP 服务 (agy-mcp)
+    └── cli/                           # agy-orch / codex-orch 统一 CLI
 ```
 
 ---

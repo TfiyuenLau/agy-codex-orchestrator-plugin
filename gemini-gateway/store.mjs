@@ -6,10 +6,47 @@ import { execFileSync } from 'node:child_process';
 export const projectIdPattern = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const taskIdPattern = /^T-[a-f0-9]{16}$/;
 const safeRelativePath = /^(?!\/)(?!.*(?:^|\/)\.{1,2}(?:\/|$))[\p{L}\p{N}_. /@+-]+$/u;
-const excludedPath = /(?:^|\/)(?:\.(?:git|gemini|codex|agents|aws|ssh|env)(?:\/|\.|$)|agents\.md(?:\/|$))/i;
+const excludedPath = /(?:^|\/)(?:\.(?:git|gemini|codex|agents|aws|ssh|env|npmrc)(?:\/|\.|$)|agents\.md(?:\/|$)|(?:id_rsa|id_ed25519|credentials|secrets)[^/]*|[^/]*\.(?:pem|key|p12|pfx)(?:\/|$))/i;
 const maxFileBytes = 32_768;
 const maxTotalBytes = 64_000;
 export const normalizeFile = (name) => name.replaceAll('\\', '/');
+export const defaultVerifyCommands = Object.freeze([
+  'npm test', 'npm run test', 'node --test', 'pytest', 'cargo test', 'go test',
+  'npx tsc --noEmit', 'pnpm test', 'yarn test',
+]);
+export const projectScopeMode = (project) => project.mode ?? 'files';
+export const isProjectPath = (name) => typeof name === 'string' && safeRelativePath.test(name)
+  && !excludedPath.test(name) && path.posix.normalize(name) === name
+  && name.split('/').every((part) => part && !/[. ]$/.test(part)
+    && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
+
+function verifyTokens(command) {
+  if (typeof command !== 'string' || !command.trim() || command.length > 240 || /[;&|><$`\r\n()]/.test(command)) {
+    throw new Error('Use an allowed verification command without shell metacharacters.');
+  }
+  const tokens = command.trim().split(/[ \t]+/);
+  if (!/^[a-z0-9][a-z0-9_.-]*$/i.test(tokens[0])
+    || tokens.some((token) => !/^[\p{L}\p{N}_.@/+=:-]+$/u.test(token))) {
+    throw new Error('Use an executable name and literal arguments for verification.');
+  }
+  return tokens;
+}
+
+export function validateVerifyCommand(project, command) {
+  const tokens = verifyTokens(command);
+  const allowed = project.allowedVerifyCommands ?? defaultVerifyCommands;
+  const matches = allowed.some((prefix) => {
+    const parts = verifyTokens(prefix);
+    return parts.every((part, index) => tokens[index] === part)
+      && tokens.slice(parts.length).every((part) => {
+        if (part.startsWith('-')) return false;
+        if (tokens[0] === 'go' && part === './...') return true;
+        return isProjectPath(part.replace(/^\.\//, ''));
+      });
+  });
+  if (!matches) throw new Error('Verification command is outside the project allowlist. Register any additional options locally.');
+  return tokens;
+}
 
 export function readJson(file, fallback = null) {
   try {
@@ -79,7 +116,7 @@ function verifyOpenedPath(fd, file) {
 }
 
 function readFile(root, name) {
-  if (!safeRelativePath.test(name) || excludedPath.test(name) || path.posix.normalize(name) !== name) {
+  if (!isProjectPath(name)) {
     throw new Error('Use project-relative paths to source or documentation files.');
   }
   const file = path.join(root, name);
@@ -107,11 +144,55 @@ function readFile(root, name) {
   }
 }
 
-export function readProjectFiles(project, selectedFiles) {
+export function projectRoot(project) {
+  if (!project) throw new Error('Unknown project.');
   const root = fs.realpathSync(project.root);
   if (root !== project.root) throw new Error('Repository location has changed.');
+  return root;
+}
+
+function gitFiles(root, pathspec = []) {
+  return execFileSync('git', ['ls-files', '--cached', '-z', '--', ...pathspec], {
+    cwd: root, encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 32 * 1024 * 1024,
+  }).split('\0').filter(Boolean);
+}
+
+export function checkTargetLocation(root, name) {
+  if (!isProjectPath(name)) throw new Error('Select project-relative files in the registered scope.');
+  const parts = name.split('/');
+  let location = root;
+  for (const [index, part] of parts.entries()) {
+    location = path.join(location, part);
+    const stat = fs.lstatSync(location, { throwIfNoEntry: false });
+    if (!stat) return null;
+    const isTarget = index === parts.length - 1;
+    if (fs.realpathSync.native(location) !== location
+      || (isTarget ? !stat.isFile() || stat.nlink > 1 : !stat.isDirectory())) {
+      throw new Error('File location is outside the writable scope or is not a regular file.');
+    }
+    if (isTarget) return stat;
+  }
+}
+
+export function validateWriteTargets(project, names) {
+  const root = projectRoot(project);
+  const entries = names.map((name) => [name, checkTargetLocation(root, name)]);
+  const scope = new Set(project.files);
+  const outside = projectScopeMode(project) === 'files' ? names.filter((name) => !scope.has(name)) : [];
+  const tracked = outside.length ? new Set(gitFiles(root, outside.map((name) => `:(literal)${name}`))) : new Set();
+  for (const [name, existing] of entries) {
+    if (outside.includes(name) && (existing || tracked.has(name))) {
+      throw new Error('Select registered files or new project-relative files.');
+    }
+  }
+}
+
+export function readProjectFiles(project, selectedFiles) {
+  const root = projectRoot(project);
+  const scope = new Set(projectScopeMode(project) === 'repo'
+    ? gitFiles(root, selectedFiles.map((name) => `:(literal)${normalizeFile(name)}`)) : project.files);
   const files = selectedFiles.map(normalizeFile).map((name) => {
-    if (!project.files.includes(name)) throw new Error('File is outside the registered scope.');
+    if (!scope.has(name)) throw new Error('File is outside the registered scope.');
     return readFile(root, name);
   });
   const total = files.reduce((sum, file) => sum + file.bytes, 0);
@@ -129,55 +210,97 @@ export function createStore(dataDir) {
   const projectFile = (id) => path.join(projectsDir, `${validateId(id, projectIdPattern)}.json`);
   const approvalFile = (id) => path.join(dataDir, 'approvals', `${validateId(id, taskIdPattern)}.json`);
   const accountFile = (id) => path.join(dataDir, 'accounts', `${validateId(id, projectIdPattern)}.json`);
+  const listTasks = () => listFiles(tasksDir)
+    .filter((name) => name.endsWith('.json') && taskIdPattern.test(name.slice(0, -5)))
+    .map((name) => readJson(path.join(tasksDir, name))).filter(Boolean);
   return {
+    dataDir,
     getProject: (id) => readJson(projectFile(id)),
     listProjects() {
       return listFiles(projectsDir)
         .filter((name) => name.endsWith('.json')).sort()
         .map((name) => readJson(path.join(projectsDir, name)));
     },
-    registerProject(id, directory, patterns, operation = 'replace') {
+    registerProject(id, directory, patterns = [], operation = 'replace') {
       const location = fs.realpathSync(directory);
       const git = (args) => execFileSync('git', args, { cwd: location, encoding: 'utf8', windowsHide: true, timeout: 10_000 });
       const root = fs.realpathSync(git(['rev-parse', '--show-toplevel']).trim());
       if (location !== root) throw new Error('Select the root of a Git repository.');
-      if (!patterns.length) throw new Error('Specify at least one tracked file or glob.');
       const existing = readJson(projectFile(id));
+      if (existing && existing.root !== root) throw new Error('Use a new project ID for a different repository.');
+      if (operation !== 'replace' && !existing) throw new Error('Unknown project.');
+      if (operation !== 'replace' && projectScopeMode(existing) === 'repo') {
+        throw new Error('Register an explicit file selection before using add or remove.');
+      }
       const matched = new Set();
       for (const pattern of patterns.map(normalizeFile)) {
-        if (!safeRelativePath.test(pattern.replace(/[*?]/g, 'x')) || excludedPath.test(pattern)) {
+        if (!isProjectPath(pattern.replace(/[*?]/g, 'x'))) {
           throw new Error('Use project-relative paths to source or documentation files.');
         }
         const glob = /[*?]/.test(pattern);
         // Literal removal also works after a file has been deleted from Git.
         const names = operation === 'remove' && !glob ? [pattern]
-          : git(['ls-files', '--cached', '-z', '--', `:(${glob ? 'glob' : 'literal'})${pattern}`]).split('\0').filter(Boolean)
-            .filter((name) => glob || name === pattern);
+          : gitFiles(root, [`:(${glob ? 'glob' : 'literal'})${pattern}`])
+            .filter((name) => isProjectPath(name) && (glob || name === pattern));
         if (!names.length) throw new Error(`No Git-tracked files matched ${pattern}.`);
         for (const name of names) matched.add(name);
       }
-      if (existing && existing.root !== root) throw new Error('Use a new project ID for a different repository.');
-      if (operation !== 'replace' && !existing) throw new Error('Unknown project.');
       let files = [...matched];
       if (operation === 'add') files = [...new Set([...existing.files, ...matched])];
       if (operation === 'remove') files = existing.files.filter((name) => !matched.has(name));
-      const project = { id, root, files };
+      const project = {
+        id, root, files, mode: operation === 'replace' && !patterns.length ? 'repo' : 'files',
+        allowedVerifyCommands: existing?.allowedVerifyCommands ?? [...defaultVerifyCommands],
+      };
       const preview = this.previewProject(project);
       writeJson(projectFile(id), project);
       return { ...preview, matchedFiles: [...matched] };
     },
     previewProject(project) {
+      const root = projectRoot(project);
+      const totalBytes = project.files.reduce((sum, name) => sum + (checkTargetLocation(root, name)?.size ?? 0), 0);
+      return {
+        ...project, mode: projectScopeMode(project),
+        allowedVerifyCommands: project.allowedVerifyCommands ?? [...defaultVerifyCommands], totalBytes,
+      };
+    },
+    getProjectTree(id, { prefix = '', limit = 200 } = {}) {
+      const project = this.getProject(id);
+      const root = projectRoot(project);
+      prefix = normalizeFile(prefix);
+      if (prefix && !isProjectPath(prefix.replace(/\/$/, ''))) throw new Error('Use a project-relative prefix.');
+      if (!Number.isInteger(limit) || limit < 1) throw new Error('File limit must be a positive integer.');
+      limit = Math.min(limit, 500);
+      const scopeMode = projectScopeMode(project);
+      const scope = new Set(project.files);
+      const files = [];
+      for (const name of new Set(gitFiles(root))) {
+        if (!name.startsWith(prefix) || !isProjectPath(name) || (scopeMode === 'files' && !scope.has(name))) continue;
+        let stat;
+        try { stat = checkTargetLocation(root, name); } catch { continue; }
+        if (!stat) continue;
+        if (files.length === limit) return { projectId: id, scopeMode, files, truncated: true };
+        files.push({ path: name, bytes: stat.size });
+      }
+      return { projectId: id, scopeMode, files, truncated: false };
+    },
+    setAllowedVerifyCommands(id, commands) {
+      const project = this.getProject(id);
       if (!project) throw new Error('Unknown project.');
-      const sizes = project.files.map((name) => readProjectFiles(project, [name])[0].bytes);
-      return { ...project, totalBytes: sizes.reduce((sum, size) => sum + size, 0) };
+      project.allowedVerifyCommands = [...new Set(commands.map((command) => verifyTokens(command).join(' ')))];
+      writeJson(projectFile(id), project);
+      return project.allowedVerifyCommands;
     },
     getTask: (id) => readJson(taskFile(id)),
     putTask: (task) => writeJson(taskFile(task.id), task),
     listAwaitingApprovals() {
-      return listFiles(tasksDir)
-        .filter((name) => name.endsWith('.json') && taskIdPattern.test(name.slice(0, -5)))
-        .map((name) => readJson(path.join(tasksDir, name)))
-        .filter((task) => task?.status === 'awaiting_approval');
+      return listTasks().filter((task) => task.status === 'awaiting_approval');
+    },
+    listPendingWorktrees() {
+      const tasks = listTasks();
+      // A continuation owns the worktree once its path has been persisted, including after an interruption.
+      const resumed = new Set(tasks.filter((task) => task.worktreePath).map((task) => task.resumedFromTaskId));
+      return tasks.filter((task) => task.worktreeStatus === 'pending_review' && !resumed.has(task.id));
     },
     approve(id, account) {
       const task = readJson(taskFile(id));

@@ -88,10 +88,13 @@ async function openGatewayStore(dir, env) {
     readActivity() {
       const projectCount = store.listProjects().filter(Boolean).length;
       const pending = store.listAwaitingApprovals();
+      const worktrees = store.listPendingWorktrees();
       return {
         projectCount,
         pendingApprovalCount: pending.length,
         pendingTaskIds: pending.map((task) => task.id).filter((id) => taskIdPattern.test(id)).sort(),
+        pendingWorktreeCount: worktrees.length,
+        pendingWorktreeTaskIds: worktrees.map((task) => task.id).sort(),
       };
     },
   };
@@ -149,14 +152,18 @@ function watch(flags, gateway, io) {
       return io.stdout.write(chunk, ...options);
     }
     const activity = gateway.readActivity();
-    if (!activity.projectCount && !activity.pendingApprovalCount) return io.stdout.write(chunk, ...options);
+    if (!activity.projectCount && !activity.pendingApprovalCount && !activity.pendingWorktreeCount) {
+      return io.stdout.write(chunk, ...options);
+    }
     if (flags.json) {
       const snapshot = JSON.parse(chunk);
       snapshot.gateway = { dataDir: gateway.dataDir, ...activity };
       return io.stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`, ...options);
     }
     const ids = activity.pendingTaskIds.length ? `  Task IDs: ${activity.pendingTaskIds.join(', ')}\n` : '';
-    return io.stdout.write(`${chunk}\nGATEWAY\n  Projects: ${activity.projectCount}${dot}Pending AGY approvals: ${activity.pendingApprovalCount}\n${ids}`, ...options);
+    const worktreeIds = activity.pendingWorktreeTaskIds.length
+      ? `  Worktree task IDs: ${activity.pendingWorktreeTaskIds.join(', ')}\n` : '';
+    return io.stdout.write(`${chunk}\nGATEWAY\n  Projects: ${activity.projectCount}${dot}Pending AGY approvals: ${activity.pendingApprovalCount}${dot}Pending worktrees: ${activity.pendingWorktreeCount}\n${ids}${worktreeIds}`, ...options);
   };
   const stdout = new Proxy(io.stdout, {
     get(target, key) {

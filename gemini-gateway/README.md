@@ -1,6 +1,6 @@
 # Gemini Gateway
 
-Gemini Apps plans work and calls this MCP gateway. The gateway queues read-only work for the local Codex or Antigravity CLI and saves short results so they can be found from another conversation.
+Gemini Apps calls this MCP gateway to inspect registered Git projects and queue work for the local Codex or Antigravity CLI. Read tasks use temporary snapshots. Write tasks produce patches in isolated Git worktrees for local review and merge.
 
 ## Installation
 
@@ -18,9 +18,9 @@ agy-orch config --gateway-threshold 30 --agy-account work
 agy-orch watch --once --no-quota
 ```
 
-`config` reads plugin and Gateway settings together. `watch` shows Gateway projects and pending approval IDs alongside IDE activity. When using a custom Gateway state directory, pass `--gateway-data-dir` to `config` and `watch`, and `--data-dir` to `gateway` subcommands.
+`config` reads plugin and Gateway settings together. `watch` shows Gateway projects, pending AGY approvals, and pending worktree IDs alongside IDE activity in text and JSON. When using a custom Gateway state directory, pass `--gateway-data-dir` to `config` and `watch`, and `--data-dir` to `gateway` subcommands.
 
-In the Plan A layout, `packages/core` holds shared platform, state, and quota logic. `packages/agy-worker` runs AGY reviews and exposes a Stdio MCP server. `bridge` provides the IDE integration and Codex drivers, `gemini-gateway` handles Gemini Apps pairing and tasks, and `packages/cli` provides the unified commands.
+In the Plan A layout, `packages/core` holds shared platform, state, and quota logic. `packages/agy-worker` runs AGY reviews and worktree edits and exposes a read-only Stdio MCP server. `bridge` provides the IDE integration and Codex drivers, `gemini-gateway` handles Gemini Apps pairing and tasks, and `packages/cli` provides the unified commands.
 
 ## Pair Gemini Apps
 
@@ -43,29 +43,54 @@ agy-orch gateway serve --public-url https://gateway.example.com
 3. Reuse the same public origin and data directory on restart. Registered clients and hashed refresh grants survive restarts. Refreshing extends a grant for another 14 days. Reusing a spent refresh token revokes that grant family.
 4. Run `agy-orch gateway pair` locally to rotate the current pairing code, or add `--re-pair` when starting the gateway. It opens a pairing window automatically when the origin has no valid grant.
 
-## Run and resume a task
+## Register and inspect a project
 
-Register the repository and the tracked files that can be sent to the worker model. These commands are run on your computer.
+Register a Git repository locally. Omit patterns for a dynamic scope that follows the Git index. To choose a fixed set of tracked files, pass file paths or globs and maintain the selection with `add` and `remove`.
 
 ```powershell
-agy-orch gateway project agy-orch . README.md bridge/guard-policy.mjs
-agy-orch gateway project add agy-orch 'bridge/driver/**/*.mjs'
+agy-orch gateway project agy-orch .
 agy-orch gateway project show agy-orch
-agy-orch gateway project remove agy-orch 'bridge/driver/**/*.mjs'
+agy-orch gateway project narrowed . README.md bridge/guard-policy.mjs
+agy-orch gateway project add narrowed 'bridge/driver/**/*.mjs'
+agy-orch gateway project remove narrowed 'bridge/driver/**/*.mjs'
 agy-orch gateway threshold 25
 agy-orch gateway serve --public-url https://YOUR-TUNNEL-HOST
 ```
 
-Quote globs so Git expands them against tracked files. Both slash styles work. The CLI previews file names and the registered byte total. A task can select up to 12 UTF-8 files of at most 32,768 bytes each and 64,000 bytes combined. An oversized selection returns a per-file byte breakdown before the task enters the queue.
+Quote globs so Git expands them against tracked files. Both slash styles work. In Gemini, call `project_context` to get the project ID and scope mode, then call `project_tree` for paths and byte counts. The tree filters secret paths, returns up to 200 entries by default and 500 at most, and accepts a relative path prefix.
 
-In Gemini, ask the connected app to use project `agy-orch` and review `README.md`. Codex is the default worker. Ask explicitly for AGY to use Antigravity. Gemini receives a task ID after validation. `gateway_task_status` waits up to 15 seconds by default for completion or an approval request. Set `waitSec` to 0 for an immediate status or up to 25 for a longer wait. The same project and task IDs retrieve the saved result from another chat.
+## Run a task
+
+Paste [GEM_PROMPT.md](GEM_PROMPT.md) into a custom Gemini Gem for the complete workflow. Submit read tasks with an objective and up to 12 tracked UTF-8 files of at most 32,768 bytes each and 64,000 bytes combined. For writes, set `mode: "write"`, describe the expected behavior, and select 1 to 24 target paths. New project-relative files are accepted. Write targets use the worktree directly, so the snapshot byte limits apply only to read tasks. A write starts from the repository's Git HEAD and the tracked changes carried over by the worktree manager.
+
+`worker: "auto"` is the default. The gateway compares the lower of the five-hour and weekly remaining percentages for each pool. Codex wins ties and is used when telemetry is incomplete and its circuit is available. An eligible AGY pool can handle work when Codex is cooling down. You can also select `codex` or `agy` explicitly.
+
+Gemini receives a task ID after validation. `gateway_task_status` waits up to 15 seconds by default for completion or approval. Set `waitSec` to 0 for immediate status or up to 25 for a longer wait. The same project and task IDs retrieve the saved result from another chat.
 
 Unattended AGY work requires both the Gemini five-hour and weekly remaining percentages to exceed the threshold. If either reading is missing or low, run `agy-orch gateway pending` to see the task ID, project, objective, files, account and approval reason. Run `agy-orch gateway approve TASK_ID` to print the details and approve immediately. The gateway rechecks quota before dispatch. An approved task with an exhausted window returns the available reset time. A Codex rate limit leaves the affected task in a rate-limited state. You can ask Gemini to make a new request when ready.
 
 The threshold defaults to 25%. If you switch the login used by AGY CLI, assign it a separate local label with `--agy-account NAME` on the `serve`, `threshold`, and `approve` commands. `--agy-model` sets the Gemini model slug to use in AGY CLI.
 
+## Verify and review a write
+
+Set `verifyCommand` on a write task to run a test after the worker finishes. The default prefixes are `npm test`, `npm run test`, `node --test`, `pytest`, `cargo test`, `go test`, `npx tsc --noEmit`, `pnpm test`, and `yarn test`. Customize the list locally by quoting each complete prefix. Include any command-line options you want to authorize in the prefix. A submitted command may add literal relative arguments after those tokens.
+
+```powershell
+agy-orch gateway project allow-cmd agy-orch 'npm test' 'node --test'
+agy-orch gateway worktrees
+agy-orch gateway diff TASK_ID
+agy-orch gateway merge TASK_ID
+agy-orch gateway discard TASK_ID
+```
+
+The gateway launches verification without a shell, with a minimal environment, offline settings for common tooling, and a 60-second timeout. Verification runs project code using local tools and dependencies available in the worktree. Gemini receives the exit status and a short result message. A failing test leaves the patch pending for review or revision.
+
+Use `resumeTaskId` on a new write task to continue from the latest pending task for the worktree. An empty target list reuses the preceding task's targets. Either worker can take the next round. Use the latest task ID for local diff, merge, or discard. A conflicting merge exits unsuccessfully and preserves the worktree for further review.
+
+## State and permissions
+
 State defaults to `~/.gemini-codex-gateway`. Use the same `--data-dir` for local configuration and serving. Completed summaries survive restarts. Interrupted jobs are marked when looked up and use a fresh request ID for an intentional rerun. Startup checks the recorded PID and reclaims stale locks automatically. A timed-out Codex dispatch is canceled by task ID while its snapshot is still available. If the bridge cannot confirm termination, the gateway reports the retained snapshot locally.
 
 Gateway Codex reviews select a named read-only permission profile rooted at the task's temporary snapshot. The installed Codex CLI must support named filesystem permission profiles (verified against 0.175.0). The app-server confirms the selected profile before the turn starts. The exec fallback starts a fresh ephemeral review with strict configuration checking.
 
-The remote tools return relative paths, status, and short summaries. Use only source files you intend to share with the selected CLI provider. Project file selection and quota approval are local operations. One pairing authorizes a single operator for the configured projects.
+The remote tools return relative paths, status, and short summaries. Review, merge, and discard of worktree patches take place on the local CLI. Use only source files you intend to share with the selected CLI provider. One pairing authorizes a single operator for the configured projects.

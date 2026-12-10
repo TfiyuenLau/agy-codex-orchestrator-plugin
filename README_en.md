@@ -8,10 +8,10 @@
 
 Coordinate a single **Antigravity Superagent** with both **native AGY subagents (Gemini family)** and **offline Codex CLI workers (OpenAI Codex family)** — quota-aware, conversation-isolated, zero always-on rules, zero HTTP ports.
 
-[![Version](https://img.shields.io/badge/version-1.3.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.4.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#installation--lifecycle-management)
-[![Tests](https://img.shields.io/badge/tests-117%20passing-16a34a?style=flat-square)](#development-build--testing)
+[![Tests](https://img.shields.io/badge/tests-121%20passing-16a34a?style=flat-square)](#development-build--testing)
 
 [简体中文](README.md) · **English**
 
@@ -27,6 +27,7 @@ Coordinate a single **Antigravity Superagent** with both **native AGY subagents 
 - [Prerequisites](#prerequisites)
 - [Installation & Lifecycle Management](#installation--lifecycle-management)
 - [Usage Guide](#usage-guide)
+- [Gemini Gateway (Remote Controlled Read/Write)](#gemini-gateway-remote-controlled-readwrite)
 - [Architecture & Security Boundaries](#architecture--security-boundaries)
 - [Development, Build & Testing](#development-build--testing)
 - [Repository Layout](#repository-layout)
@@ -139,9 +140,9 @@ agy-orch plugin status
 agy-orch agy-mcp
 ```
 
-`config` reads `$PLUGIN_DATA/config.json` and the Gateway state. Its interactive menu edits model, effort, and quota policy. Use `--gateway-threshold` to set the approval threshold (0–100) for the selected AGY account (default `default`). `watch` shows the Gateway project count, pending approval count, and task IDs below IDE activity. Both commands accept `--data-dir` and `--gateway-data-dir`. Gateway state defaults to `~/.gemini-codex-gateway`.
+`config` reads `$PLUGIN_DATA/config.json` and the Gateway state. Its interactive menu edits model, effort, and quota policy. Use `--gateway-threshold` to set the approval threshold (0–100) for the selected AGY account (default `default`). `watch` shows the Gateway project count, pending approval task IDs, and pending worktree task IDs below IDE activity (supports `--json`). Both commands accept `--data-dir` and `--gateway-data-dir`. Gateway state defaults to `~/.gemini-codex-gateway`.
 
-`plugin` handles install, update, uninstall, status, and doctor. `agy-mcp` starts the AGY worker Stdio server for Codex CLI or another MCP host. With a copy install, run Gateway commands from the source checkout or the standalone bundle. [Gemini Gateway guide](gemini-gateway/README.md)
+`plugin` handles install, update, uninstall, status, and doctor. `agy-mcp` starts the AGY worker Stdio server for Codex CLI or another MCP host. `gateway` manages repo registration, pairing, local approvals, and isolated worktree review (`worktrees` / `diff` / `merge` / `discard`) from a source checkout or the standalone bundle. See the [Gemini Gateway guide](gemini-gateway/README.md).
 
 | Command | Equivalent | What It Does |
 | :--- | :--- | :--- |
@@ -194,16 +195,38 @@ agy-orch agy-mcp
 
 ---
 
+## Gemini Gateway (Remote Controlled Read/Write)
+
+Connect **Gemini Apps (custom Gems)** safely to local Git repositories over Streamable HTTP MCP with OAuth2 PKCE—supporting secret-safe codebase discovery, dynamic dual-pool routing, and an isolated `git worktree` write/verify loop (see [Gemini Gateway guide](gemini-gateway/README.md) for deployment/packaging details and [`gemini-gateway/GEM_PROMPT.md`](gemini-gateway/GEM_PROMPT.md) for ready-to-paste Gem instructions).
+
+1. **Serve, Pair & Register Repository Scope**:
+   - Run `agy-orch gateway serve --tunnel cloudflared` (or `--public-url <origin>`) to start the local gateway and print a 10-minute one-time pairing code (rotate anytime via `agy-orch gateway pair`), then verify with `gateway_ping` in Gemini Apps.
+   - Register a **repo-wide dynamic scope** following the Git index with `agy-orch gateway project <id> <git-root>` (or pass explicit files/globs and maintain them with `project add|remove`, `project show <id>`, and `projects`).
+   - From Gemini, call `project_context` and read-only `project_tree` (up to 200 entries by default, 500 max, with optional `prefix`) to list tracked relative paths and byte sizes while automatically excluding `.env`, `.git`, `.gemini`, `.codex`, `.agents`, `.aws`, `.ssh`, `.npmrc`, `AGENTS.md`, credentials/secrets, and `.pem`/`.key`/`.p12`/`.pfx` files.
+2. **Dynamic Dual-Pool `worker: "auto"` Routing & Local AGY Approval**:
+   - `quota_status` reports live Codex (5h/7d and cooldown state) and AGY Gemini (5h/7d and approval threshold) windows.
+   - `submit_task` defaults to `worker: "auto"` (or accepts explicit `codex` / `agy`), comparing the weaker of each pool's 5h and 7d remaining percentages to route to the healthier worker; Codex wins ties or incomplete telemetry, while an eligible AGY pool takes over when Codex is in cooldown.
+   - When `agy` is selected and either AGY window is missing or `<= threshold` (default `25%`, configurable via `agy-orch gateway threshold` or `agy-orch config --gateway-threshold`), the task enters `awaiting_approval` until approved locally via `agy-orch gateway pending` and `agy-orch gateway approve <TASK_ID>`.
+3. **Isolated `git worktree` Write Loop, Offline Verification & Cross-Worker Resume**:
+   - `submit_task` supports `mode: "read"` (1–12 tracked UTF-8 files, `<= 32,768` bytes each and `<= 64,000` bytes combined) and `mode: "write"` (1–24 project-relative targets including new files, edited directly inside an isolated `git worktree`).
+   - Write tasks accept an optional `verifyCommand`, checked against a per-project offline allowlist (defaults: `npm test`, `npm run test`, `node --test`, `pytest`, `cargo test`, `go test`, `npx tsc --noEmit`, `pnpm test`, `yarn test`; customize via `agy-orch gateway project allow-cmd <id> <prefix>...`) and executed shell-free (`shell: false`) with offline tooling env vars and a 60-second timeout.
+   - For multi-round revisions, submit a follow-up write task with `resumeTaskId` inside the same worktree (switching between `codex` and `agy` across rounds is supported; `targetFiles: []` reuses the prior round's targets), and poll progress via `gateway_task_status` (alias `task_status`).
+4. **Local Review, Merge & Live Visibility**:
+   - `agy-orch gateway worktrees` (and `agy-orch watch`) display pending-review worktree task IDs, changed files, and verification status.
+   - Review locally with `agy-orch gateway diff <TASK_ID>`, apply with `agy-orch gateway merge <TASK_ID>` (conflicts preserve the worktree), or discard with `agy-orch gateway discard <TASK_ID>`.
+
+---
+
 ## Architecture & Security Boundaries
 
 ```mermaid
 flowchart TB
-    U["User (/codex · /codex-off in single-model chat · codex-orchestrator aux_pane)"]
+    U["User (/codex · /codex-off · codex-orchestrator aux_pane · Gemini Apps Gem)"]
 
     subgraph CTRL["Antigravity Control Plane (Superagent Single Model)"]
         M["Superagent Master\nPlan / Disjoint Write-Sets / Quota-Aware Routing / Review & Merge"]
-        SK["skills/codex & skills/codex-off\nLoaded on demand (0 idle rules/AGENTS.md)"]
-        HG["Lifecycle Hooks (hooks.json)\nPreInvocation: /codex lock, multi-slash chains, Orchestrator/active Swarm guard\nPreToolUse: physical deny on codex_* unless Master conversationId unlocked\nPostToolUse + PostInvocation: 0-token user_markdown progress\nStop: active-jobs / pending-worktree safeguard"]
+        SK["skills/codex & skills/codex-off & skills/codex-config\nLoaded on demand (0 idle rules/AGENTS.md)"]
+        HG["Lifecycle Hooks (hooks.json)\nPreInvocation · PreToolUse · PostToolUse · PostInvocation · Stop"]
         M -.-> SK
         M -.-> HG
     end
@@ -211,6 +234,20 @@ flowchart TB
     subgraph GEM["AGY Native Subagent Family (Gemini AI Pro Quota)"]
         G_RES["repo-researcher (Read-only · Flash)"]
         G_UI["Frontend / UI / General Writer (define_subagent · Disjoint Write-Set)"]
+    end
+
+    subgraph CORE["Shared Core & Unified Control Layer (packages/)"]
+        PC["packages/core\nPlatform Paths · Atomic State Store · agy usage Parser"]
+        PW["packages/agy-worker\nAGY Driver · Stdio MCP (agy-mcp: agy_quota / agy_review)"]
+        PCLI["packages/cli (agy-orch / codex-orch)\nconfig · watch · gateway · plugin · agy-mcp"]
+        PC --> PW
+        PC --> PCLI
+    end
+
+    subgraph GW["Gemini Gateway (gemini-gateway/)"]
+        GWS["server.mjs & cli.mjs\nOAuth2 PKCE · Streamable HTTP MCP · worktrees/diff/merge/discard"]
+        GWT["tasks.mjs & store.mjs & workers.mjs\nSecret-Safe project_tree · auto Routing · Worktree Write & Offline verifyCommand"]
+        GWS --> GWT
     end
 
     subgraph BRIDGE["Cross-Platform Zero-Port Stdio MCP Proxy (bridge/)"]
@@ -227,8 +264,13 @@ flowchart TB
     UI["Native MCP App Side Pane (aux_pane · ui://codex/console.html)\nCodex + AGY Quota Bars · Policy Drawer · Shimmer · .md Reports · fileView Diff"]
 
     U <--> M
+    U <-->|"HTTPS MCP + OAuth2 PKCE"| GWS
     M <-->|"invoke_subagent / send_message"| GEM
     M <-->|"Stdio MCP (<=45s wait cap)"| MCP
+    GWT -->|"Codex Stdio MCP"| MCP
+    GWT -->|"Worktree / AGY Driver"| PW
+    GWT -->|"git worktree"| WT
+    MCP --> PC
     U <-->|"0 Master tokens"| UI
     UI <-->|"postMessage -> app_*"| MCP
     UI -.->|"toggle-aux-pane (fileView)"| U
@@ -238,6 +280,7 @@ flowchart TB
 1. **Official Auth Only**: Uses official `@openai/codex` CLI and `codex login` (OAuth2 PKCE / Device Code). Never reads `auth.json`, scrapes web cookies, or routes through third-party proxies; AGY quota uses read-only `agy usage` only.
 2. **Strict Offline Sandbox**: Enforces `sandbox: workspace-write`, `network_access: false`, and `approval_policy: never` (no network calls, no package installs, no `git commit/push`). Missing dependencies return a single-line `BLOCKER:` for the Superagent to resolve with user consent.
 3. **Hard 1-Hop Isolation**: `pre-guard.mjs` binds `codex_*` execution strictly to the unlocked Master `conversationId`, physically blocking nested `codex_*` calls from any AGY subagent.
+4. **Gemini Gateway Least-Privilege & Local Merge Gate**: `project_tree` filters sensitive paths without reading contents, task results strip local paths and quoted source blocks, `verifyCommand` runs shell-free against an offline allowlist, and all edits stay isolated in `git worktree` until locally reviewed via `diff` / `merge` / `discard`.
 
 ---
 
@@ -247,12 +290,13 @@ Run from the repository root:
 
 ```bash
 npm run build:ui        # Rebuild single-file bridge/ui/dist/console.html (<200KB) via esbuild
-npm test                # Run bridge tests, including the unified CLI
-npm run test:all        # Run bridge and Gateway tests
+npm test                # Run bridge tests (103 tests, including unified CLI & AGY worker)
+npm run gateway:test    # Run Gemini Gateway tests (18 tests)
+npm run test:all        # Run the full suite across bridge and Gateway (121 passing)
 npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 ```
 
-### Automated Test Suites (`bridge/test/`)
+### Automated Test Suites (`bridge/test/` — 103 tests)
 
 | Suite | Coverage |
 | :--- | :--- |
@@ -263,14 +307,22 @@ npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | Real Stdio JSON-RPC client verification: stdout purity, exact 10 registered tools (`codex-orchestrator` `aux_pane` entrypoint + 4 `visibility: ["app"]` tools), `ui://codex/console.html` serving, default high-effort fallback & custom quota routing, per-`conversationId` thread isolation, and full dispatch/collect/merge flows |
 | [`manage.test.mjs`](bridge/test/manage.test.mjs) | Lifecycle manager tests: clean runtime `copy` staging, fast incremental `update` skipping `npm ci` on matching lock hash, stale file pruning, safe `uninstall` (preserve vs `--purge-data`), non-destructive `dev-link` `plugins.json`, and `agy plugin validate --strict` (0 findings) |
 | [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | Single-file UI bundle size (`<200KB`), `default-src 'none'` CSP check, zero emojis, zero `sidecar://`, zero browser storage, SEP-1865 tokens, `assets/logo.svg`, `skills/codex` / `codex-off` / `codex-config` frontmatter validation, absence of `rules/AGENTS.md`, and zero `console.log` invariant |
+| [`agy-subagents.test.mjs`](bridge/test/agy-subagents.test.mjs) | Dynamic model name formatting, role prefix tagging, transcript telemetry parsing, readable subagent reports, and idempotent metric syncing |
+| [`agy-worker.test.mjs`](bridge/test/agy-worker.test.mjs) | `packages/core` shim export parity with `bridge/*`, `packages/agy-worker` dual-window quota reading and sandboxed `stream-json` review, plus `agy_quota` / `agy_review` Stdio MCP server |
 | [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs` data-dir resolution, atomic `config.json` writes, watch rendering, and interactive controls |
-| [`unified-cli.test.mjs`](bridge/test/unified-cli.test.mjs) | Unified config, Gateway approval monitoring, command delegation, and AGY MCP Stdio |
+| [`unified-cli.test.mjs`](bridge/test/unified-cli.test.mjs) | Unified config, Gateway approval & pending worktree monitoring, command delegation, and AGY MCP Stdio |
+
+### Gemini Gateway Test Suite (`gemini-gateway/test/` — 18 tests)
+
+| Suite | Coverage |
+| :--- | :--- |
+| [`gateway.test.mjs`](gemini-gateway/test/gateway.test.mjs) | OAuth2 PKCE & 14-day sliding grant rotation/replay revocation, repo-wide dynamic `project_tree` secret filtering & opened-handle/junction verification, `worker: "auto"` dual-pool routing & threshold/exhaustion approval, isolated `git worktree` write loop + offline allowlisted `verifyCommand` + cross-worker `resumeTaskId` + `diff`/`merge`/`discard`, PID lock recovery, and `cloudflared` Quick Tunnel |
 
 ---
 
 ## Repository Layout
 
-In Plan A, Gemini Gateway reuses the Codex drivers and shares the AGY worker with the Stdio MCP server. The unified CLI reads the IDE and Gateway state from their respective directories.
+`packages/core` and `packages/agy-worker` provide the shared platform, atomic state, quota, and AGY execution modules used across `bridge`, `gemini-gateway`, and the `agy-orch` unified CLI.
 
 ```text
 codex-orchestrator/
@@ -288,11 +340,11 @@ codex-orchestrator/
 │   └── codex-config/SKILL.md          # Native /codex-config global config skill (IDE & agy-cli)
 ├── agents/                            # Static AGY subagent templates (repo-researcher / frontend-ui)
 ├── bridge/                            # Antigravity /codex MCP, drivers, hooks & sidebar
-├── gemini-gateway/                    # Gemini Apps MCP Gateway
+├── gemini-gateway/                    # Gemini Apps MCP Gateway (Stage-2 read/write · GEM_PROMPT.md)
 └── packages/
-    ├── core/                          # Shared platform, state & quota code
-    ├── agy-worker/                    # AGY worker & Stdio MCP server
-    └── cli/                           # Unified agy-orch CLI
+    ├── core/                          # Shared platform, atomic state & quota code
+    ├── agy-worker/                    # AGY worker & Stdio MCP server (agy-mcp)
+    └── cli/                           # Unified agy-orch / codex-orch CLI
 ```
 
 ---

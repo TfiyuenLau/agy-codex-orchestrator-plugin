@@ -8,5 +8,6 @@ function resolveDirectory(relative, entry) {
 
 export const bridgeDirectory = resolveDirectory('bridge', 'server.mjs');
 export const bridgeEntry = fileURLToPath(new URL('server.mjs', bridgeDirectory));
+export const worktreeManagerModule = new URL('worktree-manager.mjs', bridgeDirectory);
 export const coreDirectory = resolveDirectory('packages/core', 'index.mjs');
 export const agyWorkerDirectory = resolveDirectory('packages/agy-worker', 'driver.mjs');

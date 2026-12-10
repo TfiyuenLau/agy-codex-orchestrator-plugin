@@ -114,21 +114,23 @@ test('watch appends gateway activity to a bridge snapshot when present', (t) => 
   writeJson(path.join(custom, 'projects', 'demo.json'), { id: 'demo' });
   const projectsOnly = run([...args, '--gateway-data-dir', custom], env);
   assert.equal(projectsOnly.status, 0, projectsOnly.stderr);
-  assert.match(projectsOnly.stdout, /Projects: 1 \u00b7 Pending AGY approvals: 0/);
+  assert.match(projectsOnly.stdout, /Projects: 1 \u00b7 Pending AGY approvals: 0 \u00b7 Pending worktrees: 0/);
   assert.doesNotMatch(projectsOnly.stdout, /Task IDs/);
 
   const store = createStore(custom);
   store.putTask({ id: pendingId, status: 'awaiting_approval', account: 'work' });
-  store.putTask({ id: 'T-0000000000000002', status: 'succeeded', account: 'work' });
+  const worktreeId = 'T-0000000000000002';
+  store.putTask({ id: worktreeId, status: 'completed', account: 'work', worktreeStatus: 'pending_review' });
   const populated = run([...args, `--gateway-data-dir=${custom}`], env);
   assert.equal(populated.status, 0, populated.stderr);
   assert.match(populated.stdout, /\[CODEX\] ide-job/);
-  assert.match(populated.stdout, new RegExp(`GATEWAY\\n  Projects: 1 \u00b7 Pending AGY approvals: 1\\n  Task IDs: ${pendingId}\\n`));
+  assert.match(populated.stdout, new RegExp(`GATEWAY\\n  Projects: 1 \u00b7 Pending AGY approvals: 1 \u00b7 Pending worktrees: 1\\n  Task IDs: ${pendingId}\\n  Worktree task IDs: ${worktreeId}\\n`));
 
   const json = run([...args, '--json', '--gateway-data-dir', custom], env);
   assert.equal(json.status, 0, json.stderr);
   assert.deepEqual(JSON.parse(json.stdout).gateway, {
     dataDir: custom, projectCount: 1, pendingApprovalCount: 1, pendingTaskIds: [pendingId],
+    pendingWorktreeCount: 1, pendingWorktreeTaskIds: [worktreeId],
   });
 
   const config = run(['config', '--get', '--json', '--gateway-data-dir', custom], env);

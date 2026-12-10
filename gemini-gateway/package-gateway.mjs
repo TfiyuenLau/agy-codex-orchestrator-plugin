@@ -12,7 +12,7 @@ const runtimeFiles = collectRuntimeFiles(repo).filter((file) =>
   ));
 const gatewayFiles = (await fs.readdir(source)).filter((file) =>
   (file.endsWith('.mjs') && file !== 'package-gateway.mjs')
-  || ['README.md', 'package.json', 'package-lock.json'].includes(file));
+  || ['GEM_PROMPT.md', 'README.md', 'package.json', 'package-lock.json'].includes(file));
 
 for (const [base, files] of [[source, gatewayFiles], [repo, runtimeFiles]]) {
   for (const file of files) {

@@ -87,6 +87,26 @@ test('AGY worker reads both quota groups and runs a sandboxed stream-json review
   assert.ok(message.message.content.includes(input.objective));
   assert.ok(message.message.content.endsWith(JSON.stringify(input.files)));
 
+  const writeDir = path.join(dataDir, 'isolated');
+  await fs.mkdir(writeDir);
+  const writeInput = { objective: 'Update the sample', cwd: writeDir, targetFiles: ['sample.txt'] };
+  const write = JSON.parse(await worker.write(writeInput));
+  assert.equal(write.cwd, await fs.realpath(writeDir));
+  assert.equal(write.args[write.args.indexOf('--mode') + 1], 'accept-edits');
+  assert.ok(write.args.includes('--sandbox'));
+  assert.ok(write.args.includes('--disable-slash-commands'));
+  assert.deepEqual(JSON.parse(write.args[write.args.indexOf('--settings') + 1]), {
+    toolPermission: 'strict',
+    allowNonWorkspaceAccess: false,
+    useG1Credits: false,
+    permissions: { deny: ['command(*)', 'read_url(*)', 'execute_url(*)', 'download_url(*)', 'mcp(*)'] },
+  });
+  assert.ok(write.message.message.content.includes(writeInput.objective));
+  assert.ok(write.message.message.content.endsWith(JSON.stringify(writeInput.targetFiles)));
+  for (const cwd of ['relative', mockCli, path.join(dataDir, 'missing')]) {
+    await assert.rejects(worker.write({ ...writeInput, cwd }), /existing absolute workspace directory/);
+  }
+
   for (const [model, code] of [
     ['limited', 'rate_limited'],
     ['logged-out', 'login_required'],
@@ -117,7 +137,7 @@ test('AGY MCP returns quota and review results and caps aggregate UTF-8 file tex
   await server.connect(serverTransport);
   await client.connect(clientTransport);
 
-  assert.deepEqual(client.getServerVersion(), { name: 'agy-worker', version: '1.3.0' });
+  assert.deepEqual(client.getServerVersion(), { name: 'agy-worker', version: '1.4.0' });
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), ['agy_quota', 'agy_review']);
   assert.ok(tools.every(({ annotations }) => annotations.readOnlyHint));
