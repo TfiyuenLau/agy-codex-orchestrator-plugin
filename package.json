@@ -1,16 +1,19 @@
 {
   "name": "agy-codex-orchestrator-plugin",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "Standalone /codex dual-core and heterogeneous orchestration plugin for Antigravity.",
   "bin": {
-    "codex-orch": "./bridge/cli.mjs"
+    "agy-orch": "./packages/cli/index.mjs",
+    "codex-orch": "./packages/cli/index.mjs"
   },
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
+    "agy-orch": "node packages/cli/index.mjs",
+    "agy-mcp": "node packages/agy-worker/mcp-server.mjs",
     "plugin": "node scripts/manage.mjs",
     "plugin:install": "node scripts/manage.mjs install",
     "plugin:update": "node scripts/manage.mjs update",
@@ -20,6 +23,9 @@
     "plugin:watch": "node bridge/cli.mjs watch",
     "plugin:config": "node bridge/cli.mjs config",
     "build:ui": "node bridge/ui/build.mjs",
-    "test": "npm --prefix bridge test"
+    "gateway:package": "npm --prefix gemini-gateway run package",
+    "gateway:test": "npm --prefix gemini-gateway test",
+    "test": "npm --prefix bridge test",
+    "test:all": "npm test && npm run gateway:test"
   }
 }

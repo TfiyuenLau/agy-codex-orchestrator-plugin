@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify, stripVTControlCharacters } from 'node:util';
+import { parseAgyUsageOutput, resolveAgyCommand } from './agy-usage.mjs';
 import { extractModelShortName, formatAgyModelBadge, getActiveSuperagentInfo, syncAgySubagentsState } from './agy-subagents.mjs';
 import { sortActiveJobs } from './hooks/common.mjs';
 import { isWindows } from './platform.mjs';
@@ -301,39 +302,8 @@ function readWatchSnapshot(store, quota, noQuota, now) {
 }
 
 async function runAgyUsage(env, { signal }) {
-  const installDir = isWindows
-    ? path.join(env.LOCALAPPDATA || path.join(homeDir(env), 'AppData', 'Local'), 'agy', 'bin')
-    : path.join(homeDir(env), '.local', 'bin');
-  const installed = path.join(installDir, isWindows ? 'agy.exe' : 'agy');
-  const command = env.AGY_CLI_PATH?.trim() || (fs.existsSync(installed) ? installed : 'agy');
-  const { stdout } = await execFileAsync(command, ['usage'], { env, signal, windowsHide: true, timeout: 12_000, maxBuffer: 16_384 });
+  const { stdout } = await execFileAsync(resolveAgyCommand(env), ['usage'], { env, signal, windowsHide: true, timeout: 12_000, maxBuffer: 16_384 });
   return stdout;
-}
-
-// The standalone CLI also runs in plugin installations without the MCP server's packages.
-function parseStandaloneAgyUsage(text, policy, now) {
-  const windows = { fiveHourRemainingPct: null, fiveHourResetsInSec: null, weeklyRemainingPct: null, weeklyResetsInSec: null };
-  const gemini = { ...windows };
-  const claudeGpt = { ...windows };
-  let found = false;
-  for (const line of text.split(/\r?\n/)) {
-    const [group, label, percent, reset] = line.trim().split('\t').map((value) => value.trim());
-    if (!/^\d+(?:\.\d+)?%$/.test(percent)) continue;
-    const target = /gemini/i.test(group) ? gemini : /claude|gpt/i.test(group) ? claudeGpt : null;
-    const period = /five\s*hour|5h/i.test(label) ? 'fiveHour' : /weekly|7d|week/i.test(label) ? 'weekly' : null;
-    if (!target || !period) continue;
-    target[`${period}RemainingPct`] = Math.min(100, Math.round(Number.parseFloat(percent)));
-    const resetMs = Date.parse(reset);
-    target[`${period}ResetsInSec`] = resetMs > 365 * 86400 * 1000
-      ? Math.max(0, Math.round((resetMs - now) / 1000))
-      : null;
-    found = true;
-  }
-  if (!found) return null;
-  const low = policy.agyLowQuotaPct;
-  const min = Math.min(gemini.fiveHourRemainingPct ?? Infinity, gemini.weeklyRemainingPct ?? Infinity);
-  const pressure = min <= Math.min(10, low) ? 'critical' : min <= low ? 'low' : 'normal';
-  return { source: 'agy-cli', gemini, claudeGpt, pressure };
 }
 
 function createAgyQuotaCache({ env, probe, now, signal, noQuota }) {
@@ -341,24 +311,13 @@ function createAgyQuotaCache({ env, probe, now, signal, noQuota }) {
   let fetchedAt = -Infinity;
   let inFlight;
   let text;
-  let parseUsage;
   return {
     refresh(force = false) {
       if (disabled || signal.aborted || inFlight || (!force && now() - fetchedAt < QUOTA_TTL_MS)) return;
       inFlight = Promise.resolve().then(() => {
         if (!signal.aborted) return probe(env, { signal });
-      }).catch(() => null).then(async (output) => {
-        if (!output || signal.aborted) return;
-        if (!parseUsage) {
-          try {
-            ({ parseAgyUsageOutput: parseUsage } = await import('./server.mjs'));
-          } catch (error) {
-            if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
-            parseUsage = parseStandaloneAgyUsage;
-          }
-          if (typeof parseUsage !== 'function') throw new Error('The bridge is missing its parseAgyUsageOutput export.');
-        }
-        text = output;
+      }).catch(() => null).then((output) => {
+        if (output && !signal.aborted) text = output;
       }).finally(() => {
         fetchedAt = now();
         inFlight = undefined;
@@ -366,7 +325,7 @@ function createAgyQuotaCache({ env, probe, now, signal, noQuota }) {
       return inFlight;
     },
     read(policy) {
-      return text ? parseUsage(text, policy, now()) : null;
+      return text ? parseAgyUsageOutput(text, policy, now()) : null;
     },
   };
 }

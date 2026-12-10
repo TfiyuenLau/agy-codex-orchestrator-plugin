@@ -701,3 +701,62 @@ describe('summarizer.mjs', () => {
     assert.doesNotMatch(report, /RAW DELTA|HIDDEN TAIL/);
   });
 });
+
+describe('gateway snapshot permissions', () => {
+  it('selects a fresh named app-server profile at thread and turn start and checks the acknowledgement', async () => {
+    const { AppServerDriver } = await import('../driver/app-server-driver.mjs');
+    const driver = new AppServerDriver({ env: { CODEX_GATEWAY_READ_ONLY: '1' } });
+    driver.ensureInitialized = async () => {};
+    const calls = [];
+    let acknowledge = true;
+    driver._sendRequest = async (method, params) => {
+      calls.push({ method, params });
+      return method === 'thread/start'
+        ? { thread: { id: 'thread' }, activePermissionProfile: { id: acknowledge ? params.permissions : ':read-only' } }
+        : { turn: { id: 'turn', status: 'completed' } };
+    };
+    const cwd = path.resolve(os.tmpdir(), 'review snapshot');
+    await driver.runTurn({ cwd, threadId: 'other', prompt: 'test' });
+    assert.deepEqual(calls.map(({ method }) => method), ['thread/start', 'turn/start']);
+    const thread = calls[0].params;
+    const turn = calls[1].params;
+    assert.ok(thread.ephemeral);
+    assert.equal(thread.sandbox, undefined);
+    assert.equal(turn.sandboxPolicy, undefined);
+    assert.equal(turn.permissions, thread.permissions);
+    assert.equal(thread.config.default_permissions, thread.permissions);
+    assert.deepEqual(thread.config.permissions[thread.permissions], { filesystem: { [cwd]: 'read' }, network: { enabled: false } });
+    assert.equal(thread.config.sandbox_mode, undefined);
+    acknowledge = false;
+    await assert.rejects(driver.runTurn({ cwd, prompt: 'test' }), /did not activate/);
+    assert.equal(calls.length, 3);
+  });
+
+  it('uses the restricted filesystem profile for fresh and resumed exec requests while preserving normal reviews', async () => {
+    const { ExecJsonDriver } = await import('../driver/exec-json-driver.mjs');
+    const cwd = path.resolve(os.tmpdir(), 'review snapshot');
+    for (const env of [{ CODEX_GATEWAY_READ_ONLY: '1' }, {}]) {
+      const driver = new ExecJsonDriver({ env });
+      for (const threadId of [null, 'previous-thread']) {
+        const args = driver._buildExecArgs({ cwd, threadId, sandbox: 'workspace-write', restrictedReadOnly: !env.CODEX_GATEWAY_READ_ONLY });
+        assert.ok(args.includes('default_permissions="gateway-snapshot"'));
+        assert.ok(args.includes('permissions.gateway-snapshot={filesystem={' + JSON.stringify(cwd) + '="read"},network={enabled=false}}'));
+        assert.ok(args.includes('--strict-config'));
+        assert.ok(args.includes('--ignore-user-config'));
+        assert.ok(args.includes('--ephemeral'));
+        assert.equal(args.includes('resume'), false);
+        assert.equal(args.some((arg) => arg.startsWith('sandbox_mode=') || arg === '-s'), false);
+      }
+    }
+    const normal = new ExecJsonDriver({ env: {} })._buildExecArgs({ cwd, sandbox: 'read-only' });
+    assert.ok(normal.includes('sandbox_mode="read-only"'));
+    assert.equal(normal.includes('--ignore-user-config'), false);
+  });
+
+  it('retains Claude/GPT telemetry when Gemini windows are absent', () => {
+    const usage = parseAgyUsageOutput('Claude/GPT models\tWeekly Limit Remaining\t75%');
+    assert.equal(usage.gemini, null);
+    assert.equal(usage.claudeGpt.weeklyRemainingPct, 75);
+    assert.equal(usage.pressure, 'unknown');
+  });
+});

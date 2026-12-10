@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { parseAgyUsageOutput, resolveAgyCommand } from './agy-usage.mjs';
 import { getActiveSuperagentInfo, syncAgySubagentsState } from './agy-subagents.mjs';
 import { createDriverManager, isRateLimitSignal } from './driver/interface.mjs';
 import {
@@ -130,94 +131,7 @@ function resolveEffort({
   return [automatic, ...(constrained ? ['high', 'medium'] : []), automaticDefault, fallback].find(supported) ?? supportedEfforts[0]?.id;
 }
 
-export function parseAgyUsageOutput(text, policy = DEFAULT_QUOTA_POLICY, nowMs = Date.now()) {
-  if (!text || typeof text !== 'string') return null;
-  const gemini = {
-    fiveHourRemainingPct: null,
-    fiveHourResetsInSec: null,
-    weeklyRemainingPct: null,
-    weeklyResetsInSec: null,
-  };
-  const claudeGpt = {
-    fiveHourRemainingPct: null,
-    fiveHourResetsInSec: null,
-    weeklyRemainingPct: null,
-    weeklyResetsInSec: null,
-  };
-  let parsedAny = false;
-
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const cols = line.split('\t').map((c) => c.trim());
-    if (cols.length < 3) continue;
-    const [group, label, pctRaw, resetRaw] = cols;
-    const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(pctRaw);
-    if (!pctMatch) continue;
-    const pct = Math.max(0, Math.min(100, Math.round(Number(pctMatch[1]))));
-
-    let resetsInSec = null;
-    if (resetRaw) {
-      const ts = Date.parse(resetRaw);
-      if (Number.isFinite(ts) && ts > 86400 * 1000 * 365) {
-        resetsInSec = Math.max(0, Math.round((ts - nowMs) / 1000));
-      }
-    }
-
-    const target = /gemini/i.test(group)
-      ? gemini
-      : /claude|gpt/i.test(group)
-        ? claudeGpt
-        : null;
-    if (!target) continue;
-
-    if (/five\s*hour|5h/i.test(label)) {
-      target.fiveHourRemainingPct = pct;
-      target.fiveHourResetsInSec = resetsInSec;
-      parsedAny = true;
-    } else if (/weekly|7d|week/i.test(label)) {
-      target.weeklyRemainingPct = pct;
-      target.weeklyResetsInSec = resetsInSec;
-      parsedAny = true;
-    }
-  }
-
-  if (!parsedAny) return null;
-  const agyLow = Number(policy?.agyLowQuotaPct) || DEFAULT_QUOTA_POLICY.agyLowQuotaPct;
-  const agyCrit = Math.min(10, agyLow);
-  const minGemini = Math.min(
-    gemini.fiveHourRemainingPct ?? Infinity,
-    gemini.weeklyRemainingPct ?? Infinity,
-  );
-  const pressure = !Number.isFinite(minGemini)
-    ? 'normal'
-    : minGemini <= agyCrit
-      ? 'critical'
-      : minGemini <= agyLow
-        ? 'low'
-        : 'normal';
-
-  return {
-    source: 'agy-cli',
-    gemini,
-    claudeGpt,
-    pressure,
-  };
-}
-
-function resolveAgyCommand(env = process.env) {
-  const override = env?.AGY_CLI_PATH?.trim();
-  if (override) return override;
-  if (isWindows) {
-    const localAppData = env?.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    const winCandidate = path.join(localAppData, 'agy', 'bin', 'agy.exe');
-    if (fs.existsSync(winCandidate)) return winCandidate;
-  } else {
-    const homeCandidate = path.join(os.homedir(), '.local', 'bin', 'agy');
-    if (fs.existsSync(homeCandidate)) return homeCandidate;
-  }
-  return 'agy';
-}
+export { parseAgyUsageOutput } from './agy-usage.mjs';
 
 function runAgyUsageCommand(env = process.env, timeoutMs = 12000) {
   return new Promise((resolve) => {
@@ -589,7 +503,7 @@ export function getPluginLifecycleMetadata({ pluginRoot = null, env = process.en
   const meta = readJsonFileQuiet(path.join(resolvedRoot, '.install-meta.json'));
 
   const name = String(meta?.name || manifest.name || 'codex-orchestrator');
-  const version = String(manifest.version || meta?.version || '1.2.0');
+  const version = String(manifest.version || meta?.version || '1.3.0');
   const installedAt =
     typeof meta?.installedAt === 'string' && meta.installedAt.trim() ? meta.installedAt : null;
 
@@ -677,6 +591,7 @@ export function createCodexBridgeServer({
   const driverManager = injectedDriverManager || createDriverManager({ stateStore, env });
 
   const sessionStartMs = Date.now();
+  const pendingStarts = new Set();
   const jobs = new Map(); // jobId -> runtime job state & promise
   const scopeRounds = new Map(); // `${workspaceHash}:${scopeKey}` -> current round count
   let lastOfficialRateLimits = null;
@@ -686,7 +601,7 @@ export function createCodexBridgeServer({
   const mcpServer = new McpServer(
     {
       name: 'codex-bridge',
-      version: '1.2.0',
+      version: '1.3.0',
     },
     {
       capabilities: {
@@ -948,11 +863,27 @@ export function createCodexBridgeServer({
     });
   }
 
-  async function startJobExecution(args, { mode = 'execute' } = {}) {
+  async function startJobExecution(args, options = {}) {
+    const pending = { conversationId: String(args.conversationId || 'default').trim() };
+    pending.whenCanceled = new Promise((resolve) => { pending.cancel = () => resolve(null); });
+    pendingStarts.add(pending);
+    try {
+      pending.promise = prepareJob(args, options, pending);
+      return await pending.promise;
+    } finally {
+      pendingStarts.delete(pending);
+    }
+  }
+
+  async function prepareJob(args, { mode = 'execute' }, pending) {
     // 1. Circuit breaker check
     let modelsInfo = cachedModels;
     if (!checkCircuitBreaker().blocked) {
-      [modelsInfo] = await Promise.all([refreshAvailableModels(), refreshQuota()]);
+      const refreshed = await Promise.race([
+        Promise.all([refreshAvailableModels(), refreshQuota()]), pending.whenCanceled,
+      ]);
+      if (!refreshed) return { rejected: true, payload: { status: 'canceled' } };
+      [modelsInfo] = refreshed;
     }
     const cb = checkCircuitBreaker();
     if (cb.blocked) {
@@ -1816,26 +1747,34 @@ export function createCodexBridgeServer({
     }
 
     if (action === 'cancel' || action === 'cancel_job') {
-      if (!jobId) return { ok: false, error: 'jobId is required for cancel.' };
-      const job = jobs.get(jobId);
+      let job = jobId && jobs.get(jobId);
+      if (!jobId) {
+        if (!args.conversationId) return { ok: false, error: 'Supply jobId or conversationId for cancel.' };
+        const starts = [...pendingStarts].filter((p) => p.conversationId === args.conversationId);
+        const matches = [...jobs.values()].filter((j) => j.conversationId === args.conversationId);
+        const active = matches.filter((j) => j.status === 'running');
+        if (starts.length + active.length > 1) return { ok: false, error: 'Multiple jobs match. Supply jobId.' };
+        if (starts.length) {
+          starts[0].cancel();
+          const started = await starts[0].promise;
+          if (started.rejected) return { ok: true, canceled: true, terminated: true };
+          job = started.job;
+        } else {
+          job = active[0] ?? matches.at(-1);
+        }
+        if (!job) return { ok: false, error: 'Unknown conversationId.' };
+      }
       if (!job) {
         stateStore.removeActiveJob(null, jobId);
         return { ok: true, canceled: true, jobId, note: 'Removed stale job record.' };
       }
-      job.abortController.abort();
-      if (job.threadId) {
-        await driverManager.interruptTurn(job.threadId).catch(() => false);
+      if (job.status === 'running') {
+        job.abortController.abort();
+        if (job.threadId) await driverManager.interruptTurn(job.threadId).catch(() => false);
       }
-      job.status = 'canceled';
-      job.phase = 'canceled';
-      job.finishedAt = Date.now();
       job.collected = true;
-      if (job.worktreeStatus !== 'pending_review') {
-        stateStore.removeActiveJob(job.conversationId, job.jobId);
-      } else {
-        persistJobState(job);
-      }
-      return { ok: true, canceled: true, jobId };
+      if (job.receipt && job.worktreeStatus !== 'pending_review') stateStore.removeActiveJob(job.conversationId, job.jobId);
+      return { ok: true, canceled: true, terminated: Boolean(job.receipt), jobId: job.jobId };
     }
 
     if (action === 'merge_worktree') {
@@ -2000,6 +1939,7 @@ export function createCodexBridgeServer({
           ])
           .describe('Management action to execute.'),
         jobId: z.string().optional().describe('Target jobId (for cancel / merge_worktree / discard_worktree).'),
+        conversationId: z.string().optional().describe('Owning conversation when canceling a job before its jobId is known.'),
         scopeKey: z.string().optional().describe('Target scopeKey or "*" (for reset_thread).'),
         cwd: z.string().optional().describe('Workspace path (optional override for worktree operations).'),
         worktreePath: z.string().optional().describe('Explicit worktree path.'),

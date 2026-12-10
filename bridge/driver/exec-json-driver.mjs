@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { snapshotDisabledFeatures } from './app-server-driver.mjs';
 import { resolveCodexCommand, spawnSafe } from '../platform.mjs';
 import {
   DriverUnavailableError,
@@ -108,6 +110,9 @@ export class ExecJsonDriver {
       throw new DriverUnavailableError(err?.message || 'Unable to resolve codex command.', {
         cause: err,
       });
+    }
+    if (resolved.useShell && (this.env.CODEX_GATEWAY_READ_ONLY === '1' || subArgs.includes('--strict-config'))) {
+      throw new Error('Snapshot reviews require a directly executable Codex CLI.');
     }
     const fullArgs = [...(resolved.baseArgs || []), ...subArgs];
     const spawnOpts = {
@@ -346,7 +351,7 @@ export class ExecJsonDriver {
     return this.cachedRateLimits;
   }
 
-  _buildExecArgs({ cwd, threadId, model, effort, sandbox }) {
+  _buildExecArgs({ cwd, threadId, model, effort, sandbox, restrictedReadOnly }) {
     const resolvedSandbox = sandbox === 'read-only' ? 'read-only' : 'workspace-write';
     const configArgs = [
       '-c',
@@ -362,6 +367,20 @@ export class ExecJsonDriver {
       configArgs.push('-c', `model_reasoning_effort="${effort}"`);
     }
 
+    if (restrictedReadOnly || this.env.CODEX_GATEWAY_READ_ONLY === '1') {
+      if (!cwd || !path.isAbsolute(cwd)) throw new Error('A snapshot directory is required.');
+      // This CLI treats sandbox_mode and default_permissions as mutually exclusive.
+      const args = ['exec', '--json', '--ephemeral', '--strict-config', '--ignore-user-config',
+        '--ignore-rules', '--skip-git-repo-check', '-C', cwd,
+        '-c', 'default_permissions="gateway-snapshot"',
+        '-c', `permissions.gateway-snapshot={filesystem={${JSON.stringify(cwd)}="read"},network={enabled=false}}`,
+        '-c', 'approval_policy="never"', '-c', 'web_search="disabled"',
+        '-c', 'mcp_servers={}'];
+      for (const feature of snapshotDisabledFeatures) args.push('--disable', feature);
+      if (effort && effort !== 'auto') args.push('-c', `model_reasoning_effort="${effort}"`);
+      if (model) args.push('-m', model);
+      return [...args, '-'];
+    }
     if (threadId) {
       // Note: `codex exec resume` (0.173.0) omits `-s`/`-C` flags; sandbox is enforced via `-c` and `cwd` via spawn.
       const args = ['exec', 'resume', '--json', '--skip-git-repo-check', ...configArgs];
@@ -391,12 +410,13 @@ export class ExecJsonDriver {
     model = null,
     effort = null,
     sandbox = 'workspace-write',
+    restrictedReadOnly = false,
     extraPath = null,
     onEvent = null,
     onActivity = null,
     signal = null,
   }) {
-    const args = this._buildExecArgs({ cwd, threadId, model, effort, sandbox });
+    const args = this._buildExecArgs({ cwd, threadId, model, effort, sandbox, restrictedReadOnly });
     const spawnEnv = buildEnvWithExtraPath(this.env, extraPath);
     const child = this._spawnCodex(args, { cwd, env: spawnEnv });
 

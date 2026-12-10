@@ -8,10 +8,10 @@
 
 Coordinate a single **Antigravity Superagent** with both **native AGY subagents (Gemini family)** and **offline Codex CLI workers (OpenAI Codex family)** — quota-aware, conversation-isolated, zero always-on rules, zero HTTP ports.
 
-[![Version](https://img.shields.io/badge/version-1.2.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.3.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#installation--lifecycle-management)
-[![Tests](https://img.shields.io/badge/tests-86%20passing-16a34a?style=flat-square)](#development-build--testing)
+[![Tests](https://img.shields.io/badge/tests-117%20passing-16a34a?style=flat-square)](#development-build--testing)
 
 [简体中文](README.md) · **English**
 
@@ -128,6 +128,21 @@ The interactive menu inspects your local environment (Node, Git, Codex CLI auth,
 
 ### 2. Direct CLI Commands
 
+The default install registers `agy-orch` and its compatibility alias `codex-orch`. From the repo root you can also run `npm run agy-orch -- <command>`.
+
+```bash
+agy-orch config --get --json
+agy-orch config --gateway-threshold 30 --agy-account work
+agy-orch watch --once --no-quota
+agy-orch gateway --help
+agy-orch plugin status
+agy-orch agy-mcp
+```
+
+`config` reads `$PLUGIN_DATA/config.json` and the Gateway state. Its interactive menu edits model, effort, and quota policy. Use `--gateway-threshold` to set the approval threshold (0–100) for the selected AGY account (default `default`). `watch` shows the Gateway project count, pending approval count, and task IDs below IDE activity. Both commands accept `--data-dir` and `--gateway-data-dir`. Gateway state defaults to `~/.gemini-codex-gateway`.
+
+`plugin` handles install, update, uninstall, status, and doctor. `agy-mcp` starts the AGY worker Stdio server for Codex CLI or another MCP host. With a copy install, run Gateway commands from the source checkout or the standalone bundle. [Gemini Gateway guide](gemini-gateway/README.md)
+
 | Command | Equivalent | What It Does |
 | :--- | :--- | :--- |
 | `npm run plugin` | `node scripts/manage.mjs` | Opens the interactive TUI lifecycle menu |
@@ -136,8 +151,8 @@ The interactive menu inspects your local environment (Node, Git, Codex CLI auth,
 | `npm run plugin:status` | `node scripts/manage.mjs status` | Prints mount mode (`copy` / `dev-link`), version, paths, and whether the source repo has unsynced edits (`--json` supported) |
 | `npm run plugin:doctor` | `node scripts/manage.mjs doctor` | Checks Node / npm / Git / Codex CLI auth / runtime files / zero `rules/AGENTS.md` invariant / `agy plugin validate --strict` |
 | `npm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | Removes the plugin mount while **preserving** `$PLUGIN_DATA` (configs, threads, logs, metrics) by default; pass `--purge-data` to delete plugin data too |
-| `npm run plugin:config` | `codex-orch config` | **0-token** interactive TUI or scriptable CLI to update global model, effort & quota policy (syncs instantly with IDE and `agy-cli`) |
-| `npm run plugin:watch` | `codex-orch watch` | **0-token** 1s live ANSI terminal dashboard (dual quota bars, live Active `THINKING`/`STEPS`/`OUTPUT`, pending worktrees, threads — ideal alongside `agy-cli`) |
+| `npm run plugin:config` | `node bridge/cli.mjs config` | Reads or updates shared plugin config |
+| `npm run plugin:watch` | `node bridge/cli.mjs watch` | Monitors IDE and `agy-cli` jobs |
 
 ### 3. Mount Modes: Copy vs. Dev-Link
 
@@ -164,8 +179,8 @@ The interactive menu inspects your local environment (Node, Git, Codex CLI auth,
 
 ### 3. Using & Monitoring in `agy-cli` (Terminal)
 `agy-cli` runs `/codex`, `/codex-off`, `/codex-config`, all 5 lifecycle hooks, and the MCP bridge natively with dual-entry configuration and dual-track visibility:
-- **Global Config Anytime**: Run `/codex-config` right inside `agy-cli` chat (no `/codex` unlock required, e.g. `/codex-config model=auto effort=auto fallback=gpt-6.1-terra`) or run zero-token **`codex-orch config`** from any project terminal—changes write atomically to `$PLUGIN_DATA/config.json` and sync immediately with Antigravity IDE.
-- **Dual-Track Live Visibility**: Chat receives 0-token rich Markdown progress cards (`objective`, `THINKING` summary, recent `STEPS`, and live tokens) automatically, while a split terminal running **`codex-orch watch`** streams a 1s live ANSI monitor (`q` quit, `r` refresh quota, `c` config).
+- **Global Config Anytime**: Run `/codex-config` right inside `agy-cli` chat (no `/codex` unlock required, e.g. `/codex-config model=auto effort=auto fallback=gpt-6.1-terra`) or run zero-token **`agy-orch config`** from any project terminal. Plugin changes write atomically to `$PLUGIN_DATA/config.json` and sync immediately with Antigravity IDE.
+- **Dual-Track Live Visibility**: Chat receives 0-token rich Markdown progress cards (`objective`, `THINKING` summary, recent `STEPS`, and live tokens) automatically, while a split terminal running **`agy-orch watch`** streams a 1s live ANSI monitor (`q` quit, `r` refresh quota, `c` config).
 
 ### 4. Automatic 3-Way Task Routing
 
@@ -232,11 +247,12 @@ Run from the repository root:
 
 ```bash
 npm run build:ui        # Rebuild single-file bridge/ui/dist/console.html (<200KB) via esbuild
-npm test                # Run the full node:test suite
+npm test                # Run bridge tests, including the unified CLI
+npm run test:all        # Run bridge and Gateway tests
 npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 ```
 
-### Automated Test Suites (`bridge/test/` · 77/77 Passing)
+### Automated Test Suites (`bridge/test/`)
 
 | Suite | Coverage |
 | :--- | :--- |
@@ -247,11 +263,14 @@ npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | Real Stdio JSON-RPC client verification: stdout purity, exact 10 registered tools (`codex-orchestrator` `aux_pane` entrypoint + 4 `visibility: ["app"]` tools), `ui://codex/console.html` serving, default high-effort fallback & custom quota routing, per-`conversationId` thread isolation, and full dispatch/collect/merge flows |
 | [`manage.test.mjs`](bridge/test/manage.test.mjs) | Lifecycle manager tests: clean runtime `copy` staging, fast incremental `update` skipping `npm ci` on matching lock hash, stale file pruning, safe `uninstall` (preserve vs `--purge-data`), non-destructive `dev-link` `plugins.json`, and `agy plugin validate --strict` (0 findings) |
 | [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | Single-file UI bundle size (`<200KB`), `default-src 'none'` CSP check, zero emojis, zero `sidecar://`, zero browser storage, SEP-1865 tokens, `assets/logo.svg`, `skills/codex` / `codex-off` / `codex-config` frontmatter validation, absence of `rules/AGENTS.md`, and zero `console.log` invariant |
-| [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs` (`codex-orch config` / `watch`) shared data-dir resolution, atomic `config.json` writes & policy normalization, single-frame ANSI dashboard rendering, AGY quota parsing, interactive controls, and zero `console.log`/zero-emoji audit |
+| [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs` data-dir resolution, atomic `config.json` writes, watch rendering, and interactive controls |
+| [`unified-cli.test.mjs`](bridge/test/unified-cli.test.mjs) | Unified config, Gateway approval monitoring, command delegation, and AGY MCP Stdio |
 
 ---
 
 ## Repository Layout
+
+In Plan A, Gemini Gateway reuses the Codex drivers and shares the AGY worker with the Stdio MCP server. The unified CLI reads the IDE and Gateway state from their respective directories.
 
 ```text
 codex-orchestrator/
@@ -268,7 +287,12 @@ codex-orchestrator/
 │   ├── codex-off/SKILL.md             # Native /codex-off disable skill (/ autocomplete)
 │   └── codex-config/SKILL.md          # Native /codex-config global config skill (IDE & agy-cli)
 ├── agents/                            # Static AGY subagent templates (repo-researcher / frontend-ui)
-└── bridge/                            # Pure ESM Node.js >=20 MCP server, drivers, hooks, tests & UI
+├── bridge/                            # Antigravity /codex MCP, drivers, hooks & sidebar
+├── gemini-gateway/                    # Gemini Apps MCP Gateway
+└── packages/
+    ├── core/                          # Shared platform, state & quota code
+    ├── agy-worker/                    # AGY worker & Stdio MCP server
+    └── cli/                           # Unified agy-orch CLI
 ```
 
 ---

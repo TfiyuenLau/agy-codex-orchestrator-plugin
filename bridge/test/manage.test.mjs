@@ -12,6 +12,7 @@ import {
   uninstallPlugin,
   getPluginStatus,
   validateWithAgy,
+  computeLockHash,
   META_FILENAME,
 } from '../../scripts/manage.mjs';
 
@@ -82,6 +83,8 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
       'bridge/driver/interface.mjs',
       'bridge/hooks/session-gate.mjs',
       'bridge/ui/dist/console.html',
+      'packages/cli/index.mjs',
+      'gemini-gateway/store.mjs',
       META_FILENAME,
     ]) {
       assert.equal(
@@ -92,7 +95,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     }
 
     // Excluded dev/non-runtime files MUST NOT be copied
-    for (const excluded of ['docs', 'scripts', 'bridge/test', 'bridge/ui/src']) {
+    for (const excluded of ['docs', 'scripts', 'bridge/test', 'bridge/ui/src', 'gemini-gateway/cli.mjs']) {
       assert.equal(
         fs.existsSync(path.join(targetDir, ...excluded.split('/'))),
         false,
@@ -131,6 +134,52 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     assert.equal(st.parsed?.version, meta.version);
     assert.equal(st.parsed?.updateAvailable, false);
     assert.equal(st.parsed?.depsUpToDate, true);
+  });
+
+  it('stages the unified CLI and installs and removes both global shims without reinstalling dependencies', async () => {
+    const targetDir = path.join(tmpRoot, 'shim install');
+    const binDir = path.join(tmpRoot, 'test-bin');
+    const pluginsJsonPath = path.join(tmpRoot, 'shim-plugins.json');
+    const dataDir = path.join(tmpRoot, 'shim-data');
+    const gatewayDir = path.join(tmpRoot, 'shim-gateway');
+    const options = { sourceDir: REPO_ROOT, targetDir, binDir, pluginsJsonPath, dataDirs: [dataDir], noRefresh: true };
+    fs.mkdirSync(path.join(targetDir, 'bridge', 'node_modules'), { recursive: true });
+    fs.writeFileSync(path.join(targetDir, META_FILENAME), JSON.stringify({ lockHash: computeLockHash(REPO_ROOT) }));
+
+    const result = await installPlugin({ ...options, skipBuild: true, skipValidate: true });
+    assert.equal(result.depsSkipped, true);
+    assert.equal(result.cliShim.installed, true);
+    assert.equal(result.cliShim.command, 'agy-orch');
+    assert.deepEqual(result.cliShim.commands, ['agy-orch', 'codex-orch']);
+    const isWindows = process.platform === 'win32';
+    assert.equal(result.cliShim.paths.length, isWindows ? 4 : 2);
+    for (const shim of result.cliShim.paths) {
+      assert.match(fs.readFileSync(shim, 'utf8'), /shim install[\\/]packages[\\/]cli[\\/]index\.mjs/);
+    }
+    for (const name of result.cliShim.commands) {
+      const executable = isWindows ? process.env.ComSpec || 'cmd.exe' : path.join(binDir, name);
+      const args = isWindows ? ['/d', '/c', `${name}.cmd`, '--help'] : ['--help'];
+      const help = spawnSync(executable, args, { cwd: binDir, encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+      assert.equal(help.status, 0, help.stderr || help.error?.message);
+      assert.match(help.stdout, /Usage: agy-orch/);
+    }
+
+    const entry = path.join(targetDir, 'packages', 'cli', 'index.mjs');
+    const run = (...args) => spawnSync(process.execPath, [entry, ...args], { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+    const config = run('config', '--get', '--json', '--data-dir', dataDir, '--gateway-data-dir', gatewayDir);
+    assert.equal(config.status, 0, config.stderr);
+    assert.equal(JSON.parse(config.stdout).gateway.approvalThreshold, 25);
+    const plugin = run('plugin', 'status', '--json', `--target=${targetDir}`, `--plugins-json=${pluginsJsonPath}`);
+    assert.equal(plugin.status, 0, plugin.stderr);
+    assert.equal(JSON.parse(plugin.stdout).installed, true);
+    const gateway = run('gateway', '--help');
+    assert.equal(gateway.status, 1);
+    assert.match(gateway.stderr, /dist\/gemini-gateway/);
+    assert.ok(gateway.stderr.includes(REPO_ROOT));
+
+    const removed = await uninstallPlugin(options);
+    assert.deepEqual(removed.cliShim.paths, result.cliShim.paths);
+    assert.ok(result.cliShim.paths.every((shim) => !fs.existsSync(shim)));
   });
 
   it('fast incremental update syncs modified runtime file, prunes stale files, and skips npm ci when lockHash matches', { skip: skipPackageInstall }, async () => {

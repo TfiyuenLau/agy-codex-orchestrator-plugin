@@ -8,10 +8,10 @@
 
 以 **单模型 Superagent 主控** 统一编排 **AGY 原生子代理（Gemini 模型族）** 与 **Codex 离线子代理（OpenAI Codex CLI）** 的异构单跳协同插件。
 
-[![Version](https://img.shields.io/badge/version-1.2.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.3.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#安装与生命周期管理)
-[![Tests](https://img.shields.io/badge/tests-86%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
+[![Tests](https://img.shields.io/badge/tests-117%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
 
 **简体中文** · [English](README_en.md)
 
@@ -128,6 +128,21 @@ npm run plugin
 
 ### 2. 直达命令行（CLI / CI 友好）
 
+默认安装会注册 `agy-orch` 和兼容别名 `codex-orch`。也可在仓库根目录用 `npm run agy-orch -- <命令>`。
+
+```bash
+agy-orch config --get --json
+agy-orch config --gateway-threshold 30 --agy-account work
+agy-orch watch --once --no-quota
+agy-orch gateway --help
+agy-orch plugin status
+agy-orch agy-mcp
+```
+
+`config` 读取 `$PLUGIN_DATA/config.json` 和 Gateway 状态，交互菜单编辑模型、思考档位和额度策略。`--gateway-threshold` 为指定 AGY 账号设置审批阈值（0–100，账号默认为 `default`）。`watch` 在 IDE 任务下方显示 Gateway 项目数、待审批数和任务 ID。两条命令均支持 `--data-dir` 和 `--gateway-data-dir`，Gateway 默认使用 `~/.gemini-codex-gateway`。
+
+`plugin` 提供安装、更新、卸载、状态和体检。`agy-mcp` 为 Codex CLI 等 MCP 宿主启动 Stdio 服务。拷贝安装可通过源仓库运行 Gateway 命令，也可使用独立发行包。[Gemini Gateway 指南](gemini-gateway/README.md)
+
 | 命令 | 等价调用 | 功能说明 |
 | :--- | :--- | :--- |
 | `npm run plugin` | `node scripts/manage.mjs` | 打开交互式终端管理菜单 |
@@ -136,8 +151,8 @@ npm run plugin
 | `npm run plugin:status` | `node scripts/manage.mjs status` | 查看当前挂载模式（`copy` / `dev-link`）、版本、路径及源仓库是否存在未同步变更（支持 `--json`） |
 | `npm run plugin:doctor` | `node scripts/manage.mjs doctor` | 全链路体检：Node / npm / Git / Codex CLI 登录态 / 运行时完整性 / 零 `rules/AGENTS.md` 红线 / `agy plugin validate --strict` |
 | `npm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | 安全卸载挂载；**默认保留** `$PLUGIN_DATA` 历史配置、线程与日志（如需彻底清理请追加 `--purge-data`） |
-| `npm run plugin:config` | `codex-orch config` | **0 模型 Token** 交互式/命令行修改全局模型、思考档位与双订阅额度 Policy（与 IDE / `agy-cli` 实时同步） |
-| `npm run plugin:watch` | `codex-orch watch` | **0 模型 Token** 1 秒实时 ANSI 终端看板（同屏展示双订阅额度、Active 任务思考摘要/操作时间线/输出与 Worktrees，适合 `agy-cli` 分屏监控） |
+| `npm run plugin:config` | `node bridge/cli.mjs config` | 读取或修改共享插件配置 |
+| `npm run plugin:watch` | `node bridge/cli.mjs watch` | 查看 IDE 和 `agy-cli` 任务 |
 
 ### 3. 两种挂载模式对比
 
@@ -164,8 +179,8 @@ npm run plugin
 
 ### 第三步：在 `agy-cli` 纯终端中使用与可视化监控
 `agy-cli` 完整支持 `/codex`、`/codex-off`、`/codex-config`、全部 Hooks 与 MCP 编排，并提供双入口配置与双轨可视化：
-- **随时全局改配置**：在 `agy-cli` 对话中输入 `/codex-config`（无需先开启 `/codex`）如 `/codex-config model=auto effort=auto fallback=gpt-6.1-terra`，或在任意目录终端执行 `codex-orch config`（0 模型 Token），改完自动与 IDE 侧边栏全局同步。
-- **双轨实时监看**：对话流内 `PostInvocation` 自动输出 0 Token 富进度卡片（含 `objective`、`THINKING` 摘要、最近 4 步 `STEPS` 与实时 Token）；如需连续动态观察，在分屏终端执行 **`codex-orch watch`** 即可获得 1 秒刷新的 ANSI 实时监控看板（`q` 退出、`r` 刷新额度、`c` 快速改配置）。
+- **随时全局改配置**：在 `agy-cli` 对话中输入 `/codex-config`（无需先开启 `/codex`）如 `/codex-config model=auto effort=auto fallback=gpt-6.1-terra`，或在任意目录终端执行 `agy-orch config`（0 模型 Token），改完自动与 IDE 侧边栏全局同步。
+- **双轨实时监看**：对话流内 `PostInvocation` 自动输出 0 Token 富进度卡片（含 `objective`、`THINKING` 摘要、最近 4 步 `STEPS` 与实时 Token）；如需连续动态观察，在分屏终端执行 **`agy-orch watch`** 即可获得 1 秒刷新的 ANSI 实时监控看板（`q` 退出、`r` 刷新额度、`c` 快速改配置）。
 
 ### 第四步：任务自动三路路由参考
 
@@ -232,11 +247,12 @@ flowchart TB
 
 ```bash
 npm run build:ui        # 使用 esbuild 重建单文件 bridge/ui/dist/console.html (<200KB)
-npm test                # 运行全部 node:test 自动化测试套件
+npm test                # 运行 bridge 测试（含统一 CLI）
+npm run test:all        # 运行 bridge 和 Gateway 测试
 npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --strict
 ```
 
-### 自动化测试套件（`bridge/test/` · 77/77 通过）
+### 自动化测试套件（`bridge/test/`）
 
 | 测试文件 | 覆盖范围与验证要点 |
 | :--- | :--- |
@@ -247,11 +263,14 @@ npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --s
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | 真实 Stdio JSON-RPC 客户端联调：Stdout 纯净度、10 个工具与 `codex-orchestrator` `aux_pane` 元数据、`ui://codex/console.html` 资源读取、低额度默认高思考与自定义降级路由、按 `conversationId` 线程隔离及完整派活-回收-合入闭环 |
 | [`manage.test.mjs`](bridge/test/manage.test.mjs) | `scripts/manage.mjs` 全流程实测：纯净拷贝挂载、跳过重复 `npm ci` 的秒级增量更新、过期残留清理、保留数据与 `--purge-data` 卸载、无损 `dev-link` 与 `agy plugin validate --strict` 零告警验证 |
 | [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | 单文件 UI 包体积（`<200KB`）、严格 `default-src 'none'` CSP、零 Emoji、零 `sidecar://`、零浏览器存储、SEP-1865 变量回退、`assets/logo.svg`、`skills/codex` / `codex-off` / `codex-config` 元数据校验、零 `rules/AGENTS.md` 与零 `console.log` 审计 |
-| [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs`（`codex-orch config` / `watch`）数据目录发现、全局 `config.json` 原子写入与归一化、单帧实时看板渲染、AGY 额度解析、交互快捷键与零 `console.log`/零 Emoji 校验 |
+| [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs` 的数据目录发现、`config.json` 原子写入、看板渲染与交互快捷键 |
+| [`unified-cli.test.mjs`](bridge/test/unified-cli.test.mjs) | 统一配置、Gateway 审批监看、子命令转发与 AGY MCP Stdio 会话 |
 
 ---
 
 ## 仓库结构
+
+Plan A 让 Gemini Gateway 复用 Codex 驱动，并与 Stdio MCP 服务共用 AGY 执行器。统一 CLI 从 IDE 和 Gateway 各自的数据目录读取状态。
 
 ```text
 codex-orchestrator/
@@ -268,7 +287,12 @@ codex-orchestrator/
 │   ├── codex-off/SKILL.md             # /codex-off 原生斜杠关闭技能（支持 / 高亮补全）
 │   └── codex-config/SKILL.md          # /codex-config 全局模型与额度策略配置技能（IDE / agy-cli 互通）
 ├── agents/                            # 静态 AGY 子代理模板（repo-researcher / frontend-ui）
-└── bridge/                            # 纯 ESM Node.js >=20 MCP 服务、双驱动、Hook、测试与侧栏 UI
+├── bridge/                            # Antigravity /codex MCP、驱动、Hook 与侧栏 UI
+├── gemini-gateway/                    # Gemini Apps MCP 网关
+└── packages/
+    ├── core/                          # 共享平台、状态和额度逻辑
+    ├── agy-worker/                    # AGY 执行器与 Stdio MCP 服务
+    └── cli/                           # agy-orch 统一 CLI
 ```
 
 ---

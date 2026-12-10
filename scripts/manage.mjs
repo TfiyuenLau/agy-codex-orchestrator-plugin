@@ -20,6 +20,7 @@ export const DEFAULT_PLUGIN_NAME = 'codex-orchestrator';
 export const DEFAULT_MCP_SERVER_NAME = 'codex-orchestrator_bridge';
 export const META_FILENAME = '.install-meta.json';
 
+const CLI_COMMANDS = ['agy-orch', 'codex-orch'];
 const isWindows = process.platform === 'win32';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -226,6 +227,21 @@ export function collectRuntimeFiles(sourceDir = REPO_ROOT) {
     }
   }
 
+  for (const dir of ['packages/core', 'packages/agy-worker', 'packages/cli']) {
+    const packageDir = path.join(root, dir);
+    if (!fs.existsSync(packageDir)) continue;
+    for (const entry of fs.readdirSync(packageDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.mjs') && !entry.name.endsWith('.test.mjs')) {
+        files.add(`${dir}/${entry.name}`);
+      }
+    }
+  }
+
+  // The unified CLI reads Gateway state even when the Gateway server is installed separately.
+  if (fs.existsSync(path.join(root, 'gemini-gateway', 'store.mjs'))) {
+    files.add('gemini-gateway/store.mjs');
+  }
+
   return [...files].sort();
 }
 
@@ -406,22 +422,21 @@ function syncGlobalCliShim(cliScriptPath, { enabled = true, binDir = null } = {}
   try {
     fs.mkdirSync(targetBin, { recursive: true });
     const absScript = path.resolve(cliScriptPath);
-    const posixScript = absScript.replace(/\\/g, '/');
+    const shellScript = (isWindows ? absScript.replaceAll('\\', '/') : absScript).replaceAll("'", "'\\''");
     const paths = [];
-    if (isWindows) {
-      const cmdPath = path.join(targetBin, 'codex-orch.cmd');
-      fs.writeFileSync(cmdPath, `@echo off\r\nnode "${absScript}" %*\r\n`, 'utf8');
-      paths.push(cmdPath);
-      const shPath = path.join(targetBin, 'codex-orch');
-      fs.writeFileSync(shPath, `#!/bin/sh\nexec node "${posixScript}" "$@"\n`, 'utf8');
-      paths.push(shPath);
-    } else {
-      const shPath = path.join(targetBin, 'codex-orch');
-      fs.writeFileSync(shPath, `#!/bin/sh\nexec node "${posixScript}" "$@"\n`, 'utf8');
-      fs.chmodSync(shPath, 0o755);
+    for (const command of CLI_COMMANDS) {
+      if (isWindows) {
+        const cmdPath = path.join(targetBin, `${command}.cmd`);
+        const cmdScript = absScript.replaceAll('%', '%%');
+        fs.writeFileSync(cmdPath, `@echo off\r\nsetlocal DisableDelayedExpansion\r\nnode "${cmdScript}" %*\r\n`, 'utf8');
+        paths.push(cmdPath);
+      }
+      const shPath = path.join(targetBin, command);
+      fs.writeFileSync(shPath, `#!/bin/sh\nexec node '${shellScript}' "$@"\n`, 'utf8');
+      if (!isWindows) fs.chmodSync(shPath, 0o755);
       paths.push(shPath);
     }
-    return { installed: true, command: 'codex-orch', binDir: targetBin, paths };
+    return { installed: true, command: CLI_COMMANDS[0], commands: [...CLI_COMMANDS], binDir: targetBin, paths };
   } catch (err) {
     return { installed: false, error: err?.message || String(err) };
   }
@@ -432,12 +447,15 @@ function removeGlobalCliShim({ enabled = true, binDir = null } = {}) {
   const targetBin = resolveGlobalBinDir(binDir);
   if (!targetBin) return { removed: false, skipped: true };
   const removed = [];
-  for (const name of isWindows ? ['codex-orch.cmd', 'codex-orch'] : ['codex-orch']) {
+  const names = isWindows ? CLI_COMMANDS.flatMap((name) => [`${name}.cmd`, name]) : CLI_COMMANDS;
+  for (const name of names) {
     const full = path.join(targetBin, name);
     if (fs.existsSync(full)) {
       try {
-        const content = fs.readFileSync(full, 'utf8');
-        if (content.includes('bridge/cli.mjs') || content.includes('bridge\\cli.mjs')) {
+        const content = fs.readFileSync(full, 'utf8').replaceAll('\\', '/');
+        const unifiedShim = /^(?:exec )?node ['"][^\r\n]*\/packages\/cli\/index\.mjs['"] /m.test(content);
+        const legacyShim = name.startsWith('codex-orch') && /^(?:exec )?node "[^\r\n]*\/bridge\/cli\.mjs" /m.test(content);
+        if (unifiedShim || legacyShim) {
           fs.rmSync(full, { force: true });
           removed.push(full);
         }
@@ -714,7 +732,7 @@ export async function installPlugin(options = {}) {
 
     const linkResult = upsertDevLinkEntry(pluginsJsonPath, sourceDir);
     const shouldSyncShim = Boolean(options.binDir || (!options.targetDir && !options.pluginsJsonPath));
-    const cliShim = syncGlobalCliShim(path.join(sourceDir, 'bridge', 'cli.mjs'), {
+    const cliShim = syncGlobalCliShim(path.join(sourceDir, 'packages', 'cli', 'index.mjs'), {
       enabled: shouldSyncShim,
       binDir: options.binDir || null,
     });
@@ -854,7 +872,7 @@ export async function installPlugin(options = {}) {
   writeAtomicJson(path.join(targetDir, META_FILENAME), meta);
 
   const shouldSyncShim = Boolean(options.binDir || (!options.targetDir && !options.pluginsJsonPath));
-  const cliShim = syncGlobalCliShim(path.join(targetDir, 'bridge', 'cli.mjs'), {
+  const cliShim = syncGlobalCliShim(path.join(targetDir, 'packages', 'cli', 'index.mjs'), {
     enabled: shouldSyncShim,
     binDir: options.binDir || null,
   });
@@ -949,6 +967,7 @@ export async function uninstallPlugin(options = {}) {
     purgeData,
     purgedDataDirs,
     preservedDataDirs,
+    cliShim,
     agyLive,
   };
 }

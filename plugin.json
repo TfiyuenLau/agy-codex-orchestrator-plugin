@@ -1,7 +1,7 @@
 {
   "name": "codex-orchestrator",
   "displayName": "codex-orchestrator",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Standalone /codex orchestration mode coordinating heterogeneous offline Codex CLI and native Gemini subagents from a single AGY master session.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { resolveCodexCommand, spawnSafe } from '../platform.mjs';
 import {
   DriverUnavailableError,
@@ -11,6 +13,7 @@ import {
   summarizeActivityFromItem,
 } from './interface.mjs';
 
+export const snapshotDisabledFeatures = ['hooks', 'plugins', 'apps', 'browser_use', 'computer_use', 'multi_agent', 'multi_agent_v2'];
 const DEFAULT_CLIENT_INFO = {
   name: 'codex-orchestrator',
   title: 'Codex Orchestrator',
@@ -280,6 +283,7 @@ export class AppServerDriver {
     if (method === 'turn/started') {
       if (params.turn?.id && !ctx.turnId) {
         ctx.turnId = params.turn.id;
+        if (ctx.pendingInterrupt) void this.interruptTurn(threadId);
       }
       ctx.emitActivity({ phase: 'starting', liveActivity: 'Starting Codex turn' });
       return;
@@ -519,6 +523,11 @@ export class AppServerDriver {
       }
 
       const fullArgs = [...(resolved.baseArgs || []), 'app-server', '--stdio'];
+      if (this.env.CODEX_GATEWAY_READ_ONLY === '1') {
+        if (resolved.useShell) throw new Error('Snapshot reviews require a directly executable Codex CLI.');
+        fullArgs.push('--strict-config', '-c', 'mcp_servers={}');
+        for (const feature of snapshotDisabledFeatures) fullArgs.push('--disable', feature);
+      }
       const spawnOpts = {
         env: this.env,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -570,7 +579,7 @@ export class AppServerDriver {
           {
             clientInfo: this.clientInfo,
             capabilities: {
-              experimentalApi: false,
+              experimentalApi: this.env.CODEX_GATEWAY_READ_ONLY === '1',
               requestAttestation: false,
             },
           },
@@ -745,11 +754,23 @@ export class AppServerDriver {
     model = null,
     effort = null,
     sandbox = 'workspace-write',
+    restrictedReadOnly = false,
     extraPath = null,
     onEvent = null,
     onActivity = null,
     signal = null,
   }) {
+    if (restrictedReadOnly && this.env.CODEX_GATEWAY_READ_ONLY !== '1') {
+      const isolated = new AppServerDriver({
+        env: { ...this.env, CODEX_GATEWAY_READ_ONLY: '1' },
+        spawnFn: this.spawnFn, resolveCommandFn: this.resolveCommandFn, clientInfo: this.clientInfo,
+        initTimeoutMs: this.initTimeoutMs, requestTimeoutMs: this.requestTimeoutMs,
+      });
+      try { return await isolated.runTurn({ cwd, prompt, model, effort, signal, onEvent, onActivity }); }
+      finally { await isolated.dispose(); }
+    }
+    const restricted = this.env.CODEX_GATEWAY_READ_ONLY === '1';
+    if (restricted && (!cwd || !path.isAbsolute(cwd))) throw new Error('A snapshot directory is required.');
     await this.ensureInitialized();
 
     const resolvedSandbox = sandbox === 'read-only' ? 'read-only' : 'workspace-write';
@@ -762,7 +783,22 @@ export class AppServerDriver {
     });
 
     let threadRes;
-    if (threadId) {
+    const profile = restricted && `gateway-${randomUUID()}`;
+    if (restricted) {
+      // Legacy SandboxPolicy.readOnly permits host reads. Select a named profile at both boundaries.
+      delete configOverrides.sandbox_mode;
+      threadRes = await this._sendRequest('thread/start', {
+        cwd, model, approvalPolicy: 'never', ephemeral: true, permissions: profile,
+        config: {
+          ...configOverrides,
+          permissions: { [profile]: { filesystem: { [cwd]: 'read' }, network: { enabled: false } } },
+          default_permissions: profile,
+        },
+      });
+      if (threadRes?.activePermissionProfile?.id !== profile) {
+        throw new Error('Codex did not activate the gateway snapshot permission profile.');
+      }
+    } else if (threadId) {
       try {
         threadRes = await this._sendRequest('thread/resume', {
           threadId,
@@ -840,6 +876,7 @@ export class AppServerDriver {
         cleanupAbort: null,
       };
 
+      this.activeTurns.set(resolvedThreadId, ctx);
       if (signal) {
         const onAbort = () => {
           ctx.interrupted = true;
@@ -853,14 +890,12 @@ export class AppServerDriver {
         }
       }
 
-      this.activeTurns.set(resolvedThreadId, ctx);
-
       const turnParams = {
         threadId: resolvedThreadId,
         input: [{ type: 'text', text: String(prompt ?? ''), text_elements: [] }],
         cwd,
         approvalPolicy: 'never',
-        sandboxPolicy,
+        ...(restricted ? { permissions: profile } : { sandboxPolicy }),
       };
       if (model) {
         turnParams.model = model;
@@ -869,7 +904,7 @@ export class AppServerDriver {
         turnParams.effort = effort;
       }
 
-      this._sendRequest('turn/start', turnParams)
+      this._sendRequest('turn/start', turnParams, restricted ? 0 : this.requestTimeoutMs)
         .then((turnRes) => {
           const startedTurn = turnRes?.turn || {};
           if (startedTurn.id) {
