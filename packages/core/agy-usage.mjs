@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_QUOTA_POLICY } from './state-store.mjs';
 import { isWindows } from './platform.mjs';
+
+const DEFAULT_AGY_WARN_PCT = 25;
 
 export function parseAgyUsageWindows(text, nowMs = Date.now()) {
   if (!text || typeof text !== 'string') return null;
@@ -60,11 +61,11 @@ export function parseAgyUsageWindows(text, nowMs = Date.now()) {
   return parsedAny ? { source: 'agy-cli', gemini: hasGemini ? gemini : null, claudeGpt } : null;
 }
 
-export function parseAgyUsageOutput(text, policy = DEFAULT_QUOTA_POLICY, nowMs = Date.now()) {
+export function parseAgyUsageOutput(text, policy = null, nowMs = Date.now()) {
   const windows = parseAgyUsageWindows(text, nowMs);
   if (!windows?.gemini) return windows && { ...windows, pressure: 'unknown' };
   const { gemini } = windows;
-  const agyLow = Number(policy?.agyLowQuotaPct) || DEFAULT_QUOTA_POLICY.agyLowQuotaPct;
+  const agyLow = Number(policy?.agyLowQuotaPct) || DEFAULT_AGY_WARN_PCT;
   const agyCrit = Math.min(10, agyLow);
   const minGemini = Math.min(
     gemini.fiveHourRemainingPct ?? Infinity,

@@ -2,54 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { normalizeRoutingProfile } from './model-routing.mjs';
 import { normalizePathForCompare } from './platform.mjs';
 
 const RETRYABLE_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
-
-export const DEFAULT_QUOTA_POLICY = Object.freeze({
-  codexLowQuotaPct: 25,
-  codexCriticalQuotaPct: 10,
-  codexFallbackModel: null,
-  codexFallbackEffort: 'high',
-  agyLowQuotaPct: 25,
-  agyFallbackSubagentModel: 'flash',
-});
-
-const AGY_FALLBACK_MODELS = ['flash', 'flash_lite', 'pro', 'inherit'];
-
-function quotaPercent(value, previous, fallback, max) {
-  const percent = Number.isFinite(value) ? value : Number.isFinite(previous) ? previous : fallback;
-  return Math.max(1, Math.min(max, Math.round(percent)));
-}
-
-function quotaModel(value) {
-  if (typeof value === 'string') return value.trim() || null;
-  return value === null ? null : undefined;
-}
-
-function quotaEffort(value) {
-  const effort = typeof value === 'string' ? value.trim().toLowerCase() : '';
-  return /^[a-z0-9_-]{1,32}$/.test(effort) ? effort : undefined;
-}
-
-export function normalizeQuotaPolicy(raw, base = DEFAULT_QUOTA_POLICY) {
-  const defaults = DEFAULT_QUOTA_POLICY;
-  const codexLowQuotaPct = quotaPercent(raw?.codexLowQuotaPct, base?.codexLowQuotaPct, defaults.codexLowQuotaPct, 80);
-  const codexCriticalQuotaPct = quotaPercent(
-    raw?.codexCriticalQuotaPct, base?.codexCriticalQuotaPct, defaults.codexCriticalQuotaPct, 50,
-  );
-  const agyFallbackSubagentModel = [raw?.agyFallbackSubagentModel, base?.agyFallbackSubagentModel]
-    .find((model) => AGY_FALLBACK_MODELS.includes(model)) ?? defaults.agyFallbackSubagentModel;
-  const model = quotaModel(raw?.codexFallbackModel);
-  return {
-    codexLowQuotaPct,
-    codexCriticalQuotaPct: Math.min(codexCriticalQuotaPct, codexLowQuotaPct),
-    codexFallbackModel: model !== undefined ? model : quotaModel(base?.codexFallbackModel) ?? defaults.codexFallbackModel,
-    codexFallbackEffort: quotaEffort(raw?.codexFallbackEffort) ?? quotaEffort(base?.codexFallbackEffort) ?? defaults.codexFallbackEffort,
-    agyLowQuotaPct: quotaPercent(raw?.agyLowQuotaPct, base?.agyLowQuotaPct, defaults.agyLowQuotaPct, 80),
-    agyFallbackSubagentModel,
-  };
-}
 
 function sleepSync(ms) {
   try {
@@ -175,20 +131,10 @@ export function createStateStore(dataDir) {
 
   // --- Config ---
   function getConfig() {
-    const defaults = {
-      selectedModel: null,
-      defaultEffort: process.env.CODEX_DEFAULT_EFFORT || 'auto',
-      quotaPolicy: normalizeQuotaPolicy(),
-      updatedAt: null,
-    };
     const stored = readJsonSafe(configPath, null);
-    if (!stored || typeof stored !== 'object') {
-      return defaults;
-    }
     return {
-      ...defaults,
-      ...stored,
-      quotaPolicy: normalizeQuotaPolicy(stored?.quotaPolicy),
+      routingProfile: normalizeRoutingProfile(stored?.routingProfile),
+      updatedAt: stored?.updatedAt ?? null,
     };
   }
 
@@ -196,9 +142,7 @@ export function createStateStore(dataDir) {
     ensureDirs();
     const current = getConfig();
     const next = {
-      ...current,
-      ...patch,
-      quotaPolicy: normalizeQuotaPolicy(patch.quotaPolicy, current.quotaPolicy),
+      routingProfile: normalizeRoutingProfile(patch?.routingProfile, current.routingProfile),
       updatedAt: new Date().toISOString(),
     };
     writeAtomicJson(configPath, next);

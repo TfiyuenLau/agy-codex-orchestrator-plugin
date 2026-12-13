@@ -46,6 +46,9 @@ export function makeMcpServer(tasks) {
       requestId: z.string().regex(/^[\w-]{1,64}$/),
       mode: z.enum(['read', 'write']).optional(),
       worker: z.enum(['auto', 'codex', 'agy']).optional(),
+      model: z.string().trim().max(80).optional(),
+      effort: z.enum(['medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']).optional(),
+      routingReason: z.string().trim().max(120).optional(),
       objective: z.string().trim().min(1).max(2000),
       targetFiles: z.array(z.string().min(1).max(240)).min(0).max(24),
       resumeTaskId: taskId.optional(),
@@ -62,7 +65,7 @@ export function makeMcpServer(tasks) {
     }, async (args) => result(await tasks.waitStatus(args.projectId, args.taskId, args.waitSec)));
   }
   server.registerTool('quota_status', {
-    description: 'Read Codex and AGY usage windows and the local AGY weekly approval threshold.',
+    description: 'Read the routing profile, live Codex model catalog, Codex and AGY usage windows, and local AGY approval threshold.',
     annotations: { ...readOnly, openWorldHint: true },
   }, async () => result(await tasks.quota()));
   return server;

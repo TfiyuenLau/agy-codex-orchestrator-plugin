@@ -147,6 +147,7 @@ describe('agy-subagents transcript parsing, reports, and idempotent metric sync'
         typeName: 'unified-ui-upgrader',
         requestedModel: 'flash',
         objective: 'Upgrade side-pane UI badges',
+        routingReason: 'Hydrogen for scoped UI work',
         parentTranscriptPath: parentTranscript,
         status: 'running',
       });
@@ -154,6 +155,7 @@ describe('agy-subagents transcript parsing, reports, and idempotent metric sync'
       const liveSync = syncAgySubagentsState(dataDir, { stateStore: store });
       assert.equal(liveSync.activeJobs.length, 1);
       assert.equal(liveSync.activeJobs[0].family, 'agy');
+      assert.equal(liveSync.activeJobs[0].routingReason, 'Hydrogen for scoped UI work');
       assert.equal(liveSync.activeJobs[0].resolvedModel, 'gemini-4-hydrogen-tiered-high');
       assert.equal(liveSync.activeJobs[0].timeline[0], 'read_file styles.css');
       assert.equal(liveSync.activeJobs[0].liveUsage?.inputTokens, 4000);
@@ -181,6 +183,7 @@ describe('agy-subagents transcript parsing, reports, and idempotent metric sync'
       const metrics1 = store.readMetrics();
       assert.equal(metrics1.length, 1);
       assert.equal(metrics1[0].family, 'agy');
+      assert.equal(metrics1[0].routingReason, 'Hydrogen for scoped UI work');
       assert.equal(metrics1[0].resolvedModel, 'gemini-4-hydrogen-tiered-high');
       assert.ok(metrics1[0].reportPath && fs.existsSync(metrics1[0].reportPath));
       const md = fs.readFileSync(metrics1[0].reportPath, 'utf8');
@@ -197,11 +200,10 @@ describe('agy-subagents transcript parsing, reports, and idempotent metric sync'
         cleanRole: 'Auditor',
         requestedModel: 'flash',
         resolvedModel: 'gemini-4-hydrogen-tiered-high',
-        fallbackApplied: true,
-        fallbackReason: 'AGY 5h quota <= 15%',
+        routingReason: 'Independent implementation review',
         elapsedSec: 9,
       });
-      assert.match(reportPreview, /Quota Fallback.*AGY 5h quota <= 15%/);
+      assert.match(reportPreview, /Routing Reason.*Independent implementation review/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -3,15 +3,21 @@
 Use the connected Gemini Gateway to inspect a locally registered Git project and prepare changes for the user's review.
 
 1. Call `project_context` to identify the project. Call `project_tree` with its `projectId` and a relevant `prefix` to discover tracked paths and sizes.
-2. Start with read-only reconnaissance when you need to understand the code. Call `submit_task` with `mode: "read"`, `worker: "auto"`, a focused objective, and up to 12 relevant tracked paths. Poll `gateway_task_status` with the project and task IDs.
-3. When the user requests edits, submit a write task. State the objective, expected behavior, and scope in the objective. Supply only the project-relative paths the worker may edit, including any proposed new files.
+2. Read `quota_status` before choosing a worker, model, and effort. Check the routing profile, both quota windows for each worker, and the live Codex catalog.
+3. For Codex, use the latest Sol for routine work. Use the latest Astra only for extreme multi-round stubborn bugs or top-level architecture when both quota windows can sustain it. Never choose Terra or Luna. Check the model's supported efforts and use at least `medium`.
+4. For AGY, use Hydrogen for general engineering and Neon for high-tier work. Use Carbon only when the user asks for it.
+5. With `balanced`, choose the worker and effort that fit the task and current quota. With `quality`, prioritize stronger justified choices when quota allows. With `saver`, favor Sol or Hydrogen and use the lowest sufficient effort, with a `medium` floor.
+6. Name the worker explicitly when specifying a model. Add an optional `routingReason` of up to 120 characters. For reconnaissance, use `mode: "read"` and up to 12 relevant tracked paths. Poll `gateway_task_status` with the project and task IDs.
+7. When the user requests edits, submit a write task. State the objective, expected behavior, and scope in the objective. Supply only the project-relative paths the worker may edit, including any proposed new files.
 
 ```json
 {
   "projectId": "demo",
   "requestId": "format-date-1",
   "mode": "write",
-  "worker": "auto",
+  "worker": "codex",
+  "effort": "medium",
+  "routingReason": "Routine scoped edit with healthy Codex quota.",
   "objective": "Render dates in UTC. Preserve the existing API and add coverage for midnight rollover.",
   "targetFiles": ["src/date.mjs", "test/date.test.mjs"],
   "verifyCommand": "node --test test/date.test.mjs"

@@ -11,6 +11,8 @@ import { acquireLock } from './cli.mjs';
 import { checkTargetLocation, createStore, isProjectPath, projectRoot, taskIdPattern, validateVerifyCommand } from './store.mjs';
 
 const { resolveAgyCommand } = await import(new URL('agy-usage.mjs', coreDirectory));
+const { AGY_RECOMMENDED_MODELS, enforceMinimumEffort, findLatestCodexFamily, resolveDefaultCodexModel } =
+  await import(new URL('model-routing.mjs', coreDirectory));
 const { createStateStore } = await import(new URL('state-store.mjs', coreDirectory));
 const { createWorktreeManager } = await import(worktreeManagerModule);
 const { createAgyWorker, classifyAgyFailure: classifyFailure, WorkerError } =
@@ -25,10 +27,22 @@ export { WorkerError };
 
 async function runCodexJob(task, tool, args, { setWorkerJobId, codexCall, codexQuota, signal, onUnconfirmed }) {
   const jobSignal = AbortSignal.any([signal, AbortSignal.timeout(250_000)]);
+  let model = task.model || undefined;
+  if (!model) {
+    const status = await codexQuota?.(jobSignal).catch(() => null);
+    const catalog = status?.models;
+    const discovered = resolveDefaultCodexModel(catalog?.available, catalog?.cliDefaultModel ?? catalog?.defaultModel);
+    // Leave an Astra default implicit so the bridge can reject it or discover Sol itself.
+    if (discovered && !findLatestCodexFamily([{ id: discovered }], 'astra')) model = discovered;
+  }
+  jobSignal.throwIfAborted();
   let runningJobId;
   let needsConfirmation = true;
   try {
-    let result = await codexCall(tool, { ...args, conversationId: task.id }, jobSignal);
+    let result = await codexCall(tool, {
+      ...args, conversationId: task.id, model,
+      effort: enforceMinimumEffort(task.effort), routingReason: task.routingReason,
+    }, jobSignal);
     if (result.status === 'running') runningJobId = result.jobId;
     if (result.jobId && result.jobId !== 'cooldown') setWorkerJobId(result.jobId);
     while (result.status === 'running') {
@@ -281,7 +295,8 @@ export function createGatewayWorktrees(dataDir) {
   };
 }
 
-export function createWorkers({ dataDir, agyModel, signal = new AbortController().signal, agyWorker, codexWriteCall }) {
+export function createWorkers({ dataDir, agyModel = AGY_RECOMMENDED_MODELS.preferredCliModels[0],
+  signal = new AbortController().signal, agyWorker, codexWriteCall }) {
   const environment = getDefaultEnvironment();
   const bridgeOptions = { dataDir, bridgeDataDir: path.join(dataDir, 'codex-bridge'), environment, signal };
   const readBridge = bridgeClient({ ...bridgeOptions, readOnly: true });
@@ -296,15 +311,15 @@ export function createWorkers({ dataDir, agyModel, signal = new AbortController(
     async agyQuota() {
       return (await agyWorker.readQuota())?.gemini ?? null;
     },
-    async codexQuota() {
-      const result = await codexCall('codex_manage', { action: 'status' });
-      return { quota: result.quota, circuit: result.circuit };
+    async codexQuota(callSignal) {
+      const { quota, circuit, models } = await codexCall('codex_manage', { action: 'status' }, callSignal);
+      return { quota, circuit, models };
     },
     codex(task, files, hooks) {
       return runCodexReview(task, files, { ...hooks, codexCall, codexQuota: this.codexQuota, signal });
     },
     agy(task, files) {
-      return agyWorker.review({ objective: task.objective, files });
+      return agyWorker.review({ objective: task.objective, files, model: task.model || undefined });
     },
     async write({ task, project = createStore(dataDir).getProject(task.projectId), projectRoot: root,
       existingWorktreePath, verifyCommand, workerName, setWorkerJobId = () => {}, setWorktree = () => {} }) {
@@ -331,7 +346,7 @@ export function createWorkers({ dataDir, agyModel, signal = new AbortController(
       let unconfirmed = false;
       try {
         if (workerName === 'agy') {
-          summary = await agyWorker.write({ objective: task.objective, cwd, targetFiles: task.targetFiles });
+          summary = await agyWorker.write({ objective: task.objective, cwd, targetFiles: task.targetFiles, model: task.model || undefined });
         } else {
           summary = await runCodexJob(task, 'codex_dispatch', {
             cwd, scopeKey: 'gateway-write', isolated: false, sandbox: 'workspace-write',

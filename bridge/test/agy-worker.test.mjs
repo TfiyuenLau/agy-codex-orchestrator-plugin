@@ -8,6 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import * as core from '../../packages/core/index.mjs';
+import * as routing from '../../packages/core/model-routing.mjs';
 import * as platform from '../platform.mjs';
 import * as usage from '../agy-usage.mjs';
 import * as state from '../state-store.mjs';
@@ -26,7 +27,8 @@ test('shared core exports all bridge APIs through the original shims', () => {
   assert.equal(typeof core.parseAgyUsageWindows, 'function');
   assert.equal(typeof core.createStateStore, 'function');
   assert.equal(typeof core.syncAgySubagentsState, 'function');
-  assert.deepEqual({ ...core }, { ...platform, ...usage, ...state, ...subagents });
+  assert.equal(typeof core.resolveDefaultCodexModel, 'function');
+  assert.deepEqual({ ...core }, { ...platform, ...usage, ...routing, ...state, ...subagents });
 });
 
 test('AGY worker reads both quota groups and runs a sandboxed stream-json review', async (t) => {

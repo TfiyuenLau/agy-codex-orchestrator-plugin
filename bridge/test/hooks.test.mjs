@@ -851,7 +851,7 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     }
     store.upsertActiveJob({
       jobId: 'backend-worker', conversationId, scopeKey: 'backend', status: 'running',
-      model: 'gpt-6.2-sol', effort: 'xhigh', fallbackApplied: true,
+      model: 'gpt-6.2-sol', effort: 'xhigh', routingReason: 'Complex worker scope',
       reasoningLines: ['Checking queue ownership'], timeline: ['Read queue.mjs'],
     });
     const dispatch = { name: 'codex_dispatch', args: { scopeKey: 'backend' } };
@@ -882,7 +882,7 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     assert.match(receipt.metadata.user_markdown, /Superagent: Gemini 4 Neon/);
     assert.match(receipt.metadata.user_markdown, /\[AGY\] UI checks · flash · Hydrogen/);
     assert.match(receipt.metadata.user_markdown, /\[AGY\] Docs checks · pro/);
-    assert.match(receipt.metadata.user_markdown, /\[CODEX\] backend · gpt-6\.2-sol \(xhigh\) \[FALLBACK\]/);
+    assert.match(receipt.metadata.user_markdown, /\[CODEX\] backend · gpt-6\.2-sol \(xhigh\) · Complex worker scope/);
     assert.doesNotMatch(receipt.metadata.user_markdown, /Thinking|Recent steps/);
     assert.equal(fs.existsSync(getLastToolMarkerPath(dataDir, conversationId)), false);
 
@@ -923,9 +923,8 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     ];
     for (const [scopeKey, jobId, status] of cases) {
       store.appendMetric({
-        conversationId, scopeKey, jobId, status, family: 'codex', model: 'gpt-6-luna',
-        requestedModel: 'gpt-6.2-sol', resolvedModel: 'gpt-6-luna', effort: 'low',
-        fallbackApplied: true, elapsedSec: 9, inputTokens: 10, cachedInputTokens: 7,
+        conversationId, scopeKey, jobId, status, family: 'codex', model: 'gpt-6.2-sol', effort: 'medium',
+        routingReason: 'Routine review', elapsedSec: 9, inputTokens: 10, cachedInputTokens: 7,
       });
     }
     await hook('post-audit.mjs', {
@@ -939,7 +938,7 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     assert.deepEqual(store.getActiveJobs(conversationId), []);
     const markdown = (await hook('post-invocation.mjs')).parsed.injectSteps[0].systemMessage.metadata.user_markdown;
     for (const [scopeKey, , status] of cases) {
-      assert.ok(markdown.includes(`[CODEX] **${scopeKey}** · gpt-6-luna (low) [FALLBACK] · ${status} · 9s · 70% cache`));
+      assert.ok(markdown.includes(`[CODEX] **${scopeKey}** · gpt-6.2-sol (medium) · Routine review · ${status} · 9s · 70% cache`));
     }
     assert.doesNotMatch(markdown, /dispatched|Model Allocation Receipt/);
     assert.deepEqual((await hook('post-invocation.mjs')).parsed, {});

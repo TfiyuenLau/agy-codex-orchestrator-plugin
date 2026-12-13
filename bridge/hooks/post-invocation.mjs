@@ -21,7 +21,7 @@ import {
 
 const COMPLETION_TOOLS = new Set(['codex_run', 'codex_review', 'codex_collect']);
 const NEW_JOB_TOOLS = new Set(['codex_dispatch', 'codex_run', 'codex_review']);
-const REJECTED_STATUSES = new Set(['busy', 'not_found', 'rate_limited']);
+const REJECTED_STATUSES = new Set(['blocked', 'busy', 'not_found', 'rate_limited']);
 
 function isRunning(job) {
   return job?.status === 'running' || job?.status === 'queued';
@@ -40,8 +40,9 @@ function inlineText(value) {
 }
 
 function codexModel(job) {
-  const model = inlineText(job.resolvedModel || job.model || job.requestedModel || 'model pending');
-  return `${model}${job.effort ? ` (${inlineText(job.effort)})` : ''}`;
+  const model = inlineText(job.resolvedModel || job.model || 'model pending');
+  const reason = job.routingReason ? ` \u00b7 ${inlineText(job.routingReason)}` : '';
+  return `${model}${job.effort ? ` (${inlineText(job.effort)})` : ''}${reason}`;
 }
 
 function cacheRate({ hitRate, inputTokens, cachedInputTokens }) {
@@ -55,9 +56,8 @@ function formatJobBlock(job) {
   const model = job.family === 'agy'
     ? inlineText(formatAgyModelBadge(job.requestedModel, job.resolvedModel).text)
     : codexModel(job);
-  const fallback = job.fallbackApplied ? ' [FALLBACK]' : '';
   const phase = inlineText(job.phase || job.status);
-  const lines = [`[${family}] **${label}** · ${model}${fallback} · ${phase} (${formatElapsed(job)})`];
+  const lines = [`[${family}] **${label}** · ${model} · ${phase} (${formatElapsed(job)})`];
   if (job.objective) lines.push(`- Objective: ${inlineText(job.objective).slice(0, 140)}`);
   if (job.liveUsage) {
     const { inputTokens, outputTokens } = job.liveUsage;
@@ -122,20 +122,18 @@ function buildInlineMarkdown(marker, jobs, agy, metrics, { conversationId, displ
       ) || event;
       const badge = formatAgyModelBadge(record.requestedModel, record.resolvedModel);
       const role = inlineText(record.cleanRole || record.role || record.typeName || 'Subagent');
-      const fallback = record.fallbackApplied ? ' [FALLBACK]' : '';
-      allocations.push(`- [AGY] ${role} · ${inlineText(badge.text)}${fallback}${event.error ? ' · failed to start' : ''}`);
+      allocations.push(`- [AGY] ${role} · ${inlineText(badge.text)}${event.error ? ' · failed to start' : ''}`);
     } else if (event.toolName === 'codex_dispatch' && !event.error && (job || !REJECTED_STATUSES.has(event.resultStatus))) {
       const scope = inlineText(job?.scopeKey || event.scopeKey || event.jobId || 'worker');
-      allocations.push(`- [CODEX] ${scope} · ${codexModel(job || event)}${job?.fallbackApplied ? ' [FALLBACK]' : ''}`);
+      allocations.push(`- [CODEX] ${scope} · ${codexModel(job || event)}`);
     } else if (COMPLETION_TOOLS.has(event.toolName) && job && !event.error) {
       if (isRunning(job)) {
         polling = true;
       } else if (!completedIds.has(job.jobId)) {
         completedIds.add(job.jobId);
         const label = inlineText(job.scopeKey || job.jobId);
-        const fallback = job.fallbackApplied ? ' [FALLBACK]' : '';
         const cache = cacheRate({ ...job.liveUsage, ...job });
-        summaries.push(`[CODEX] **${label}** · ${codexModel(job)}${fallback} · ${inlineText(job.status)} · ${formatElapsed(job)} · ${cache} cache`);
+        summaries.push(`[CODEX] **${label}** · ${codexModel(job)} · ${inlineText(job.status)} · ${formatElapsed(job)} · ${cache} cache`);
       }
     } else if (event.toolName === 'codex_manage' && event.action) {
       const target = inlineText(event.jobId || event.scopeKey || 'session');

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { upsertAgySubagent } from '../agy-subagents.mjs';
 import { applyConfigFlags, main, renderWatchSnapshot, resolveCliDataDir } from '../cli.mjs';
-import { createStateStore, DEFAULT_QUOTA_POLICY } from '../state-store.mjs';
+import { createStateStore } from '../state-store.mjs';
 
 const CLI = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const DECORATIVE_EMOJI = /\p{Extended_Pictographic}/u;
@@ -70,32 +70,17 @@ test('resolveCliDataDir prefers the explicit path, shared env, current install, 
   assert.equal(resolveCliDataDir(' ./explicit ', env), path.resolve('explicit'));
 });
 
-test('applyConfigFlags patches the shared config atomically and uses state-store normalization', (t) => {
+test('applyConfigFlags persists a routing profile and rejects invalid choices', (t) => {
   const dir = tempDir(t);
   const store = createStateStore(dir);
-  store.updateConfig({ selectedModel: 'old-model', quotaPolicy: { codexFallbackModel: 'old-fallback' }, idePreference: true });
-  const result = applyConfigFlags(store, {
-    model: 'auto', effort: ' XHIGH ', 'codex-low': '13.4', 'codex-crit': '80',
-    codexFallbackModel: 'none', 'codex-fallback-effort': ' HIGH ', 'agy-low': -5, 'agy-fallback': 'flash_lite',
-  });
+  const result = applyConfigFlags(store, { profile: 'quality' });
   assert.equal(result.ok, true);
   assert.equal(result.dataDir, dir);
-  assert.equal(result.config.selectedModel, null);
-  assert.equal(result.config.defaultEffort, 'xhigh');
-  assert.deepEqual(result.config.quotaPolicy, {
-    codexLowQuotaPct: 13, codexCriticalQuotaPct: 13, codexFallbackModel: null,
-    codexFallbackEffort: 'high', agyLowQuotaPct: 1, agyFallbackSubagentModel: 'flash_lite',
-  });
-  const configPath = path.join(dir, 'config.json');
-  assert.deepEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), result.config);
-  assert.equal(result.config.idePreference, true);
+  assert.equal(result.config.routingProfile, 'quality');
   assert.ok(Date.parse(result.config.updatedAt));
-  assert.throws(() => applyConfigFlags(store, { model: 'bad-partial-update', 'agy-fallback': 'unknown' }), /--agy-fallback/);
-  assert.throws(() => applyConfigFlags(store, { 'codex-low': 'garbage' }), /--codex-low/);
-  assert.deepEqual(store.getConfig(), result.config);
-  assert.equal(applyConfigFlags(store, { model: 'prefixed/id' }).config.selectedModel, 'prefixed/id');
-  assert.equal(applyConfigFlags(store, { model: '' }).config.selectedModel, null);
-  assert.deepEqual(store.getConfig().quotaPolicy, result.config.quotaPolicy);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')), result.config);
+  assert.throws(() => applyConfigFlags(store, { profile: 'unknown' }), /--profile/);
+  assert.deepEqual(applyConfigFlags(store, {}).config, result.config);
 });
 
 test('config subprocess reads and writes JSON and honors --data-dir over PLUGIN_DATA', (t) => {
@@ -103,26 +88,19 @@ test('config subprocess reads and writes JSON and honors --data-dir over PLUGIN_
   const env = { PLUGIN_DATA: dir };
   const initial = runCli(['config', '--get', '--json'], env);
   assert.equal(initial.status, 0, initial.stderr);
-  assert.deepEqual(JSON.parse(initial.stdout).quotaPolicy, DEFAULT_QUOTA_POLICY);
+  assert.deepEqual(JSON.parse(initial.stdout), { routingProfile: 'balanced', updatedAt: null });
   assert.equal(fs.existsSync(dir), false);
 
-  const updated = runCli([
-    'config', `--data-dir=${dir}`, '--json', '--model=gpt-test', '--effort=ultra', '--codex-low=40',
-    '--codex-crit=35', '--codex-fallback-model=gpt-fallback', '--codex-fallback-effort=medium', '--agy-low=30', '--agy-fallback=pro',
-  ], { PLUGIN_DATA: path.join(dir, 'ignored') });
+  const updated = runCli(['config', `--data-dir=${dir}`, '--json', '--profile=saver'],
+    { PLUGIN_DATA: path.join(dir, 'ignored') });
   assert.equal(updated.status, 0, updated.stderr);
   const config = JSON.parse(updated.stdout);
-  assert.equal(config.selectedModel, 'gpt-test');
-  assert.equal(config.defaultEffort, 'ultra');
-  assert.deepEqual(config.quotaPolicy, {
-    codexLowQuotaPct: 40, codexCriticalQuotaPct: 35, codexFallbackModel: 'gpt-fallback',
-    codexFallbackEffort: 'medium', agyLowQuotaPct: 30, agyFallbackSubagentModel: 'pro',
-  });
+  assert.equal(config.routingProfile, 'saver');
   assert.deepEqual(JSON.parse(runCli(['config', '--get', '--json'], env).stdout), config);
-  assert.match(runCli(['config'], env).stdout, /Model: gpt-test/);
-  const invalid = runCli(['config', '--effort=unknown'], env);
+  assert.match(runCli(['config'], env).stdout, /Routing: saver/);
+  const invalid = runCli(['config', '--profile=unknown'], env);
   assert.equal(invalid.status, 1);
-  assert.match(invalid.stderr, /--effort expects/);
+  assert.match(invalid.stderr, /--profile expects/);
   assert.deepEqual(createStateStore(dir).getConfig(), config);
 });
 
@@ -136,7 +114,7 @@ const liveJob = {
 
 test('renderWatchSnapshot formats quota, live details, pending worktrees, threads and reports', () => {
   const data = {
-    dataDir: 'test-data', config: { selectedModel: null, defaultEffort: 'high' }, circuit: { status: 'cooldown' },
+    dataDir: 'test-data', config: { routingProfile: 'quality' }, circuit: { status: 'cooldown' },
     codexQuota: { fiveHour: { remainingPercent: 75 }, weekly: { usedPercent: 100 } },
     agyQuota: { gemini: { fiveHourRemainingPct: 40, weeklyRemainingPct: 90 } },
     activeJobs: [{ ...liveJob, messagePreview: '\x1b[35mVerification\x1b[0m is underway \u{1f680}' }],
@@ -146,9 +124,9 @@ test('renderWatchSnapshot formats quota, live details, pending worktrees, thread
   };
   const snapshot = renderWatchSnapshot(data);
   for (const expected of [
-    'codex-orchestrator \u00b7 CLI Monitor', 'Auto (Codex Default)', 'Effort: high', 'Circuit: cooldown', 'QUOTA',
+    'codex-orchestrator \u00b7 CLI Monitor', 'Routing: quality', 'Circuit: cooldown', 'QUOTA',
     '5h [########--] 75%', '7d [----------] 0%', 'AGY Gemini', '5h [####------] 40%', '7d [#########-] 90%',
-    'Codex low<=25% crit<=10% -> none/high | AGY low<=25% -> flash', 'ACTIVE', 'scope-active',
+    'ACTIVE', 'scope-active',
     'gpt-test \u00b7 high', 'editing \u00b7 12s', 'Update the integration', 'In 200 \u00b7 75% cache \u00b7 Out 17',
     'THINKING:', 'Check behavior', 'Inspect the changes', 'STEPS:', 'Step one', 'Step five', 'OUTPUT: Verification is underway',
     'PENDING WORKTREES', 'scope-pending', 'path/to/pending', 'THREADS', 'scope-thread \u00b7 2 turns \u00b7 80% cache',
@@ -165,8 +143,8 @@ test('renderWatchSnapshot formats quota, live details, pending worktrees, thread
 test('watch --once reads shared files, lists only uncollected and running jobs, and limits history', (t) => {
   const dir = tempDir(t);
   const store = createStateStore(dir);
-  store.updateConfig({ selectedModel: 'gpt-test' });
-  store.upsertActiveJob({ ...liveJob, model: 'gpt-6.2-sol', fallbackApplied: true });
+  store.updateConfig({ routingProfile: 'saver' });
+  store.upsertActiveJob({ ...liveJob, model: 'gpt-6.2-sol', routingReason: 'Scoped engineering' });
   store.upsertActiveJob({ jobId: 'waiting-collection', scopeKey: 'waiting-collection', status: 'completed', collected: false });
   store.upsertActiveJob({ jobId: 'already-collected', scopeKey: 'already-collected', status: 'completed', collected: true });
   const conversationId = 'cli-master';
@@ -196,13 +174,13 @@ test('watch --once reads shared files, lists only uncollected and running jobs, 
   fs.writeFileSync(reportPath, '# Review\n');
   store.appendMetric({
     scopeKey: 'latest-run', status: 'completed', elapsedSec: 30, hitRate: 0.6, reportPath,
-    model: 'gpt-6.2-sol', effort: 'xhigh', fallbackApplied: true,
+    model: 'gpt-6.2-sol', effort: 'xhigh', routingReason: 'Multi-round diagnosis',
   });
   const agyDonePath = path.join(dir, 'agy-done.jsonl');
   fs.writeFileSync(agyDonePath, '{"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-krypton-high","content":"Reviewed."}\n');
   const agyDone = upsertAgySubagent(dir, conversationId, {
     childConversationId: 'native-done', cleanRole: 'Docs review', logPath: agyDonePath,
-    requestedModel: 'flash_lite', status: 'running', fallbackApplied: true,
+    requestedModel: 'flash_lite', status: 'running',
   });
   fs.writeFileSync(path.join(store.getRunsDir(), `${liveJob.jobId}.log`),
     '[2026-01-01T00:00:00Z] {"type":"rate_limits","rate_limits":{"primary":{"used_percent":18},"secondary":{"used_percent":4}}}\n');
@@ -211,10 +189,10 @@ test('watch --once reads shared files, lists only uncollected and running jobs, 
   assert.equal(once.status, 0, once.stderr);
   for (const expected of [
     liveJob.objective, 'Inspect the changes', 'Step five', liveJob.messagePreview, 'In 200 \u00b7 75% cache \u00b7 Out 17',
-    'Superagent: Gemini 4 Neon', '[CODEX] scope-active · gpt-6.2-sol · high [FALLBACK]',
+    'Superagent: Gemini 4 Neon', '[CODEX] scope-active · gpt-6.2-sol · high · Scoped engineering',
     '[AGY] Layout check · flash · Hydrogen', 'view_file layout.css',
-    '[AGY] Docs review · flash-lite · Krypton [FALLBACK] · succeeded',
-    '[CODEX] latest-run · sol 6.2 · xhigh [FALLBACK]',
+    '[AGY] Docs review · flash-lite · Krypton · succeeded',
+    '[CODEX] latest-run · sol 6.2 · xhigh · Multi-round diagnosis',
     'waiting-collection', 'scope-pending', pendingPath, 'thread-5', 'metric-3', reportPath,
     '5h [########--] 82%', '7d [##########] 96%',
   ]) assert.ok(once.stdout.includes(expected), `Missing ${expected}`);
@@ -224,7 +202,8 @@ test('watch --once reads shared files, lists only uncollected and running jobs, 
   const json = runCli(['watch', '--once', '--json', '--no-quota', `--data-dir=${dir}`]);
   assert.equal(json.status, 0, json.stderr);
   const decoded = JSON.parse(json.stdout);
-  assert.equal(decoded.config.selectedModel, 'gpt-test');
+  assert.equal(decoded.config.routingProfile, 'saver');
+  assert.equal(decoded.activeJobs.find((job) => job.jobId === 'active-job').routingReason, 'Scoped engineering');
   assert.equal(decoded.superagent.displayName, 'Gemini 4 Neon');
   assert.deepEqual(decoded.activeJobs.map(({ jobId, family }) => [jobId, family]).sort(), [
     ['active-job', 'codex'], [agyJob.jobId, 'agy'], ['waiting-collection', 'codex'],
@@ -257,53 +236,36 @@ test('watch --once probes AGY only when enabled and parses the offline fixture',
     assert.equal(exitCode, 0, io.errors());
     assert.equal(probes, Number(quota));
     assert.deepEqual(JSON.parse(io.output()).agyQuota, quota ? {
-      source: 'agy-cli', pressure: 'low',
+      source: 'agy-cli',
       gemini: { fiveHourRemainingPct: 13, fiveHourResetsInSec: 300, weeklyRemainingPct: 91, weeklyResetsInSec: null },
       claudeGpt: { fiveHourRemainingPct: 70, fiveHourResetsInSec: null, weeklyRemainingPct: null, weeklyResetsInSec: null },
     } : null);
   }
 });
 
-test('config TTY menu lists available Codex models and allows numeric or custom selection', async (t) => {
+test('config TTY edits the routing profile and shows the catalog read-only', async (t) => {
   const dir = tempDir(t);
+  const listModels = async () => ({
+    defaultModel: 'gpt-6.10-astra',
+    available: [{ id: 'gpt-6.9-sol' }, { id: 'gpt-6.10-sol' }, { id: 'gpt-6.10-astra' }],
+  });
   const io = captureIo({ tty: true, env: { TERM: 'dumb', CODEX_TEST_OFFLINE: '1', PLUGIN_DATA: dir } });
-  const result = main(['config'], io);
-  io.stdin.end('1\nmenu-model\n2\nmax\n3\n36\n19\nmenu-fallback\nlow\n28\ninherit\n0\n');
+  const result = main(['config'], { ...io, listModels });
+  io.stdin.end('1\nquality\n2\n0\n');
   assert.equal(await result, 0, io.errors());
-  assert.match(io.output(), /Quota Policy/);
-  assert.equal((io.output().match(/Saved\./g) ?? []).length, 3);
+  assert.match(io.output(), /Routing: quality/);
+  assert.match(io.output(), /Latest Sol: gpt-6\.10-sol/);
+  assert.match(io.output(), /Latest Astra: gpt-6\.10-astra/);
+  assert.match(io.output(), /Available Codex models: 3/);
   const config = createStateStore(dir).getConfig();
-  assert.equal(config.selectedModel, 'menu-model');
-  assert.equal(config.defaultEffort, 'max');
-  assert.deepEqual(config.quotaPolicy, {
-    codexLowQuotaPct: 36, codexCriticalQuotaPct: 19, codexFallbackModel: 'menu-fallback',
-    codexFallbackEffort: 'low', agyLowQuotaPct: 28, agyFallbackSubagentModel: 'inherit',
-  });
+  assert.equal(config.routingProfile, 'quality');
 
-  // Dynamic model listing + numeric selection for both main model and fallback model
-  const dir2 = tempDir(t);
-  const io2 = captureIo({ tty: true, env: { TERM: 'dumb', PLUGIN_DATA: dir2 } });
-  const res2 = main(['config'], {
-    ...io2,
-    listModels: async () => ({
-      defaultModel: 'gpt-6.2-sol',
-      available: [
-        { id: 'gpt-6.2-sol', isDefault: true, supportedEfforts: [{ id: 'medium' }, { id: 'high' }, { id: 'xhigh' }] },
-        { id: 'gpt-6.1-terra', isDefault: false, supportedEfforts: [{ id: 'high' }, { id: 'xhigh' }] },
-      ],
-    }),
-  });
-  io2.stdin.end('1\n2\n3\n15\n10\n2\nxhigh\n20\nflash\n1\n0\n0\n');
-  assert.equal(await res2, 0, io2.errors());
-  const out2 = io2.output();
-  assert.match(out2, /Available Codex models:/);
-  assert.match(out2, /0\) Auto \(Codex Default\): gpt-6\.2-sol/);
-  assert.match(out2, /1\) gpt-6\.2-sol \(medium\/high\/xhigh\) \[default\]/);
-  assert.match(out2, /2\) gpt-6\.1-terra \(high\/xhigh\)/);
-  assert.match(out2, /Available Codex fallback models:/);
-  const cfg2 = createStateStore(dir2).getConfig();
-  assert.equal(cfg2.selectedModel, null);
-  assert.equal(cfg2.quotaPolicy.codexFallbackModel, 'gpt-6.1-terra');
+  const json = captureIo({ env: { PLUGIN_DATA: dir } });
+  assert.equal(await main(['config', '--json', '--models'], { ...json, listModels }), 0, json.errors());
+  const { models, ...settings } = JSON.parse(json.output());
+  assert.deepEqual(settings, config);
+  assert.equal(models.defaultModel, 'gpt-6.10-sol');
+  assert.deepEqual(createStateStore(dir).getConfig(), config);
 });
 
 test('interactive watch rereads state, refreshes quota on r and after 60 seconds, and returns from config', async (t) => {
@@ -319,8 +281,8 @@ test('interactive watch rereads state, refreshes quota on r and after 60 seconds
   });
   try {
     await waitFor(() => io.output().includes('] 1%'));
-    createStateStore(dir).updateConfig({ selectedModel: 'updated-elsewhere' });
-    await waitFor(() => io.output().includes('updated-elsewhere'));
+    createStateStore(dir).updateConfig({ routingProfile: 'quality' });
+    await waitFor(() => io.output().includes('Routing: quality'));
     assert.equal(probes, 1);
     io.stdin.write('r');
     await waitFor(() => io.output().includes('] 2%'));
@@ -331,9 +293,9 @@ test('interactive watch rereads state, refreshes quota on r and after 60 seconds
     await waitFor(() => io.output().includes('] 3%'));
 
     io.stdin.write('c');
-    await waitFor(() => io.output().includes('Select [0-3]: '));
-    io.stdin.write('1\nchanged-in-watch\n0\n');
-    await waitFor(() => io.output().includes('changed-in-watch \u00b7 Effort:'));
+    await waitFor(() => io.output().includes('Select [0-2]: '));
+    io.stdin.write('1\nsaver\n0\n');
+    await waitFor(() => io.output().includes('Routing: saver \u00b7 Circuit:'));
     assert.match(io.output(), /\[q\] Quit/);
     assert.doesNotMatch(io.output(), /\x1b/);
     io.stdin.write('q');

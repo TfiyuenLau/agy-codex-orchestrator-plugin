@@ -45,9 +45,9 @@ If you subscribe to both **Gemini AI Pro (Antigravity)** and **ChatGPT Plus (`@o
 
 | Layer | Runtime & Model Selection | Primary Responsibilities | Quota Pool |
 | :--- | :--- | :--- | :--- |
-| **Superagent (Master)** | **Any single model** you choose in Antigravity's model picker (e.g., Gemini Neon, Claude Opus) | Clarification, architecture planning, disjoint write-set splitting, hotspot config files, diff review, and deterministic merging | Active AGY Master model quota |
-| **AGY Native Subagents** | Built-in `invoke_subagent` / `define_subagent` (`inherit` / `pro` / `flash` / `flash_lite`) | Multi-directory read-only codebase research (`repo-researcher`), frontend UI/CSS/interactive components, and tasks requiring browser/network/AGY native tools | Gemini AI Pro quota |
-| **Codex Offline Subagents** | Official `@openai/codex` CLI (`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6-luna`, etc.) | Multi-file backend logic, algorithms, parsers, cross-file mechanical refactors, offline unit-test healing, and high-effort read-only cross-reviews (`codex_review`) | ChatGPT Plus quota |
+| **Superagent (Master)** | **Any single model** you choose in Antigravity's model picker (e.g., Gemini Neon, Claude Opus) | Clarification, architecture planning, disjoint write-set splitting, autonomous model routing, hotspot config files, diff review, and deterministic merging | Active AGY Master model quota |
+| **AGY Native Subagents** | Built-in `invoke_subagent` / `define_subagent` (workhorse `flash` / Hydrogen; prefer `Neon` for high-tier, avoid `Carbon`) | Multi-directory read-only codebase research (`repo-researcher`), frontend UI/CSS/interactive components, general engineering, and browser/network/AGY native tasks | Gemini AI Pro quota |
+| **Codex Offline Subagents** | Official `@openai/codex` CLI (everyday powerhouse latest `Sol`, extreme tasks only latest `Astra`; `Terra`/`Luna` excluded) | Multi-file backend logic, algorithms, parsers, cross-file refactors, offline unit-test healing, and high-effort read-only cross-reviews (`codex_review`) | ChatGPT Plus quota |
 
 - **Zero Idle Token Overhead**: Ships **no global `rules/AGENTS.md`**. Regular chats, native Orchestrator, and active `/swarm` sessions pay **0 rule tokens** and stay physically isolated by lifecycle hooks.
 - **First-Class Slash Ergonomics**: `/codex`, `/codex-off`, and `/codex-config` are registered native AGY slash skills (highlighted with `/` autocomplete), and leading multi-slash chains (such as `/grill-me /codex ...` or `/plan /codex-off`) are supported seamlessly; `/codex-config` works anytime in both IDE and `agy-cli` without unlocking `/codex`, syncing globally via `$PLUGIN_DATA/config.json`.
@@ -56,14 +56,18 @@ If you subscribe to both **Gemini AI Pro (Antigravity)** and **ChatGPT Plus (`@o
 
 ## Core Mechanisms & Four Foundational Pillars
 
-### 1. Dual-Subscription Quota Awareness & "Downgrade Model, Not Intelligence"
+### 1. Superagent Autonomous Model Routing & Dual-Subscription Quota Awareness
 
-- **Side-by-Side Remaining % Bars**: The side-pane console renders both **Codex official 5h / 7d remaining %** and **live AGY Gemini 5h / 7d remaining %** (read safely via read-only `agy usage` CLI with 60s caching and background stale-while-revalidate refresh), giving an instant `100% -> 80%` view of both subscriptions.
-- **Configurable Thresholds & Fallback Models**: Open `QUOTA -> Policy` in the side pane to customize independent `Low / Crit %` thresholds, fallback subagent models, and fallback reasoning effort for Codex and AGY (while the Superagent Master model always stays under your direct control in Antigravity).
-- **Core Rule — Downgrade Model, Keep High Reasoning**:
-  - Defaults to **`codexFallbackEffort: "high"`**. Under `low` / `critical` Codex quota pressure, `codex-bridge` can automatically route `Auto` dispatches to your cheaper fallback model (e.g., `gpt-6.1-terra` or `gpt-6-luna`), while **preserving `high` reasoning intensity by default** (gracefully stepping `high -> medium -> default` only if the fallback model lacks a higher tier) rather than blindly dropping to low-quality shallow output.
-  - When AGY quota tightens, the Superagent offloads heavy multi-file implementation/testing to Codex and routes necessary AGY subagent tasks to your configured fallback tier (e.g., `flash` / Hydrogen).
-  - Under healthy quota, **`Auto`** lets the Superagent choose reasoning effort per task (`low` / `medium` / `high` / `xhigh` / `max`), or you can pin any tier supported by the active model (including `Ultra`) in the side pane.
+- **3-Way Autonomous Routing Profile (`Balanced` / `Quality` / `Saver`)**: No rigid percentage fallback thresholds or manual model-pinning dropdowns—pick your preference in the side-pane `ROUTING` section, and the Superagent inspects `codex_manage(action="status")` (`models.latestSol`, `models.latestAstra`, `models.available`, and live 5h/7d quotas across both subscriptions) to pick the best model and effort per task:
+  - **`Balanced` (Default)**: Everyday balance—prefers latest `Sol` and Hydrogen `flash`, reserving `Astra` and `Neon` for genuinely difficult tasks.
+  - **`Quality`**: Favors higher reasoning depth (`high` / `xhigh`) and proactive escalation to `Astra` (extreme tasks) or `Neon` when quota allows.
+  - **`Saver`**: Maximizes quota conservation (`Sol` at `medium`, AGY on `flash` / `flash_lite`, avoiding high-burn tiers) while honoring the effort floor.
+- **Model Family Doctrine & Effort Floor**:
+  - **Codex Family**: Latest `Sol` (e.g., `gpt-6.2-sol`) is the everyday powerhouse; latest `Astra` (e.g., `gpt-6.3-astra`) burns quota rapidly and is reserved **ONLY for the most extreme tasks** (multi-round unfixed stubborn bugs, top-level critical architecture debates, highest-risk security reviews) with quota-aware `effort`. `Terra` / `Luna` are excluded from normal routing.
+  - **AGY Family**: Latest `flash` (currently Hydrogen High Thinking) is the most general-purpose engineering and research model (more general than `Neon`); among Pro/high-tier models, prefer `Neon` and **avoid `Carbon`** (unacceptable quota burn) unless explicitly requested by the user.
+  - **Hard Effort Floor (`>= medium`)**: Subagent reasoning `effort` is ALWAYS at least **`medium`** (never `low` or `none`).
+  - **Routing Transparency (`routingReason`)**: Every Codex dispatch carries a concise `routingReason` (`<= 120` chars) rendered inside `ACTIVE` cards and `RECENT` tooltips.
+- **Pure Objective Dual-Pool Quota Bars**: The `QUOTA` section renders **Codex official 5h / 7d remaining %** and **live AGY Gemini 5h / 7d remaining %** (read safely via read-only `agy usage` CLI with 60s caching and background refresh) with objective warning (`<= 25%`) and critical (`<= 10%`) thresholds—zero hard-coded fallback drawers.
 
 ### 2. Per-Conversation Thread Isolation & High Cache Hit Rates
 
@@ -94,9 +98,9 @@ Multi-agent collaboration never dumps full chat transcripts into subagents or ra
 Open Antigravity's right side-pane **`+` / Plugins -> `codex-orchestrator`** to launch the zero-port native console (self-contained SEP-1865 single-file HTML, strictly `< 200KB`, `default-src 'none'` CSP, zero external requests, zero browser storage, live light/dark host theming):
 
 - **One-Click Official Auth**: `Sign in with ChatGPT` via official `@openai/codex` OAuth2 PKCE (with automatic Device Code fallback on headless machines).
-- **Dynamic Model & Effort Probing**: Reads live `model/list` capabilities from local Codex CLI with an **`Auto (Codex Default)`** option that automatically tracks future default model upgrades (e.g. `gpt-6.3-sol`), plus `Auto` (Superagent-selected) or pinned effort tiers (`Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`).
-- **Dual Quota Pool & `Policy` Drawer**: Displays `Codex 5h / 7d` and `AGY 5h / 7d` remaining % bars side by side (hover for reset countdowns and Claude/GPT remaining %), plus an expandable `Policy` drawer to tune low-quota limits, fallback models, and high-effort fallback behavior.
-- **Live Active Worker Monitor & Prompt Cache**: Expandable `ACTIVE` job cards display the task `objective`, `model · effort` tag, live token/cache counters, streaming `THINKING` summaries, scrollable `STEPS` timeline, live `OUTPUT` preview, and running `Log` access with 1.5s adaptive polling (0s when idle) — alongside a 7-day cache sparkline, conversation-scoped `Threads` reset, clickable `RECENT` `.md` reports & `fileView` `[Diff]` panes, full hover tooltips, and a collapsible lifecycle drawer.
+- **Autonomous Routing Switcher & Live Model Catalog**: The `ROUTING` section provides a 3-way segmented radio group (`Balanced` / `Quality` / `Saver`) with an `Autonomous` badge (full click and arrow-key support, persisted immediately), paired with a compact read-only catalog strip showing discovered latest `Sol` (primary pill, e.g., `Sol 6.2`), latest `Astra` (secondary pill, e.g., `Astra 6.3`), and total available model count (e.g., `+7` with full tooltip).
+- **Pure Objective Dual-Pool Quota Bars**: Displays `Codex 5h / 7d` and `AGY 5h / 7d` remaining % bars side by side (`<= 25%` warn, `<= 10%` crit; hover for reset countdowns and Claude/GPT remaining %).
+- **Live Active Worker Monitor & `routingReason` Transparency**: Expandable `ACTIVE` job cards display `[AGY]` / `[CODEX]` family badges, `model · effort`, inline `routingReason`, task `objective`, live token/cache counters, streaming `THINKING` summaries, scrollable `STEPS` timeline, live `OUTPUT` preview, and running `Log` access with 1.5s adaptive polling (0s when idle) — alongside a 7-day cache sparkline, conversation-scoped `Threads` reset, clickable `RECENT` `.md` reports (with `routingReason` tooltips) & `fileView` `[Diff]` panes, and a collapsible lifecycle drawer.
 
 ---
 
@@ -133,6 +137,7 @@ The default install registers `agy-orch` and its compatibility alias `codex-orch
 
 ```bash
 agy-orch config --get --json
+agy-orch config --profile balanced
 agy-orch config --gateway-threshold 30 --agy-account work
 agy-orch watch --once --no-quota
 agy-orch gateway --help
@@ -140,7 +145,7 @@ agy-orch plugin status
 agy-orch agy-mcp
 ```
 
-`config` reads `$PLUGIN_DATA/config.json` and the Gateway state. Its interactive menu edits model, effort, and quota policy. Use `--gateway-threshold` to set the approval threshold (0–100) for the selected AGY account (default `default`). `watch` shows the Gateway project count, pending approval task IDs, and pending worktree task IDs below IDE activity (supports `--json`). Both commands accept `--data-dir` and `--gateway-data-dir`. Gateway state defaults to `~/.gemini-codex-gateway`.
+`config` reads `$PLUGIN_DATA/config.json` and the Gateway state, switching the autonomous `routingProfile` via `--profile balanced|quality|saver` or the interactive menu. Use `--gateway-threshold` to set the approval threshold (0–100) for the selected AGY account (default `default`). `watch` shows the Gateway project count, pending approval task IDs, and pending worktree task IDs below IDE activity (supports `--json`). Both commands accept `--data-dir` and `--gateway-data-dir`. Gateway state defaults to `~/.gemini-codex-gateway`.
 
 `plugin` handles install, update, uninstall, status, and doctor. `agy-mcp` starts the AGY worker Stdio server for Codex CLI or another MCP host. `gateway` manages repo registration, pairing, local approvals, and isolated worktree review (`worktrees` / `diff` / `merge` / `discard`) from a source checkout or the standalone bundle. See the [Gemini Gateway guide](gemini-gateway/README.md).
 
@@ -164,10 +169,10 @@ agy-orch agy-mcp
 
 ## Usage Guide
 
-### 1. Sign In & Configure Quota Policy
+### 1. Sign In & Select Routing Profile
 1. Open Antigravity's right side-pane **`+` / Plugins -> `codex-orchestrator`**.
 2. If the status bar shows `Auth Required`, click **`Sign in with ChatGPT`** to complete official OAuth2 PKCE (or Device Code on headless hosts; terminal `codex login` works too).
-3. Select your primary Codex model (e.g., `gpt-6.2-sol`) and effort mode (`Auto` recommended), and optionally expand `QUOTA -> Policy` to configure low-quota thresholds, fallback models (e.g., `gpt-6.1-terra` / `flash`), and fallback effort (`High` by default).
+3. In the `ROUTING` panel, choose your autonomous routing profile (**`Balanced`** default, **`Quality`**, or **`Saver`**) and check the read-only catalog strip showing discovered latest `Sol` / `Astra` models. No manual model pinning or fallback thresholds are needed—the Superagent dynamically selects models and `effort >= medium` per task from live dual-pool telemetry.
 
 ### 2. Activate or Disable `/codex` in a Single-Model Conversation
 1. Open a **single-model** conversation and choose your Superagent Master model in Antigravity (never inside native Orchestrator or an active `/swarm`).
@@ -180,7 +185,7 @@ agy-orch agy-mcp
 
 ### 3. Using & Monitoring in `agy-cli` (Terminal)
 `agy-cli` runs `/codex`, `/codex-off`, `/codex-config`, all 5 lifecycle hooks, and the MCP bridge natively with dual-entry configuration and dual-track visibility:
-- **Global Config Anytime**: Run `/codex-config` right inside `agy-cli` chat (no `/codex` unlock required, e.g. `/codex-config model=auto effort=auto fallback=gpt-6.1-terra`) or run zero-token **`agy-orch config`** from any project terminal. Plugin changes write atomically to `$PLUGIN_DATA/config.json` and sync immediately with Antigravity IDE.
+- **Global Config Anytime**: Run `/codex-config` right inside `agy-cli` chat (no `/codex` unlock required, e.g. `/codex-config profile=quality`) or run zero-token **`agy-orch config --profile saver`** from any project terminal. Changes write atomically to `$PLUGIN_DATA/config.json` and sync immediately with Antigravity IDE.
 - **Dual-Track Live Visibility**: Chat receives 0-token rich Markdown progress cards (`objective`, `THINKING` summary, recent `STEPS`, and live tokens) automatically, while a split terminal running **`agy-orch watch`** streams a 1s live ANSI monitor (`q` quit, `r` refresh quota, `c` config).
 
 ### 4. Automatic 3-Way Task Routing
@@ -188,10 +193,10 @@ agy-orch agy-mcp
 | Task Type | Assigned Owner | Isolation & Verification |
 | :--- | :--- | :--- |
 | Clarification, planning, single-file `< 40 LOC` edits, hotspot configs, package installs, git commits | **Superagent Master (Direct)** | Main workspace directly |
-| Multi-directory read-only codebase exploration & call-graph tracing | **AGY Native Researcher** (`repo-researcher`, Flash) | `inherit` read-only contract, reactive wakeup |
-| Frontend UI, CSS/theming, interactive components, browser/network tasks | **AGY Native Writer** (`define_subagent`, `inherit`/`pro`/`flash` by quota) | Disjoint `targetFiles`, live preview or `share`/`branch` isolation |
-| Multi-file backend logic, algorithms, refactors, offline test healing | **Codex Offline Worker** (`codex_dispatch` / `codex_run`) | Isolated `git worktree` + `git apply --3way` after Master review |
-| Pre-merge security or core architecture cross-review | **Codex Read-Only Review** (`codex_review`, default `high`) | `read-only` sandbox, max 1–2 rounds |
+| Multi-directory read-only codebase exploration & call-graph tracing | **AGY Native Researcher** (`repo-researcher`, Hydrogen `flash` / `flash_lite`) | `inherit` read-only contract, reactive wakeup |
+| Frontend UI, CSS/theming, interactive components, general engineering & browser/network tasks | **AGY Native Writer** (`define_subagent`, primary `flash`, prefer `Neon` for high-tier, avoid `Carbon`) | Disjoint `targetFiles`, live preview or `share`/`branch` isolation |
+| Multi-file backend logic, algorithms, refactors, offline test healing | **Codex Offline Worker** (latest `Sol`, `effort >= medium`, with `routingReason`) | Isolated `git worktree` + `git apply --3way` after Master review |
+| Extreme tasks (multi-round unfixed bugs, critical architecture debates, highest-risk security reviews) | **Codex Worker / Read-Only Review** (latest `Astra` ONLY for extreme tasks; otherwise `Sol` at `high`/`xhigh`) | `read-only` sandbox (1–2 rounds) or isolated `git worktree` |
 
 ---
 
@@ -252,7 +257,7 @@ flowchart TB
 
     subgraph BRIDGE["Cross-Platform Zero-Port Stdio MCP Proxy (bridge/)"]
         MCP["server.mjs\n5 Model Tools + codex_ui_open + 4 App-Only Tools + read-only agy usage"]
-        ST["state-store.mjs\nPer-conversation threads · atomic JSON · quota policy · metrics.jsonl"]
+        ST["state-store.mjs\nPer-conversation threads · atomic JSON · routingProfile · metrics.jsonl"]
         GP["guard-policy.mjs\nFrozen anti-defensive prefix · 1x no_op nudge · 2-round stop-loss"]
         WT["worktree-manager.mjs\ngit stash create · isolated worktree · non-git snapshot · 3-way merge"]
         SUM["summarizer.mjs\n.log/.diff/.md offload · <=3.5KB receipt · <=240B heartbeat"]
@@ -261,7 +266,7 @@ flowchart TB
         MCP --> GP --> WT --> DRV --> SUM
     end
 
-    UI["Native MCP App Side Pane (aux_pane · ui://codex/console.html)\nCodex + AGY Quota Bars · Policy Drawer · Shimmer · .md Reports · fileView Diff"]
+    UI["Native MCP App Side Pane (aux_pane · ui://codex/console.html)\nROUTING Switcher + Catalog · Objective Quota Bars · Shimmer · routingReason · .md Reports"]
 
     U <--> M
     U <-->|"HTTPS MCP + OAuth2 PKCE"| GWS
@@ -306,7 +311,7 @@ npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 | [`hooks.test.mjs`](bridge/test/hooks.test.mjs) | Subprocess tests for all 5 lifecycle hooks: fast-path `{}` exit, Orchestrator & active `/swarm` exclusion, concluded-swarm & prose-mention resilience, leading multi-slash chains (`/grill-me /codex`, `/plan /codex-off`), same-turn deduplication, cross-`conversationId` subagent denial, and `Stop` active-job gating |
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | Real Stdio JSON-RPC client verification: stdout purity, exact 10 registered tools (`codex-orchestrator` `aux_pane` entrypoint + 4 `visibility: ["app"]` tools), `ui://codex/console.html` serving, default high-effort fallback & custom quota routing, per-`conversationId` thread isolation, and full dispatch/collect/merge flows |
 | [`manage.test.mjs`](bridge/test/manage.test.mjs) | Lifecycle manager tests: clean runtime `copy` staging, fast incremental `update` skipping `npm ci` on matching lock hash, stale file pruning, safe `uninstall` (preserve vs `--purge-data`), non-destructive `dev-link` `plugins.json`, and `agy plugin validate --strict` (0 findings) |
-| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | Single-file UI bundle size (`<200KB`), `default-src 'none'` CSP check, zero emojis, zero `sidecar://`, zero browser storage, SEP-1865 tokens, `assets/logo.svg`, `skills/codex` / `codex-off` / `codex-config` frontmatter validation, absence of `rules/AGENTS.md`, and zero `console.log` invariant |
+| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | Single-file UI bundle size (`<200KB`), `default-src 'none'` CSP check, zero emojis, zero `sidecar://`, zero browser storage, SEP-1865 tokens, `#routing-profile-group` / `#model-catalog-strip` / `.job-routing-reason` / `app_set_preferences` runtime checks, `assets/logo.svg`, `skills/codex` / `codex-off` / `codex-config` frontmatter validation, absence of `rules/AGENTS.md`, and zero `console.log` invariant |
 | [`agy-subagents.test.mjs`](bridge/test/agy-subagents.test.mjs) | Dynamic model name formatting, role prefix tagging, transcript telemetry parsing, readable subagent reports, and idempotent metric syncing |
 | [`agy-worker.test.mjs`](bridge/test/agy-worker.test.mjs) | `packages/core` shim export parity with `bridge/*`, `packages/agy-worker` dual-window quota reading and sandboxed `stream-json` review, plus `agy_quota` / `agy_review` Stdio MCP server |
 | [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs` data-dir resolution, atomic `config.json` writes, watch rendering, and interactive controls |
@@ -337,7 +342,7 @@ codex-orchestrator/
 ├── skills/
 │   ├── codex/SKILL.md                 # On-demand /codex orchestration SOP (zero rules/)
 │   ├── codex-off/SKILL.md             # Native /codex-off disable skill (/ autocomplete)
-│   └── codex-config/SKILL.md          # Native /codex-config global config skill (IDE & agy-cli)
+│   └── codex-config/SKILL.md          # Native /codex-config routing profile & live catalog skill (IDE & agy-cli)
 ├── agents/                            # Static AGY subagent templates (repo-researcher / frontend-ui)
 ├── bridge/                            # Antigravity /codex MCP, drivers, hooks & sidebar
 ├── gemini-gateway/                    # Gemini Apps MCP Gateway (Stage-2 read/write · GEM_PROMPT.md)
@@ -351,8 +356,10 @@ codex-orchestrator/
 
 ## FAQ
 
-- **When switching to a cheaper fallback model under low quota, does thinking quality drop to `low`?**
-  No. The default policy is **`codexFallbackEffort: "high"` (downgrade model, not intelligence)**: under quota pressure `codex-bridge` routes `Auto` dispatches to your configured fallback model (such as `gpt-6.1-terra` or `gpt-6-luna`) while keeping `high` reasoning effort by default. You can customize this anytime in the side-pane `QUOTA -> Policy` drawer.
+- **Why were manual model dropdowns and the `QUOTA -> Policy` fallback drawer removed?**
+  Static percentage thresholds and pinned single models rarely match task complexity. Now the Superagent reads live `codex_manage(action="status")` telemetry (`latestSol`, `latestAstra`, `available`, and dual-pool 5h/7d quotas) alongside your `ROUTING` profile (**`Balanced` / `Quality` / `Saver`**), dynamically picks the best model and `effort >= medium` per task, and surfaces `routingReason` directly in the side pane and receipts.
+- **Why are `Astra` and `Carbon` restricted in normal routing?**
+  Latest `Astra` (e.g., `gpt-6.3-astra`) and AGY `Carbon` burn quota rapidly. `Astra` is reserved strictly for extreme tasks (multi-round unfixed stubborn bugs, top-level critical architecture debates, highest-risk security reviews), while AGY uses Hydrogen `flash` as the general-purpose workhorse and prefers `Neon` over `Carbon` unless the user explicitly asks for `Carbon`.
 - **When I start a new Antigravity conversation, will Codex reuse stale memory from a previous chat?**
   No. Codex threads are physically isolated by `workspaceHash + conversationId + scopeKey`. A new AGY conversation always starts clean Codex threads, while follow-ups inside the same conversation reuse warm threads for high prompt cache hit rates.
 - **Can I activate `/codex` in a conversation that previously ran `/swarm`?**
@@ -360,4 +367,4 @@ codex-orchestrator/
 - **How do I sync edits after modifying or pulling the repository?**
   Run `npm run plugin:update` for a fast incremental sync and automatic AGY MCP refresh (or restart `codex-orchestrator_bridge` in Antigravity's MCP Servers settings if running outside an AGY terminal).
 - **Why does `uninstall` preserve `$PLUGIN_DATA` by default?**
-  `$PLUGIN_DATA` stores your model & quota policy preferences (`config.json`), run artifacts (`runs/*.log` / `.diff` / `.md`), and metrics (`metrics.jsonl`). Keeping it preserves history across reinstalls and upgrades; pass `--purge-data` when you want a complete wipe.
+  `$PLUGIN_DATA` stores your routing profile preference (`config.json`), run artifacts (`runs/*.log` / `.diff` / `.md`), and metrics (`metrics.jsonl`). Keeping it preserves history across reinstalls and upgrades; pass `--purge-data` when you want a complete wipe.

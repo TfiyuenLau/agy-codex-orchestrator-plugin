@@ -45,9 +45,9 @@
 
 | 角色层级 | 载体与模型选择 | 核心职责 | 额度池 |
 | :--- | :--- | :--- | :--- |
-| **Superagent（主控）** | 用户在 AGY 中自主选择的**任意单模型**（如 Gemini Neon、Claude Opus 等） | 需求澄清、架构规划、写集互斥拆单、热点配置维护、Diff 终审与确定性合入 | AGY 当前所选模型额度 |
-| **AGY 原生 Subagents** | 原生 `invoke_subagent` / `define_subagent`（`inherit` / `pro` / `flash` / `flash_lite`） | 跨目录只读调研（`repo-researcher`）、前端 UI/CSS/交互实现、需要联网或 AGY 原生工具的任务 | Gemini AI Pro 额度 |
-| **Codex 离线 Subagents** | 官方 `@openai/codex` CLI（`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6-luna` 等） | 多文件后端逻辑、算法与解析器、跨文件机械重构、离线单测自愈、高强度只读交叉终审（`codex_review`） | ChatGPT Plus 额度 |
+| **Superagent（主控）** | 用户在 AGY 中自主选择的**任意单模型**（如 Gemini Neon、Claude Opus 等） | 需求澄清、架构规划、写集互斥拆单、自主模型路由决策、热点配置维护、Diff 终审与确定性合入 | AGY 当前所选模型额度 |
+| **AGY 原生 Subagents** | 原生 `invoke_subagent` / `define_subagent`（主力 `flash` / Hydrogen；高阶优先 `Neon`，避免 `Carbon`） | 跨目录只读调研（`repo-researcher`）、前端 UI/CSS/交互实现、通用工程与需要联网或 AGY 原生工具的任务 | Gemini AI Pro 额度 |
+| **Codex 离线 Subagents** | 官方 `@openai/codex` CLI（日常主力最新 `Sol`，极端难题独占最新 `Astra`，`Terra`/`Luna` 退出常规路由） | 多文件后端逻辑、算法与解析器、跨文件重构、离线单测自愈、高强度只读交叉终审（`codex_review`） | ChatGPT Plus 额度 |
 
 - **平时 0 干扰、0 常驻 Token**：仓库不安装全局 `rules/AGENTS.md`。普通对话、原生 Orchestrator 或活跃 `/swarm` 会话均享受 **0 规则开销** 与物理拦截保护。
 - **开箱即用的三斜杠体验**：`/codex`、`/codex-off` 与 `/codex-config` 均为 AGY 原生注册斜杠技能（输入 `/` 蓝标高亮补全），且支持前导多斜杠串联（例如 `/grill-me /codex ...`、`/plan /codex-off`）；`/codex-config` 在未解锁 `/codex` 的普通对话与 `agy-cli` 中随时可用，修改立即全局同步。
@@ -56,14 +56,18 @@
 
 ## 核心机制与四大底层支撑
 
-### 1. 双订阅实时额度感知与「降模型不降智」
+### 1. Superagent 自主模型路由与双订阅实时额度感知
 
-- **双池剩余百分比可视化**：侧边栏控制台并排展示 **Codex 官方 5h / 7d 剩余百分比** 与 **AGY 实时 5h / 7d 剩余百分比**（由 `codex-bridge` 通过只读 `agy usage` CLI 采集，60 秒缓存 + 过期后后台无感刷新），直观呈现 `100% → 80%` 的余量变化。
-- **自由配置低额度阈值与替代模型**：在侧栏 `QUOTA → Policy` 中可独立设置 Codex 与 AGY 的 `Low / Crit %` 阈值、低额度替代子代理模型及低额度思考强度（Superagent 主控模型始终由用户在 AGY 中自主选择）。
-- **核心哲学 ——「降模型不降智」**：
-  - 默认 `codexFallbackEffort: "high"`。当 Codex 进入 `low` / `critical` 额度压力时，系统自动切换至你配置的低档省额度模型（如 `gpt-6.1-terra`、`gpt-6-luna`），但**默认维持 `high` 高思考强度**（若该低档模型不支持更高档位，按 `high → medium → default` 就近回退），拒绝盲目跌入低智敷衍模式。
-  - 当 AGY 剩余额度偏紧时，Superagent 自动将重型实现与测试优先卸载给 Codex，并将必须由 AGY 执行的子任务切往配置的低额度子代理模型（如 `flash` / Hydrogen）。
-  - 正常额度下，默认 **`Auto`** 档位由 Superagent 按任务复杂度自动决策思考等级（`low` / `medium` / `high` / `xhigh` / `max`）；你也可以在侧栏手动锁定模型支持的任意档位（含 `Ultra`）。
+- **三档自主路由偏好（`Balanced` / `Quality` / `Saver`）**：摒弃繁琐的固定百分比降级阈值与手动锁模型下拉框——你只需在侧栏 `ROUTING` 选择全局偏好，Superagent 每次派活前结合 `codex_manage(action="status")` 返回的实时模型目录（`models.latestSol`、`models.latestAstra`、`models.available`）与双池余量自主决策最优模型与思考深度：
+  - **`Balanced`（默认）**：日常均衡配置，首选最新 `Sol` 与 Hydrogen `flash`，仅在真正棘手任务时动用 `Astra` 或 `Neon`。
+  - **`Quality`**：在额度允许时主动提升推理深度（`high` / `xhigh`），并在极端难题或高阶 UI/架构审阅中更积极地调用 `Astra` 与 `Neon`。
+  - **`Saver`**：优先节约 Codex 与 AGY 额度（`Sol` 默认 `medium`、AGY 优先 `flash` / `flash_lite`、尽量避免高耗能模型），同时严格守住思考底线。
+- **双族模型路由铁律与思考底线**：
+  - **Codex 家族**：最新 `Sol`（如 `gpt-6.2-sol`）作为日常主力承担绝大部分开发与审阅；最新 `Astra`（如 `gpt-6.3-astra`）额度消耗极快，**仅保留给最极端的任务**（多轮未修复的顽固 Bug、顶层关键架构辩论、最高风险安全审阅）并结合余量动态选定 `effort`；`Terra` / `Luna` 退出常规路由。
+  - **AGY 家族**：最新 `flash`（当前为 Hydrogen High Thinking）是最通用的工程与调研模型（适用面广于 `Neon`）；Pro/高阶档位优先选择 `Neon`，**严禁常规使用 `Carbon`**（额度消耗不可接受，除非用户明确指定）。
+  - **思考深度硬底线（`>= medium`）**：所有子代理的推理 `effort` **恒定至少为 `medium`**（绝不使用 `low` 或 `none`），杜绝浅层敷衍输出。
+  - **路由透明可追溯（`routingReason`）**：每次 Codex 派发均携带不超过 120 字符的 `routingReason`，直接呈现在侧栏 `ACTIVE` 卡片与 `RECENT` 悬浮提示中。
+- **纯粹客观的双池剩余额度条**：侧栏 `QUOTA` 并排显示 **Codex 官方 5h / 7d 剩余百分比** 与 **AGY 实时 5h / 7d 剩余百分比**（通过只读 `agy usage` CLI 采集，60 秒缓存 + 后台无感刷新），仅以客观进度条展示余量（`<= 25%` 黄色预警、`<= 10%` 红色告警），不内置强硬的百分比自动降级开关。
 
 ### 2. 按对话物理隔离的会话管理与高缓存复用
 
@@ -94,9 +98,9 @@
 在 Antigravity 右侧边栏点击 **`+` / Plugins → `codex-orchestrator`** 即可打开零端口原生控制台（SEP-1865 单文件 HTML，严格 `< 200KB`，遵循 `default-src 'none'` CSP，零外部请求、零浏览器存储、自动跟随宿主明暗主题）：
 
 - **一键官方鉴权**：`Sign in with ChatGPT` 走官方 `@openai/codex` OAuth2 PKCE（无浏览器环境自动切换 Device Code）。
-- **动态模型与思考强度探测**：直接读取本机 Codex CLI `model/list`，内置 **`Auto (Codex Default)`** 选项自动追随新默认模型（如未来升级 `gpt-6.3-sol` 无需改插件），支持 `Auto`（Superagent 智能决策）及所选模型的全部真实挡位（`Low` / `Med` / `High` / `XHigh` / `Max` / `Ultra`）。
-- **双订阅额度池与 `Policy` 策略抽屉**：同屏显示 `Codex 5h / 7d` 与 `AGY 5h / 7d` 剩余百分比进度条（悬停展示重置倒计时与 Claude/GPT 余量），展开 `Policy` 即可实时调整低额度阈值、替代模型与保持高思考强度的降级策略。
-- **实时工作过程监看与 Prompt Cache**：`ACTIVE` 运行卡片支持实时展开查看任务目标（`objective`）、模型与档位、实时 Token 与缓存命中率、流式思考摘要（`THINKING`）、滚动操作时间线（`STEPS`）与实时输出预览（`OUTPUT`），运行中即可直开 `Log`，1.5 秒自适应刷新（空闲 0 轮询）；配合 7 天缓存趋势图、`Threads` 按对话重置、`RECENT` 可读 `.md` 报告与原生 `fileView` `[Diff]` 视图，以及全控件悬浮提示与底部折叠式插件更新/卸载命令复制抽屉。
+- **自主路由偏好切换与只读模型目录条**：`ROUTING` 区域提供 `Balanced` / `Quality` / `Saver` 三段式单选切换（标记 `Autonomous` 徽章，支持键盘方向键切换并即时持久化）；下方紧凑只读目录条自动发现并高亮最新 `Sol`（主徽章，如 `Sol 6.2`）、最新 `Astra`（副徽章，如 `Astra 6.3`）以及可用模型总数（如 `+7`，悬停查看完整列表）。
+- **纯净客观的双池额度条**：`QUOTA` 同屏显示 `Codex 5h / 7d` 与 `AGY 5h / 7d` 剩余百分比进度条（`<= 25%` 预警、`<= 10%` 危急告警，悬停展示重置倒计时与 Claude/GPT 余量）。
+- **实时工作过程监看与路由理由透明**：`ACTIVE` 运行卡片展示 `[AGY]` / `[CODEX]` 家族徽章、实际 `model · effort`、内联 `routingReason` 路由理由、任务目标（`objective`）、实时 Token 与缓存命中率、流式思考摘要（`THINKING`）、滚动操作时间线（`STEPS`）与实时输出预览（`OUTPUT`），1.5 秒自适应刷新（空闲 0 轮询）；配合 7 天缓存趋势图、`Threads` 按对话重置、`RECENT` 可读 `.md` 报告（悬停附带 `routingReason`）与原生 `fileView` `[Diff]` 视图，以及底部折叠式插件更新/卸载命令复制抽屉。
 
 ---
 
@@ -133,6 +137,7 @@ npm run plugin
 
 ```bash
 agy-orch config --get --json
+agy-orch config --profile balanced
 agy-orch config --gateway-threshold 30 --agy-account work
 agy-orch watch --once --no-quota
 agy-orch gateway --help
@@ -140,7 +145,7 @@ agy-orch plugin status
 agy-orch agy-mcp
 ```
 
-`config` 读取 `$PLUGIN_DATA/config.json` 和 Gateway 状态，交互菜单编辑模型、思考档位和额度策略。`--gateway-threshold` 为指定 AGY 账号设置审批阈值（0–100，账号默认为 `default`）。`watch` 在 IDE 任务下方显示 Gateway 项目数、待审批任务 ID 与待审阅 Worktree 任务 ID（支持 `--json`）。两条命令均支持 `--data-dir` 和 `--gateway-data-dir`，Gateway 默认使用 `~/.gemini-codex-gateway`。
+`config` 读取 `$PLUGIN_DATA/config.json` 和 Gateway 状态，支持通过 `--profile balanced|quality|saver` 或交互菜单切换自主路由偏好。`--gateway-threshold` 为指定 AGY 账号设置审批阈值（0–100，账号默认为 `default`）。`watch` 在 IDE 任务下方显示 Gateway 项目数、待审批任务 ID 与待审阅 Worktree 任务 ID（支持 `--json`）。两条命令均支持 `--data-dir` 和 `--gateway-data-dir`，Gateway 默认使用 `~/.gemini-codex-gateway`。
 
 `plugin` 提供安装、更新、卸载、状态和体检。`agy-mcp` 为 Codex CLI 等 MCP 宿主启动 Stdio 服务。`gateway` 管理仓库注册、配对、本地审批以及隔离 Worktree 的 `worktrees` / `diff` / `merge` / `discard` 审阅合入（拷贝安装可通过源仓库或独立发行包运行）。完整参数见 [Gemini Gateway 指南](gemini-gateway/README.md)。
 
@@ -164,10 +169,10 @@ agy-orch agy-mcp
 
 ## 日常使用指南
 
-### 第一步：完成登录与配置额度策略
+### 第一步：完成登录与选择自主路由偏好
 1. 在 Antigravity 右侧边栏点击 **`+` / Plugins → `codex-orchestrator`** 打开控制台。
 2. 如状态栏提示 `Auth Required`，点击 **`Sign in with ChatGPT`** 完成官方 OAuth2 授权（或在终端执行 `codex login`）。
-3. 选择主力 Codex 模型（如 `gpt-6.2-sol`）与思考模式（推荐保持 **`Auto`**），并可按需展开 `QUOTA → Policy` 配置低额度阈值、替代模型（如 `gpt-6.1-terra` / `flash`）及低额度思考强度（默认 `High`，降模型不降智）。
+3. 在 `ROUTING` 面板选择全局路由偏好（默认 **`Balanced`**，也可切换 **`Quality`** 或 **`Saver`**），并在下方只读目录条确认已发现的最新 `Sol` / `Astra` 模型；无需手动锁定模型或配置降级阈值，Superagent 会按每项任务的复杂度与双池实时余量自主选型（思考底线恒为 `medium` 以上）。
 
 ### 第二步：在单模型对话中启用或关闭 `/codex`
 1. 新建或打开一个**单模型对话**（在 AGY 模型选择器中选定你的 Superagent 主控模型；请勿在原生 Orchestrator 或活跃 `/swarm` 中启动）。
@@ -180,7 +185,7 @@ agy-orch agy-mcp
 
 ### 第三步：在 `agy-cli` 纯终端中使用与可视化监控
 `agy-cli` 完整支持 `/codex`、`/codex-off`、`/codex-config`、全部 Hooks 与 MCP 编排，并提供双入口配置与双轨可视化：
-- **随时全局改配置**：在 `agy-cli` 对话中输入 `/codex-config`（无需先开启 `/codex`）如 `/codex-config model=auto effort=auto fallback=gpt-6.1-terra`，或在任意目录终端执行 `agy-orch config`（0 模型 Token），改完自动与 IDE 侧边栏全局同步。
+- **随时全局改配置**：在 `agy-cli` 对话中输入 `/codex-config`（无需先开启 `/codex`）如 `/codex-config profile=quality`，或在任意目录终端执行 `agy-orch config --profile saver`（0 模型 Token），改完自动与 IDE 侧边栏全局同步。
 - **双轨实时监看**：对话流内 `PostInvocation` 自动输出 0 Token 富进度卡片（含 `objective`、`THINKING` 摘要、最近 4 步 `STEPS` 与实时 Token）；如需连续动态观察，在分屏终端执行 **`agy-orch watch`** 即可获得 1 秒刷新的 ANSI 实时监控看板（`q` 退出、`r` 刷新额度、`c` 快速改配置）。
 
 ### 第四步：任务自动三路路由参考
@@ -188,10 +193,10 @@ agy-orch agy-mcp
 | 任务类型 | 自动路由目标 | 隔离与验收方式 |
 | :--- | :--- | :--- |
 | 需求澄清、规划、单文件 `< 40 LOC` 小改、热点配置、装包与 Git 提交 | **Superagent 主控直办** | 主工作区直接处理 |
-| 跨目录只读代码库梳理、调用链/接口摸底 | **AGY 原生调研子代理**（`repo-researcher`，Flash） | `inherit` 只读契约，响应式唤醒 |
-| 前端 UI / CSS / 交互组件、需联网或浏览器交互任务 | **AGY 原生写子代理**（`define_subagent`，按额度选 `inherit`/`pro`/`flash`） | 写集互斥，主工作区即时预览或 `share`/`branch` 隔离 |
-| 多文件后端逻辑、算法、跨文件重构、离线单测自愈 | **Codex 离线子代理**（`codex_dispatch` / `codex_run`） | 隔离 `git worktree` + `git apply --3way` 先审后合 |
-| 安全边界 / 核心架构合并前高危终审 | **Codex 只读交叉审阅**（`codex_review`，默认 `high`） | `read-only` 沙箱，最多 1~2 轮 |
+| 跨目录只读代码库梳理、调用链/接口摸底 | **AGY 原生调研子代理**（`repo-researcher`，Hydrogen `flash` / `flash_lite`） | `inherit` 只读契约，响应式唤醒 |
+| 前端 UI / CSS / 交互组件、通用工程及需联网或浏览器交互任务 | **AGY 原生写子代理**（`define_subagent`，主力 `flash`，高阶优先 `Neon`，避免 `Carbon`） | 写集互斥，主工作区即时预览或 `share`/`branch` 隔离 |
+| 多文件后端逻辑、算法、跨文件重构、离线单测自愈 | **Codex 离线子代理**（最新 `Sol`，`effort >= medium`，附 `routingReason`） | 隔离 `git worktree` + `git apply --3way` 先审后合 |
+| 极端难题（多轮未解顽固 Bug、顶层架构辩论、最高风险安全审阅） | **Codex 离线子代理 / 只读审阅**（最新 `Astra` 仅限极端任务，否则 `Sol` 高/超高思考） | `read-only` 沙箱（1~2 轮）或隔离 `git worktree` |
 
 ---
 
@@ -252,7 +257,7 @@ flowchart TB
 
     subgraph BRIDGE["跨平台零端口 Stdio MCP Proxy（bridge/）"]
         MCP["server.mjs\n5 模型工具 + codex_ui_open + 4 App 隐藏工具 + agy usage 只读采集"]
-        ST["state-store.mjs\n按对话隔离线程 · 原子 JSON · 策略配置 · metrics.jsonl"]
+        ST["state-store.mjs\n按对话隔离线程 · 原子 JSON · routingProfile 配置 · metrics.jsonl"]
         GP["guard-policy.mjs\n恒定反防御前缀 · 1 次 no_op 轻推 · 2 轮止损 · 轮转交接"]
         WT["worktree-manager.mjs\ngit stash create · 隔离 Worktree · 非 Git 快照 · 3-way 合入"]
         SUM["summarizer.mjs\n.log/.diff/.md 本地卸载 · <=3.5KB 回执 · <=240B 心跳"]
@@ -261,7 +266,7 @@ flowchart TB
         MCP --> GP --> WT --> DRV --> SUM
     end
 
-    UI["原生侧栏 MCP App (aux_pane · ui://codex/console.html)\nCodex + AGY 双额度条 · Policy 抽屉 · Shimmer · .md 报告 · fileView Diff"]
+    UI["原生侧栏 MCP App (aux_pane · ui://codex/console.html)\nROUTING 偏好 + 只读模型目录 · 纯净双额度条 · Shimmer · routingReason · .md 报告"]
 
     U <--> M
     U <-->|"HTTPS MCP + OAuth2 PKCE"| GWS
@@ -306,7 +311,7 @@ npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --s
 | [`hooks.test.mjs`](bridge/test/hooks.test.mjs) | 真实子进程测试全部 5 个 Hook：正常对话毫秒级空返、原生 Orchestrator 与活跃 `/swarm` 排斥、已收尾历史 `/swarm` 与正文提及防误判、前导多斜杠串联（`/grill-me /codex`、`/plan /codex-off`）、同轮去重、子代理 `codex_*` 物理拦截与 `Stop` 防漏提醒 |
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | 真实 Stdio JSON-RPC 客户端联调：Stdout 纯净度、10 个工具与 `codex-orchestrator` `aux_pane` 元数据、`ui://codex/console.html` 资源读取、低额度默认高思考与自定义降级路由、按 `conversationId` 线程隔离及完整派活-回收-合入闭环 |
 | [`manage.test.mjs`](bridge/test/manage.test.mjs) | `scripts/manage.mjs` 全流程实测：纯净拷贝挂载、跳过重复 `npm ci` 的秒级增量更新、过期残留清理、保留数据与 `--purge-data` 卸载、无损 `dev-link` 与 `agy plugin validate --strict` 零告警验证 |
-| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | 单文件 UI 包体积（`<200KB`）、严格 `default-src 'none'` CSP、零 Emoji、零 `sidecar://`、零浏览器存储、SEP-1865 变量回退、`assets/logo.svg`、`skills/codex` / `codex-off` / `codex-config` 元数据校验、零 `rules/AGENTS.md` 与零 `console.log` 审计 |
+| [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | 单文件 UI 包体积（`<200KB`）、严格 `default-src 'none'` CSP、零 Emoji、零 `sidecar://`、零浏览器存储、SEP-1865 变量回退、`#routing-profile-group` / `#model-catalog-strip` / `.job-routing-reason` / `app_set_preferences` 运行时测试、`assets/logo.svg`、`skills/codex` / `codex-off` / `codex-config` 元数据校验、零 `rules/AGENTS.md` 与零 `console.log` 审计 |
 | [`agy-subagents.test.mjs`](bridge/test/agy-subagents.test.mjs) | 动态模型名称格式化、角色前缀标注、转录遥测解析、可读子代理报告生成与幂等指标同步 |
 | [`agy-worker.test.mjs`](bridge/test/agy-worker.test.mjs) | `packages/core` 与 `bridge/*` 兼容层导出一致性、`packages/agy-worker` 双池额度读取与沙箱 `stream-json` 评审，以及 `agy_quota` / `agy_review` Stdio MCP 服务 |
 | [`cli.test.mjs`](bridge/test/cli.test.mjs) | `bridge/cli.mjs` 的数据目录发现、`config.json` 原子写入、看板渲染与交互快捷键 |
@@ -337,7 +342,7 @@ codex-orchestrator/
 ├── skills/
 │   ├── codex/SKILL.md                 # /codex 异构单跳编排规范（按需加载，无常驻 rules/）
 │   ├── codex-off/SKILL.md             # /codex-off 原生斜杠关闭技能（支持 / 高亮补全）
-│   └── codex-config/SKILL.md          # /codex-config 全局模型与额度策略配置技能（IDE / agy-cli 互通）
+│   └── codex-config/SKILL.md          # /codex-config 全局路由偏好与实时目录查看技能（IDE / agy-cli 互通）
 ├── agents/                            # 静态 AGY 子代理模板（repo-researcher / frontend-ui）
 ├── bridge/                            # Antigravity /codex MCP、驱动、Hook 与侧栏 UI
 ├── gemini-gateway/                    # Gemini Apps 远程 MCP 网关（Stage-2 受控读写闭环 · GEM_PROMPT.md）
@@ -351,8 +356,10 @@ codex-orchestrator/
 
 ## 常见问题（FAQ）
 
-- **低额度时切换到便宜模型会不会把思考深度也降得很低？**
-  不会。默认策略为 **`codexFallbackEffort: "high"`（降模型不降智）**——额度紧张时可以自动切换至你在 `QUOTA → Policy` 中选定的替代模型（如 `gpt-6.1-terra`、`gpt-6-luna`），但默认保持 `high` 思考强度；你也可以随时在侧栏下拉框中自定义为任意该模型支持的档位。
+- **为什么取消了手动模型下拉框与 `QUOTA → Policy` 固定降级抽屉？**
+  固定百分比切换和手动锁死单一模型往往顾此失彼。新版由 Superagent 在每次派活前读取 `codex_manage(action="status")` 的实时可用模型目录（`latestSol` / `latestAstra`）与双池剩余额度，结合你在侧栏 `ROUTING` 选择的 **`Balanced` / `Quality` / `Saver`** 偏好自主决策模型与 `effort`，并将 `routingReason` 直接显示在侧栏与回执中；同时强制 **`effort >= medium`** 底线，保证输出质量绝不敷衍。
+- **为什么 `Astra` 和 `Carbon` 在常规路由中受限？**
+  最新 `Astra`（如 `gpt-6.3-astra`）与 AGY `Carbon` 的额度燃烧速度远高于日常模型，因此 `Astra` 仅保留给多轮未修复的顽固 Bug、顶层关键架构辩论与最高风险安全审阅等极端难题；AGY 侧则以通用性更强的 Hydrogen `flash` 为常规主力、Pro 高阶优先 `Neon`，避免在非必要场景无谓烧光额度。
 - **我新建一个 AGY 对话时，Codex 会串用上一个对话的历史上下文吗？**
   不会。Codex 线程按 `workspaceHash + conversationId + scopeKey` 物理隔离，新建 AGY 对话会自动开启全新干净的 Codex 线程；同一对话内的连续任务才会复用对应 `scopeKey` 的热线程以享受高缓存命中率。
 - **在曾跑过 `/swarm` 的对话里还能启用 `/codex` 吗？**
@@ -360,4 +367,4 @@ codex-orchestrator/
 - **修改源码后如何快速热更新？**
   在仓库根目录执行 `npm run plugin:update` 即可在秒级完成增量同步并自动刷新 AGY MCP Server；若不在 AGY 终端内执行，同步后在 Antigravity 的 **MCP Servers** 中重启一次 `codex-orchestrator_bridge` 即可生效。
 - **为什么卸载默认保留 `$PLUGIN_DATA`？**
-  `$PLUGIN_DATA` 保存了模型与额度策略偏好（`config.json`）、历史运行产物（`runs/*.log` / `.diff` / `.md`）以及统计指标（`metrics.jsonl`）。默认保留便于重装或版本升级；如需彻底清空，请执行 `npm run plugin:uninstall -- --purge-data`。
+  `$PLUGIN_DATA` 保存了路由偏好（`config.json`）、历史运行产物（`runs/*.log` / `.diff` / `.md`）以及统计指标（`metrics.jsonl`）。默认保留便于重装或版本升级；如需彻底清空，请执行 `npm run plugin:uninstall -- --purge-data`。

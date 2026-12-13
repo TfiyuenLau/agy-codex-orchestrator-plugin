@@ -29,7 +29,6 @@ let pendingAuthUrl = null;
 let pendingDeviceCode = null;
 let authPollTimer = null;
 let pluginDrawerOpen = false;
-let quotaPolicyDrawerOpen = false;
 const expandedJobIds = new Set();
 const collapsedJobIds = new Set();
 const copyResetTimers = new WeakMap();
@@ -66,18 +65,10 @@ const el = {
   btnOpenUrl: $('btn-open-url'),
   authHint: $('auth-hint'),
 
-  selectModel: $('select-model'),
-  effortGroup: $('effort-group'),
+  routingProfileGroup: $('routing-profile-group'),
+  modelCatalogStrip: $('model-catalog-strip'),
 
   quotaSourceBadge: $('quota-source-badge'),
-  btnQuotaPolicy: $('btn-quota-policy'),
-  quotaPolicyDrawer: $('quota-policy-drawer'),
-  inputCodexLow: $('input-codex-low'),
-  inputCodexCrit: $('input-codex-crit'),
-  selectCodexFallbackModel: $('select-codex-fallback-model'),
-  selectCodexFallbackEffort: $('select-codex-fallback-effort'),
-  inputAgyLow: $('input-agy-low'),
-  selectAgyFallback: $('select-agy-fallback'),
   quotaList: $('quota-list'),
 
   cacheSession: $('cache-session'),
@@ -435,302 +426,97 @@ function renderAuthView(state) {
   }
 }
 
-const DEFAULT_EFFORT_TIERS = [
-  { id: 'low', label: 'Low', description: 'Low: Fast responses with minimal reasoning' },
-  { id: 'medium', label: 'Med', description: 'Med: Balanced speed and reasoning depth' },
-  { id: 'high', label: 'High', description: 'High: Deeper reasoning for complex tasks' },
-];
+const VALID_ROUTING_PROFILES = ['balanced', 'quality', 'saver'];
+const QUOTA_WARN_PCT = 25;
+const QUOTA_CRIT_PCT = 10;
 
-const DEFAULT_EFFORT_DESCRIPTIONS = {
-  auto: "Auto: Let the selected model use its default reasoning effort",
-  low: 'Low: Fast responses with minimal reasoning',
-  medium: 'Med: Balanced speed and reasoning depth',
-  high: 'High: Deeper reasoning for complex tasks',
-  xhigh: 'XHigh: Extra-high reasoning for hard debugging and architecture',
-  max: 'Max: Maximum reasoning depth for complex problems',
-  ultra: 'Ultra: Highest available reasoning tier',
-};
-
-function formatEffortLabel(id, explicitLabel) {
-  if (explicitLabel && typeof explicitLabel === 'string') return explicitLabel;
-  const key = String(id || '').toLowerCase();
-  switch (key) {
-    case 'auto': return 'Auto';
-    case 'low': return 'Low';
-    case 'medium': return 'Med';
-    case 'high': return 'High';
-    case 'xhigh': return 'XHigh';
-    case 'max': return 'Max';
-    case 'ultra': return 'Ultra';
-    default: return key ? key.charAt(0).toUpperCase() + key.slice(1) : '';
+function formatCatalogFamilyLabel(modelId, familyName) {
+  if (!modelId || typeof modelId !== 'string') return null;
+  const trimmed = modelId.trim();
+  const m = /^gpt-(\d+(?:\.\d+)*)-([a-z0-9-]+)$/i.exec(trimmed);
+  if (m) {
+    const ver = m[1];
+    const fam = m[2];
+    if (fam.toLowerCase() === familyName.toLowerCase()) {
+      return `${familyName} ${ver}`;
+    }
+    return `${fam.charAt(0).toUpperCase() + fam.slice(1)} ${ver}`;
   }
+  return trimmed;
 }
 
-function normalizeModels(models) {
-  const rawList = Array.isArray(models && models.available) ? models.available : [];
-  const selected = (models && models.selected) || '';
-  const normalized = [];
-  const seen = new Set();
-
-  for (const item of rawList) {
-    if (typeof item === 'string' && item) {
-      if (!seen.has(item)) {
-        seen.add(item);
-        normalized.push({ id: item, label: item, defaultReasoningEffort: null, supportedEfforts: null });
-      }
-    } else if (item && typeof item === 'object' && item.id) {
-      if (!seen.has(item.id)) {
-        seen.add(item.id);
-        normalized.push({
-          id: item.id,
-          label: item.label || item.id,
-          defaultReasoningEffort: item.defaultReasoningEffort || null,
-          supportedEfforts: Array.isArray(item.supportedEfforts) ? item.supportedEfforts : null,
-        });
-      }
-    }
-  }
-
-  if (selected && !seen.has(selected)) {
-    normalized.unshift({ id: selected, label: selected, defaultReasoningEffort: null, supportedEfforts: null });
-  }
-  if (normalized.length === 0) {
-    normalized.push({ id: '', label: 'Default (CLI config)', defaultReasoningEffort: null, supportedEfforts: null });
-  }
-  return normalized;
-}
-
-function resolveSupportedEfforts(models, selectedModelId, normalizedModels) {
-  const selectedObj = normalizedModels.find((m) => m.id === selectedModelId) || null;
-  const rawEfforts =
-    (selectedObj && Array.isArray(selectedObj.supportedEfforts) && selectedObj.supportedEfforts.length > 0
-      ? selectedObj.supportedEfforts
-      : null) ||
-    (models && Array.isArray(models.supportedEfforts) && models.supportedEfforts.length > 0
-      ? models.supportedEfforts
-      : null) ||
-    DEFAULT_EFFORT_TIERS;
-
-  const defaultEffortNote = selectedObj && selectedObj.defaultReasoningEffort
-    ? ` (model default: ${formatEffortLabel(selectedObj.defaultReasoningEffort)})`
-    : '';
-
-  let autoEntry = {
-    id: 'auto',
-    label: 'Auto',
-    description: `${DEFAULT_EFFORT_DESCRIPTIONS.auto}${defaultEffortNote}`,
-  };
-  const rest = [];
-  const seen = new Set(['auto']);
-
-  for (const item of rawEfforts) {
-    const rawId = typeof item === 'string' ? item : item && item.id;
-    if (!rawId || typeof rawId !== 'string') continue;
-    const id = rawId.toLowerCase();
-    const explicitLabel = typeof item === 'object' ? item.label : null;
-    const explicitDesc = typeof item === 'object' ? item.description : null;
-    const label = formatEffortLabel(id, explicitLabel);
-    const description = explicitDesc || DEFAULT_EFFORT_DESCRIPTIONS[id] || `${label} reasoning effort`;
-
-    if (id === 'auto') {
-      autoEntry = {
-        id: 'auto',
-        label,
-        description: explicitDesc ? `${explicitDesc}${defaultEffortNote}` : autoEntry.description,
-      };
-      continue;
-    }
-    if (seen.has(id)) continue;
-    seen.add(id);
-    rest.push({ id, label, description });
-  }
-
-  return [autoEntry, ...rest];
-}
-
-function renderEffortControl(models, selectedModelId, normalizedModels = null) {
-  const modelList = normalizedModels || normalizeModels(models);
-  const efforts = resolveSupportedEfforts(models, selectedModelId, modelList);
-  const activeEffort = String((models && models.effort) || 'auto').toLowerCase();
-
-  const nextSig = efforts.map((e) => `${e.id}=${e.label}=${e.description}`).join('|');
-  if (el.effortGroup.dataset.sig !== nextSig) {
-    el.effortGroup.textContent = '';
-    for (const effort of efforts) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'seg-btn';
-      btn.setAttribute('role', 'radio');
-      btn.setAttribute('aria-checked', 'false');
-      btn.dataset.effort = effort.id;
-      btn.textContent = effort.label;
-      btn.title = effort.description;
-      el.effortGroup.appendChild(btn);
-    }
-    el.effortGroup.dataset.sig = nextSig;
-  }
-
-  const buttons = el.effortGroup.querySelectorAll('.seg-btn');
+function updateRoutingProfileButtons(activeProfile) {
+  const buttons = [...el.routingProfileGroup.querySelectorAll('.seg-btn')];
+  let matched = false;
   for (const btn of buttons) {
-    const isSelected = btn.dataset.effort === activeEffort;
+    const isSelected = btn.dataset.profile === activeProfile;
+    if (isSelected) matched = true;
     btn.classList.toggle('active', isSelected);
     btn.setAttribute('aria-checked', String(isSelected));
+    btn.tabIndex = isSelected ? 0 : -1;
+  }
+  if (!matched && buttons.length > 0) {
+    buttons[0].tabIndex = 0;
   }
 }
 
-function renderModelAndEffort(state) {
-  const models = state.models || {};
-  const normalized = normalizeModels(models).filter((m) => m.id);
-  const defaultModelId = models.defaultModel || '';
-  const defaultObj = defaultModelId ? normalized.find((m) => m.id === defaultModelId) : null;
-  const defaultLabel = defaultObj ? defaultObj.label : defaultModelId;
-  const autoOption = {
-    id: '',
-    label: defaultLabel ? `Auto (${defaultLabel})` : 'Auto (Codex Default)',
-  };
-  const options = [autoOption, ...normalized];
-  const pinned = models.pinned || '';
-  const effectiveModelId =
-    models.pinned || models.defaultModel || models.selected || (normalized[0] && normalized[0].id) || '';
+function renderModelCatalogStrip(models) {
+  const m = models && typeof models === 'object' ? models : {};
+  const available = Array.isArray(m.available) ? m.available : [];
+  const latestSol = typeof m.latestSol === 'string' && m.latestSol.trim() ? m.latestSol.trim() : null;
+  const latestAstra = typeof m.latestAstra === 'string' && m.latestAstra.trim() ? m.latestAstra.trim() : null;
+  const defaultModel = typeof m.defaultModel === 'string' && m.defaultModel.trim() ? m.defaultModel.trim() : null;
 
-  // Only rebuild select options if changed to avoid disrupting open native menus
-  const nextSignature = options.map((m) => `${m.id}=${m.label}`).join('|');
-  if (el.selectModel.dataset.sig !== nextSignature) {
-    el.selectModel.textContent = '';
-    for (const m of options) {
-      const opt = document.createElement('option');
-      opt.value = m.id;
-      opt.textContent = m.label;
-      el.selectModel.appendChild(opt);
-    }
-    el.selectModel.dataset.sig = nextSignature;
+  el.modelCatalogStrip.textContent = '';
+
+  if (available.length === 0 && !latestSol && !latestAstra && !defaultModel) {
+    el.modelCatalogStrip.appendChild(mk('span', 'catalog-empty', 'Waiting for Codex models...'));
+    return;
   }
-  el.selectModel.value = pinned;
 
-  renderEffortControl(models, effectiveModelId, normalized);
-}
-
-const DEFAULT_QUOTA_POLICY = {
-  codexLowQuotaPct: 30,
-  codexCriticalQuotaPct: 15,
-  codexFallbackModel: null,
-  codexFallbackEffort: 'high',
-  agyLowQuotaPct: 30,
-  agyFallbackSubagentModel: 'flash',
-};
-
-function clampInt(val, min, max, fallback) {
-  if (val === '' || val == null) return fallback;
-  const n = Math.round(Number(val));
-  if (Number.isNaN(n)) return fallback;
-  return Math.max(min, Math.min(max, n));
-}
-
-function normalizeQuotaPolicy(raw) {
-  const p = raw && typeof raw === 'object' ? raw : {};
-  const agyModel = ['flash', 'flash_lite', 'pro', 'inherit'].includes(p.agyFallbackSubagentModel)
-    ? p.agyFallbackSubagentModel
-    : DEFAULT_QUOTA_POLICY.agyFallbackSubagentModel;
-  return {
-    codexLowQuotaPct: clampInt(p.codexLowQuotaPct, 1, 80, DEFAULT_QUOTA_POLICY.codexLowQuotaPct),
-    codexCriticalQuotaPct: clampInt(p.codexCriticalQuotaPct, 1, 50, DEFAULT_QUOTA_POLICY.codexCriticalQuotaPct),
-    codexFallbackModel: typeof p.codexFallbackModel === 'string' && p.codexFallbackModel ? p.codexFallbackModel : null,
-    codexFallbackEffort: typeof p.codexFallbackEffort === 'string' && p.codexFallbackEffort
-      ? p.codexFallbackEffort.toLowerCase()
-      : DEFAULT_QUOTA_POLICY.codexFallbackEffort,
-    agyLowQuotaPct: clampInt(p.agyLowQuotaPct, 1, 80, DEFAULT_QUOTA_POLICY.agyLowQuotaPct),
-    agyFallbackSubagentModel: agyModel,
-  };
-}
-
-function setQuotaPolicyDrawerOpen(nextOpen) {
-  quotaPolicyDrawerOpen = Boolean(nextOpen);
-  el.quotaPolicyDrawer.hidden = !quotaPolicyDrawerOpen;
-  el.btnQuotaPolicy.setAttribute('aria-expanded', String(quotaPolicyDrawerOpen));
-}
-
-function syncSelectOptions(selectEl, options, desiredValue) {
-  const sig = options.map((o) => `${o.value}=${o.label}`).join('|');
-  if (selectEl.dataset.sig !== sig) {
-    selectEl.textContent = '';
-    for (const o of options) {
-      const opt = document.createElement('option');
-      opt.value = o.value;
-      opt.textContent = o.label;
-      selectEl.appendChild(opt);
-    }
-    selectEl.dataset.sig = sig;
+  if (latestSol) {
+    const label = formatCatalogFamilyLabel(latestSol, 'Sol') || latestSol;
+    el.modelCatalogStrip.appendChild(
+      mk('span', 'catalog-pill catalog-pill-primary', label, `Latest Sol: ${latestSol}`),
+    );
   }
-  if (document.activeElement !== selectEl) {
-    selectEl.value = desiredValue;
+  if (latestAstra) {
+    const label = formatCatalogFamilyLabel(latestAstra, 'Astra') || latestAstra;
+    el.modelCatalogStrip.appendChild(
+      mk('span', 'catalog-pill catalog-pill-secondary', label, `Latest Astra (extreme tasks only): ${latestAstra}`),
+    );
+  }
+  if (!latestSol && !latestAstra && defaultModel) {
+    el.modelCatalogStrip.appendChild(
+      mk('span', 'catalog-pill catalog-pill-primary', defaultModel, `Default model: ${defaultModel}`),
+    );
+  }
+
+  if (available.length > 0) {
+    const modelLines = available
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const id = item.id || item.label || '';
+          const tag = item.isDefault ? ' (default)' : '';
+          return id ? `${id}${tag}` : '';
+        }
+        return '';
+      })
+      .filter(Boolean);
+    const tip = `Available Codex models (${available.length}):\n${modelLines.join('\n')}`;
+    el.modelCatalogStrip.appendChild(
+      mk('span', 'catalog-pill catalog-pill-count tabular', `+${available.length}`, tip),
+    );
   }
 }
 
-function getFallbackEffortChoices(models, targetModelId, normalizedModels = null) {
-  const list = normalizedModels || normalizeModels(models).filter((m) => m.id);
-  const efforts = resolveSupportedEfforts(models, targetModelId, list).filter((e) => e.id !== 'auto');
-  return efforts.length > 0 ? efforts : DEFAULT_EFFORT_TIERS;
-}
-
-function resolveFallbackEffortForModel(models, targetModelId, candidateEffort) {
-  const choices = getFallbackEffortChoices(models, targetModelId);
-  if (choices.some((e) => e.id === candidateEffort)) {
-    return candidateEffort;
-  }
-  if (choices.some((e) => e.id === DEFAULT_QUOTA_POLICY.codexFallbackEffort)) {
-    return DEFAULT_QUOTA_POLICY.codexFallbackEffort;
-  }
-  return choices[0].id;
-}
-
-function renderQuotaPolicy(state) {
-  const policy = normalizeQuotaPolicy(state.quota && state.quota.policy);
-  const models = state.models || {};
-  const normalizedAvailable = normalizeModels(models).filter((m) => m.id);
-
-  const modelOptions = [{ value: '', label: 'Keep current' }];
-  const seenModels = new Set(['']);
-  for (const m of normalizedAvailable) {
-    if (!seenModels.has(m.id)) {
-      seenModels.add(m.id);
-      modelOptions.push({ value: m.id, label: m.label });
-    }
-  }
-  if (policy.codexFallbackModel && !seenModels.has(policy.codexFallbackModel)) {
-    modelOptions.push({ value: policy.codexFallbackModel, label: policy.codexFallbackModel });
-  }
-  syncSelectOptions(el.selectCodexFallbackModel, modelOptions, policy.codexFallbackModel || '');
-
-  const effortTargetModel =
-    policy.codexFallbackModel || models.pinned || models.defaultModel || models.selected || '';
-  const effortChoices = getFallbackEffortChoices(models, effortTargetModel, normalizedAvailable);
-  const effortOptions = effortChoices.map((e) => ({
-    value: e.id,
-    label: e.label,
-  }));
-  if (policy.codexFallbackEffort && !effortOptions.some((e) => e.value === policy.codexFallbackEffort)) {
-    effortOptions.push({
-      value: policy.codexFallbackEffort,
-      label: formatEffortLabel(policy.codexFallbackEffort),
-    });
-  }
-  syncSelectOptions(el.selectCodexFallbackEffort, effortOptions, policy.codexFallbackEffort);
-  el.selectCodexFallbackEffort.title = effortTargetModel
-    ? `Reasoning effort for Codex fallback (${effortTargetModel})`
-    : 'Reasoning effort for Codex fallback model';
-
-  if (document.activeElement !== el.inputCodexLow) {
-    el.inputCodexLow.value = String(policy.codexLowQuotaPct);
-  }
-  if (document.activeElement !== el.inputCodexCrit) {
-    el.inputCodexCrit.value = String(policy.codexCriticalQuotaPct);
-  }
-  if (document.activeElement !== el.inputAgyLow) {
-    el.inputAgyLow.value = String(policy.agyLowQuotaPct);
-  }
-  if (document.activeElement !== el.selectAgyFallback) {
-    el.selectAgyFallback.value = policy.agyFallbackSubagentModel;
-  }
+function renderRouting(state) {
+  const routing = state.routing && typeof state.routing === 'object' ? state.routing : {};
+  const rawProfile = typeof routing.profile === 'string' ? routing.profile.toLowerCase() : 'balanced';
+  const activeProfile = VALID_ROUTING_PROFILES.includes(rawProfile) ? rawProfile : 'balanced';
+  updateRoutingProfileButtons(activeProfile);
+  renderModelCatalogStrip(state.models);
 }
 
 function isFiniteNumber(val) {
@@ -781,7 +567,6 @@ function createQuotaBarRow({ label, remainingPct, resetsInSec, lowPct, critPct, 
 
 function renderQuota(state) {
   const quota = state.quota || { source: 'local' };
-  const policy = normalizeQuotaPolicy(quota.policy);
   const isLocal = quota.source !== 'official';
   el.quotaSourceBadge.hidden = !isLocal;
 
@@ -816,8 +601,8 @@ function renderQuota(state) {
           label: win.label,
           remainingPct,
           resetsInSec: win.data.resetsInSec,
-          lowPct: policy.codexLowQuotaPct,
-          critPct: policy.codexCriticalQuotaPct,
+          lowPct: QUOTA_WARN_PCT,
+          critPct: QUOTA_CRIT_PCT,
           titleText: `${win.fullLabel} quota: ${remainingPct}% remaining (${usedPct}% used)${resetDetail}`,
         }),
       );
@@ -851,7 +636,6 @@ function renderQuota(state) {
       claudeParts.push(`7d ${Math.max(0, Math.min(100, Math.round(Number(claudeGpt.weeklyRemainingPct))))}%`);
     }
     const claudeDetail = claudeParts.length > 0 ? ` · Claude/GPT: ${claudeParts.join(', ')} remaining` : '';
-    const agyCritPct = Math.floor(policy.agyLowQuotaPct / 2);
 
     const agyWindows = [
       {
@@ -879,8 +663,8 @@ function renderQuota(state) {
           label: win.label,
           remainingPct: clamped,
           resetsInSec: win.resetsInSec,
-          lowPct: policy.agyLowQuotaPct,
-          critPct: agyCritPct,
+          lowPct: QUOTA_WARN_PCT,
+          critPct: QUOTA_CRIT_PCT,
           titleText: `${win.fullLabel} quota: ${clamped}% remaining${resetDetail}${claudeDetail}`,
           extraClass: isFirstAgy ? 'quota-group-start' : '',
         }),
@@ -888,8 +672,6 @@ function renderQuota(state) {
       isFirstAgy = false;
     }
   }
-
-  renderQuotaPolicy(state);
 }
 
 function renderCache(state) {
@@ -1036,11 +818,6 @@ function renderActive(state) {
     if (modelTag) {
       head.appendChild(mk('span', 'job-tag job-tag-model', modelTag.text, modelTag.title));
     }
-    if (job.fallbackApplied === true) {
-      head.appendChild(
-        mk('span', 'job-tag job-tag-fallback', 'FALLBACK', job.fallbackReason || 'Downgraded by quota policy'),
-      );
-    }
     if (job.worktreePath) {
       head.appendChild(mk('span', 'job-tag', 'isolated', `Isolated worktree: ${job.worktreePath}`));
     }
@@ -1093,6 +870,11 @@ function renderActive(state) {
 
     if (job.objective) {
       item.appendChild(mk('div', 'job-objective', job.objective, job.objective));
+    }
+
+    const routingReason = typeof job.routingReason === 'string' ? job.routingReason.trim() : '';
+    if (routingReason) {
+      item.appendChild(mk('div', 'job-routing-reason', routingReason, `Routing reason: ${routingReason}`));
     }
 
     if (job.liveActivity) {
@@ -1337,11 +1119,13 @@ function renderRecent(state) {
     btn.type = 'button';
     btn.className = 'recent-row';
     btn.disabled = !targetUri;
-    btn.title = isReport
+    const baseTip = isReport
       ? `Open readable Markdown report for ${runLabel} (${statusLabel})`
       : targetUri
         ? `Open raw run log for ${runLabel} (${statusLabel})`
         : `${runLabel} (${statusLabel}) - no report or log available`;
+    const runRoutingReason = typeof run.routingReason === 'string' ? run.routingReason.trim() : '';
+    btn.title = runRoutingReason ? `${baseTip} · Routing: ${runRoutingReason}` : baseTip;
     btn.setAttribute(
       'aria-label',
       `${family.toUpperCase()} ${runLabel}, ${statusLabel}, ${isReport ? 'open Markdown report' : targetUri ? 'open log' : 'no file available'}`,
@@ -1368,11 +1152,6 @@ function renderRecent(state) {
     const modelTag = formatJobModelTag({ ...run, family });
     if (modelTag) {
       badges.appendChild(mk('span', 'job-tag job-tag-model recent-model', modelTag.text, modelTag.title));
-    }
-    if (run.fallbackApplied === true) {
-      badges.appendChild(
-        mk('span', 'job-tag job-tag-mini job-tag-fallback', 'FB', run.fallbackReason || 'Downgraded by quota policy'),
-      );
     }
     if (badges.childElementCount > 0) {
       subRow.appendChild(badges);
@@ -1461,7 +1240,7 @@ function renderState(state) {
   el.viewAuth.hidden = true;
   el.viewMain.hidden = false;
 
-  renderModelAndEffort(state);
+  renderRouting(state);
   renderQuota(state);
   renderCache(state);
   renderActive(state);
@@ -1655,28 +1434,21 @@ el.btnOpenUrl.addEventListener('click', async () => {
   }
 });
 
-el.selectModel.addEventListener('change', () => {
-  const val = el.selectModel.value;
-  if (currentState && currentState.models) {
-    const models = currentState.models;
-    if (val === '') {
-      models.pinned = null;
-      models.selected = models.defaultModel || '';
-    } else {
-      models.pinned = val;
-      models.selected = val;
-    }
-    const effectiveModelId = models.pinned || models.defaultModel || models.selected || '';
-    renderEffortControl(models, effectiveModelId);
-    renderQuotaPolicy(currentState);
+function selectRoutingProfile(profile) {
+  if (!VALID_ROUTING_PROFILES.includes(profile)) return;
+  updateRoutingProfileButtons(profile);
+  if (currentState) {
+    currentState.routing = currentState.routing && typeof currentState.routing === 'object'
+      ? { ...currentState.routing, profile }
+      : { profile, profiles: [...VALID_ROUTING_PROFILES] };
   }
-  persistPreferences({ selectedModel: val === '' ? null : val });
-});
+  persistPreferences({ routingProfile: profile });
+}
 
-el.effortGroup.addEventListener('keydown', (event) => {
+el.routingProfileGroup.addEventListener('keydown', (event) => {
   const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
   if (!keys.includes(event.key)) return;
-  const buttons = [...el.effortGroup.querySelectorAll('.seg-btn:not(:disabled)')];
+  const buttons = [...el.routingProfileGroup.querySelectorAll('.seg-btn:not(:disabled)')];
   if (buttons.length === 0) return;
   const idx = buttons.indexOf(document.activeElement);
   if (idx === -1) return;
@@ -1684,81 +1456,18 @@ el.effortGroup.addEventListener('keydown', (event) => {
   const delta = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1;
   const next = buttons[(idx + delta + buttons.length) % buttons.length];
   next.focus();
+  if (next.dataset && next.dataset.profile) {
+    selectRoutingProfile(next.dataset.profile);
+  }
 });
 
-el.effortGroup.addEventListener('click', (event) => {
+el.routingProfileGroup.addEventListener('click', (event) => {
   const btn = event.target.closest('.seg-btn');
   if (!btn || btn.disabled) return;
-  const defaultEffort = btn.dataset.effort;
-  if (!defaultEffort) return;
-
-  // Optimistic UI update
-  const buttons = el.effortGroup.querySelectorAll('.seg-btn');
-  for (const b of buttons) {
-    const active = b === btn;
-    b.classList.toggle('active', active);
-    b.setAttribute('aria-checked', String(active));
-  }
-  if (currentState && currentState.models) {
-    currentState.models.effort = defaultEffort;
-  }
-  persistPreferences({ defaultEffort });
+  const profile = btn.dataset && btn.dataset.profile;
+  if (!profile) return;
+  selectRoutingProfile(profile);
 });
-
-el.btnQuotaPolicy.addEventListener('click', () => {
-  setQuotaPolicyDrawerOpen(!quotaPolicyDrawerOpen);
-});
-
-function readQuotaPolicyFromInputs() {
-  const prev = normalizeQuotaPolicy(currentState && currentState.quota && currentState.quota.policy);
-  const codexLowQuotaPct = clampInt(el.inputCodexLow.value, 1, 80, prev.codexLowQuotaPct);
-  const codexCriticalQuotaPct = clampInt(el.inputCodexCrit.value, 1, 50, prev.codexCriticalQuotaPct);
-  const agyLowQuotaPct = clampInt(el.inputAgyLow.value, 1, 80, prev.agyLowQuotaPct);
-
-  el.inputCodexLow.value = String(codexLowQuotaPct);
-  el.inputCodexCrit.value = String(codexCriticalQuotaPct);
-  el.inputAgyLow.value = String(agyLowQuotaPct);
-
-  return {
-    codexLowQuotaPct,
-    codexCriticalQuotaPct,
-    codexFallbackModel: el.selectCodexFallbackModel.value || null,
-    codexFallbackEffort: el.selectCodexFallbackEffort.value || prev.codexFallbackEffort,
-    agyLowQuotaPct,
-    agyFallbackSubagentModel: el.selectAgyFallback.value || prev.agyFallbackSubagentModel,
-  };
-}
-
-function handleQuotaPolicyChange(event) {
-  const quotaPolicy = readQuotaPolicyFromInputs();
-  if (event && event.target === el.selectCodexFallbackModel && currentState) {
-    const models = currentState.models || {};
-    const targetModelId =
-      quotaPolicy.codexFallbackModel || models.pinned || models.defaultModel || models.selected || '';
-    quotaPolicy.codexFallbackEffort = resolveFallbackEffortForModel(
-      models,
-      targetModelId,
-      quotaPolicy.codexFallbackEffort,
-    );
-  }
-  if (currentState) {
-    currentState.quota = currentState.quota || {};
-    currentState.quota.policy = quotaPolicy;
-    renderQuota(currentState);
-  }
-  persistPreferences({ quotaPolicy });
-}
-
-for (const ctrl of [
-  el.inputCodexLow,
-  el.inputCodexCrit,
-  el.selectCodexFallbackModel,
-  el.selectCodexFallbackEffort,
-  el.inputAgyLow,
-  el.selectAgyFallback,
-]) {
-  ctrl.addEventListener('change', handleQuotaPolicyChange);
-}
 
 el.toastCopy.addEventListener('click', () => {
   if (toastCopyValue) {

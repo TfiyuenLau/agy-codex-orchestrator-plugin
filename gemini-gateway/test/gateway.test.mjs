@@ -11,7 +11,10 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { createApp } from '../server.mjs';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createStateStore } from '../../packages/core/state-store.mjs';
+import { buildCodexCatalogSummary } from '../../packages/core/model-routing.mjs';
+import { createApp, makeMcpServer } from '../server.mjs';
 import { createStore, readProjectFiles, validateVerifyCommand } from '../store.mjs';
 import { createTasks, selectAutoWorker } from '../tasks.mjs';
 import { createWorkers, runCodexReview, WorkerError } from '../workers.mjs';
@@ -53,6 +56,65 @@ function fixture(t) {
 }
 
 const input = { projectId: 'test', requestId: 'request-1', targetFiles: ['source.txt'], objective: 'Review the registered file' };
+
+const models = buildCodexCatalogSummary([
+  { id: 'gpt-6.9-sol', supportedEfforts: [{ id: 'medium' }] },
+  { id: 'gpt-6.10-sol', supportedEfforts: [{ id: 'medium' }, { id: 'high' }] },
+  { id: 'gpt-6.11-astra', supportedEfforts: [{ id: 'xhigh' }] },
+], 'gpt-6.11-astra');
+
+test('exposes routing and validates task routing fields through offline MCP', async (t) => {
+  const { folder, store, workers } = fixture(t);
+  const routingStore = createStateStore(path.join(folder, 'plugin'));
+  routingStore.updateConfig({ routingProfile: 'quality' });
+  const circuit = { status: 'cooldown', cooldownUntil: Date.now() + 600_000 };
+  workers.codexQuota = async () => ({ quota: { fiveHourRemainingPct: 36, weeklyRemainingPct: 72 }, circuit, models });
+  let routed;
+  workers.codex = async ({ model, effort, routingReason }) => {
+    routed = { model, effort, routingReason };
+    return 'Review complete.';
+  };
+  const tasks = createTasks({ store, workers, account: 'default', routingStore });
+  const mcp = makeMcpServer(tasks);
+  const client = new Client({ name: 'routing-test', version: '1' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await client.close(); await mcp.close(); });
+  await mcp.connect(serverTransport);
+  await client.connect(clientTransport);
+  const call = (name, args = {}) => client.callTool({ name, arguments: args });
+  const quota = (await call('quota_status')).structuredContent;
+  assert.equal(quota.routingProfile, 'quality');
+  assert.deepEqual(quota.agy.recommendedModels, ['gemini-4-hydrogen-high', 'gemini-4-neon-high']);
+  assert.deepEqual(quota.agy.avoidedFamilies, ['carbon']);
+  assert.deepEqual(quota.codex, {
+    fiveHourRemainingPct: 36, weeklyRemainingPct: 72, cooldownUntil: circuit.cooldownUntil,
+    models: { latestSol: models.latestSol, latestAstra: models.latestAstra, defaultModel: models.latestSol, available: models.available },
+  });
+  routingStore.updateConfig({ routingProfile: 'saver' });
+  assert.equal((await call('quota_status')).structuredContent.routingProfile, 'saver');
+
+  const fallback = { latestSol: null, latestAstra: null, defaultModel: null, available: [] };
+  workers.codexQuota = async () => null;
+  assert.deepEqual((await call('quota_status')).structuredContent.codex.models, fallback);
+
+  const args = { ...input, worker: 'codex', model: '  gpt-6.11-astra ', effort: 'xhigh', routingReason: ' Iterative investigation ' };
+  for (const patch of [{ model: 'x'.repeat(81) }, { effort: 'low' }, { routingReason: 'x'.repeat(121) }]) {
+    assert.equal((await call('submit_task', { ...args, ...patch })).isError, true);
+  }
+  const queued = (await call('submit_task', args)).structuredContent;
+  await tasks.drained();
+  const settled = (await call('gateway_task_status', { projectId: input.projectId, taskId: queued.taskId })).structuredContent;
+  const routing = { model: 'gpt-6.11-astra', effort: 'xhigh', routingReason: 'Iterative investigation' };
+  assert.deepEqual(routed, routing);
+  for (const [key, value] of Object.entries(routing)) {
+    assert.equal(queued[key], value);
+    assert.equal(settled[key], value);
+  }
+  assert.equal((await call('submit_task', args)).structuredContent.taskId, queued.taskId);
+  for (const patch of [{ model: models.latestSol }, { effort: 'high' }, { routingReason: 'Different reason' }]) {
+    assert.equal((await call('submit_task', { ...args, ...patch })).isError, true);
+  }
+});
 
 test('defaults to Codex, deduplicates submissions, scopes lookup, and restores sanitized results', async (t) => {
   const { store, workers, calls } = fixture(t);
@@ -430,6 +492,9 @@ test('write tasks verify offline, resume across workers, and support local revie
       assert.equal(args.isolated, false);
       assert.equal(args.sandbox, 'workspace-write');
       assert.equal(args.verifyCommand, undefined);
+      assert.equal(args.model, models.latestSol);
+      assert.equal(args.effort, 'high');
+      assert.equal(args.routingReason, 'Scoped worktree edit');
       assert.deepEqual(args.targetFiles, ['large.txt', 'new file.txt']);
       codexPath = args.cwd;
       assert.notEqual(codexPath, repo);
@@ -439,9 +504,10 @@ test('write tasks verify offline, resume across workers, and support local revie
     },
     agyWorker: {
       async readQuota() { return { gemini: { fiveHourRemainingPct: 80, weeklyRemainingPct: 78 } }; },
-      async write({ objective, cwd, targetFiles }) {
+      async write({ objective, cwd, targetFiles, model }) {
         agyPaths.push(cwd);
         if (objective === 'Resume edits') {
+          assert.equal(model, 'gemini-4-neon-high');
           assert.equal(cwd, codexPath);
           const pending = JSON.parse(cli(dataDir, 'worktrees'));
           assert.equal(pending.length, 0, 'an active continuation must hold the worktree out of local review');
@@ -459,9 +525,10 @@ test('write tasks verify offline, resume across workers, and support local revie
     },
   });
   t.after(() => workers.close());
-  workers.codexQuota = async () => ({ quota: { fiveHourRemainingPct: 93, weeklyRemainingPct: 92 } });
+  workers.codexQuota = async () => ({ quota: { fiveHourRemainingPct: 93, weeklyRemainingPct: 92 }, models });
   const tasks = createTasks({ store, workers, account: 'default' });
-  const write = { ...input, mode: 'write', targetFiles: ['large.txt', 'new file.txt'], verifyCommand: 'node --test verify.test.mjs' };
+  const write = { ...input, mode: 'write', targetFiles: ['large.txt', 'new file.txt'],
+    verifyCommand: 'node --test verify.test.mjs', effort: 'high', routingReason: 'Scoped worktree edit' };
   for (const verifyCommand of ['', 'node --testing', 'node --test verify.test.mjs && npm test', 'node --test\n',
     'node --test --import=data:code', 'node --test ../outside.mjs', 'npm run test-malicious']) {
     assert.throws(() => tasks.submit({ ...write, verifyCommand }), /verification|allowlist/i);
@@ -496,7 +563,7 @@ test('write tasks verify offline, resume across workers, and support local revie
   assert.throws(() => tasks.submit({ ...write, resumeTaskId: first.taskId, projectId: 'other' }), /Unknown project/);
   assert.throws(() => tasks.submit({ ...write, resumeTaskId: 'T-0000000000000000', requestId: 'unknown-parent' }), /pending-review/);
   const resumed = tasks.submit({ ...write, requestId: 'resume', objective: 'Resume edits', worker: 'agy',
-    resumeTaskId: first.taskId, targetFiles: ['new file.txt'], verifyCommand: 'npm test' });
+    resumeTaskId: first.taskId, targetFiles: ['new file.txt'], verifyCommand: 'npm test', model: 'gemini-4-neon-high' });
   await tasks.drained();
   const resumedStatus = tasks.status('test', resumed.taskId);
   assert.equal(resumedStatus.status, 'completed', JSON.stringify(resumedStatus));
@@ -619,6 +686,41 @@ test('waitSec clamps both bounds and wakes concurrent status calls at completion
   assert.equal((await tasks.waitStatus('test', taskId, 0.01)).status, 'running');
   finish('done');
   assert.deepEqual((await Promise.all(waits)).map((task) => task.status), ['completed', 'completed']);
+});
+
+test('forwards selected models to Codex snapshots and AGY reviews', async (t) => {
+  const { dataDir } = fixture(t);
+  const files = [{ name: 'source.txt', text: 'Known fixture' }];
+  const signal = new AbortController().signal;
+  const calls = [];
+  const hooks = {
+    signal, setWorkerJobId() {}, async codexQuota() { return { models }; },
+    async codexCall(name, args) {
+      assert.equal(name, 'codex_review');
+      assert.equal(fs.readFileSync(path.join(args.cwd, 'source.txt'), 'utf8'), files[0].text);
+      calls.push(args);
+      return { status: 'succeeded', summary: 'Reviewed.' };
+    },
+  };
+  const task = { id: 'T-review', objective: 'Review' };
+  await runCodexReview(task, files, hooks);
+  assert.equal(calls[0].model, models.latestSol);
+  assert.equal(calls[0].effort, 'medium');
+  const routing = { model: models.latestAstra, effort: 'xhigh', routingReason: 'Stubborn cross-module bug' };
+  await runCodexReview({ ...task, ...routing }, files, hooks);
+  for (const [key, value] of Object.entries(routing)) assert.equal(calls[1][key], value);
+  assert.equal(fs.existsSync(calls[0].cwd), false);
+
+  const agyWorker = {
+    async review({ model, files: snapshot }) {
+      assert.equal(model, 'gemini-4-neon-high');
+      assert.deepEqual(snapshot, files);
+      return 'Reviewed.';
+    },
+  };
+  const workers = createWorkers({ dataDir, agyWorker });
+  t.after(() => workers.close());
+  assert.equal(await workers.agy({ ...task, model: 'gemini-4-neon-high' }, files), 'Reviewed.');
 });
 
 test('slow dispatch cancels by task ID and retains the snapshot until the worker actually stops', async (t) => {

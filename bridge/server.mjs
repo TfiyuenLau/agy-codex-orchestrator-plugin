@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { parseAgyUsageOutput, resolveAgyCommand } from './agy-usage.mjs';
+import { parseAgyUsageWindows, resolveAgyCommand } from './agy-usage.mjs';
 import { getActiveSuperagentInfo, syncAgySubagentsState } from './agy-subagents.mjs';
 import { createDriverManager, isRateLimitSignal } from './driver/interface.mjs';
 import {
@@ -18,7 +18,11 @@ import {
 } from './guard-policy.mjs';
 import { sortActiveJobs } from './hooks/common.mjs';
 import { isWindows, normalizePathForCompare, spawnSafe, toFileUri } from './platform.mjs';
-import { createStateStore, DEFAULT_QUOTA_POLICY, normalizeQuotaPolicy } from './state-store.mjs';
+import {
+  AGY_RECOMMENDED_MODELS, EFFORT_ORDER, MIN_SUBAGENT_EFFORT, ROUTING_PROFILES,
+  buildCodexCatalogSummary, enforceMinimumEffort, findLatestCodexFamily, resolveDefaultCodexModel,
+} from '../packages/core/model-routing.mjs';
+import { createStateStore } from './state-store.mjs';
 import { buildExecutionReceipt, buildReadableRunReport, createLogOffloader, formatHeartbeat } from './summarizer.mjs';
 import { createWorktreeManager } from './worktree-manager.mjs';
 
@@ -114,25 +118,6 @@ function normalizeContractInput(args = {}) {
   };
 }
 
-function resolveEffort({
-  requested, configured, mode, supportedEfforts = [], quotaPressure, defaultReasoningEffort, policy,
-}) {
-  const pinned = configured?.trim().toLowerCase();
-  const override = requested?.trim().toLowerCase();
-  const supported = (id) => !supportedEfforts.length || supportedEfforts.some((effort) => effort.id === id);
-  const fallback = defaultReasoningEffort || 'medium';
-  if (pinned && pinned !== 'auto') return supported(pinned) ? pinned : fallback;
-  if (override && override !== 'auto') return supported(override) ? override : fallback;
-
-  const constrained = quotaPressure === 'low' || quotaPressure === 'critical';
-  const configuredFallback = policy?.codexFallbackEffort?.trim().toLowerCase() || 'high';
-  const automaticDefault = mode === 'review' ? 'high' : (constrained ? configuredFallback : 'medium');
-  const automatic = constrained ? configuredFallback : automaticDefault;
-  return [automatic, ...(constrained ? ['high', 'medium'] : []), automaticDefault, fallback].find(supported) ?? supportedEfforts[0]?.id;
-}
-
-export { parseAgyUsageOutput } from './agy-usage.mjs';
-
 function runAgyUsageCommand(env = process.env, timeoutMs = 12000) {
   return new Promise((resolve) => {
     let settled = false;
@@ -200,46 +185,26 @@ function quotaSnapshot(rateLimits) {
   };
 }
 
-function computeQuotaAdvisory({ quota, circuit, supportedEfforts = [], policy = DEFAULT_QUOTA_POLICY, agyQuota = null }) {
-  const fiveHourRemainingPct = quota.fiveHour.remainingPercent;
-  const weeklyRemainingPct = quota.weekly.remainingPercent;
-  const minRemaining = Math.min(fiveHourRemainingPct ?? Infinity, weeklyRemainingPct ?? Infinity);
-  const cooldown = circuit.status === 'cooldown';
-  const { codexLowQuotaPct, codexCriticalQuotaPct, codexFallbackModel, codexFallbackEffort } = policy;
-  const pressure = cooldown || minRemaining <= codexCriticalQuotaPct
-    ? 'critical'
-    : minRemaining <= codexLowQuotaPct ? 'low' : 'normal';
-  const targetFallbackEffort = codexFallbackEffort || 'high';
-  const candidates = pressure === 'normal' ? [] : [targetFallbackEffort, 'high', 'medium', 'low'];
-  const recommendedMaxEffort = candidates.find((id) =>
-    !supportedEfforts.length || supportedEfforts.some((effort) => effort.id === id),
-  ) ?? null;
-  let advisory = quota.source === 'official'
-    ? `Quota remaining is above ${codexLowQuotaPct}% in the reported windows.`
-    : 'Official quota is unavailable.';
-  if (cooldown) {
-    advisory = 'Rate-limit cooldown is active. Wait for it to clear before starting a new run.';
-  } else if (pressure !== 'normal') {
-    advisory = `Quota remaining is ${minRemaining.toFixed(1)}% in the tightest window.`;
-    if (pressure === 'low' && codexFallbackModel) advisory += ` Configured fallback model is ${codexFallbackModel}.`;
-    if (recommendedMaxEffort) advisory += ` Configured low-quota effort is ${recommendedMaxEffort}.`;
-  }
+function manageQuota(quota, agyQuota) {
   return {
     source: quota.source,
-    fiveHourRemainingPct,
-    weeklyRemainingPct,
+    fiveHourRemainingPct: quota.fiveHour.remainingPercent,
+    weeklyRemainingPct: quota.weekly.remainingPercent,
     fiveHourResetsInSec: quota.fiveHour.resetsInSec,
     weeklyResetsInSec: quota.weekly.resetsInSec,
-    pressure,
-    recommendedMaxEffort,
-    advisory,
-    policy,
     ...(agyQuota ? { agy: agyQuota } : {}),
   };
 }
 
-function receiptQuota({ pressure, advisory }) {
-  return pressure === 'normal' ? {} : { quotaPressure: pressure, quotaAdvisory: advisory };
+function routingSummary(config) {
+  return { profile: config.routingProfile, profiles: ROUTING_PROFILES };
+}
+
+function cooldownReceipt(circuit) {
+  return circuit.status === 'cooldown' ? {
+    quotaPressure: 'critical',
+    quotaAdvisory: 'Rate-limit cooldown is active. Wait for it to clear before starting a new run.',
+  } : {};
 }
 
 function runArtifacts({ logPath = null, diffPath = null, reportPath = null, logUri, diffUri, reportUri }) {
@@ -253,15 +218,15 @@ function runArtifacts({ logPath = null, diffPath = null, reportPath = null, logU
   };
 }
 
-function modelTelemetry(run, family = run.family || 'codex') {
+function modelTelemetry(run) {
+  const family = run.family || 'codex';
   return {
     family,
     model: run.model || null,
-    requestedModel: run.requestedModel || null,
+    ...(family === 'agy' ? { requestedModel: run.requestedModel || null } : {}),
     resolvedModel: run.resolvedModel || null,
     effort: run.effort || null,
-    fallbackApplied: Boolean(run.fallbackApplied),
-    fallbackReason: run.fallbackReason || null,
+    routingReason: typeof run.routingReason === 'string' ? run.routingReason || null : null,
   };
 }
 
@@ -581,7 +546,6 @@ export function createCodexBridgeServer({
   const TASK_MAX_ROUNDS = parseIntEnv(env, 'CODEX_TASK_MAX_ROUNDS', 2, { min: 1, max: 10 });
   const LOCAL_CONCURRENCY = parseIntEnv(env, 'CODEX_LOCAL_CONCURRENCY', 2, { min: 1, max: 16 });
   const COOLDOWN_SEC = parseIntEnv(env, 'CODEX_COOLDOWN_SEC', 1200, { min: 5, max: 86400 });
-  const DEFAULT_EFFORT = String(env.CODEX_DEFAULT_EFFORT || 'auto').toLowerCase();
   const DEFAULT_SANDBOX = String(env.CODEX_DEFAULT_SANDBOX || 'workspace-write');
   const THREAD_IDLE_MS = 30 * 60 * 1000;
 
@@ -699,7 +663,6 @@ export function createCodexBridgeServer({
       collected: job.collected,
       threadId: job.threadId,
       ...modelTelemetry(job),
-      requestedEffort: job.requestedEffort,
       isolated: job.isolated,
       worktreePath: job.worktreePath,
       worktreeStatus: job.worktreeStatus,
@@ -818,22 +781,22 @@ export function createCodexBridgeServer({
     return agyUsageInFlight;
   }
 
-  async function refreshAgyQuota(policy = normalizeQuotaPolicy(stateStore.getConfig().quotaPolicy), { force = false } = {}) {
+  async function refreshAgyQuota() {
     if (env?.CODEX_DISABLE_AGY_USAGE === '1' || env?.CODEX_TEST_OFFLINE === '1') {
       return null;
     }
     const now = Date.now();
-    if (!force && cachedAgyUsage.fetchedAt && now - cachedAgyUsage.fetchedAt < 60000) {
-      return parseAgyUsageOutput(cachedAgyUsage.text, policy, now);
+    if (cachedAgyUsage.fetchedAt && now - cachedAgyUsage.fetchedAt < 60000) {
+      return parseAgyUsageWindows(cachedAgyUsage.text, now);
     }
     // Stale-while-revalidate when we already have a prior snapshot so UI polling stays instant
-    if (!force && cachedAgyUsage.text) {
+    if (cachedAgyUsage.text) {
       fetchAgyUsageOnce();
-      return parseAgyUsageOutput(cachedAgyUsage.text, policy, now);
+      return parseAgyUsageWindows(cachedAgyUsage.text, now);
     }
     try {
       const text = await fetchAgyUsageOnce();
-      return parseAgyUsageOutput(text, policy, Date.now());
+      return parseAgyUsageWindows(text);
     } catch {
       return null;
     }
@@ -847,20 +810,6 @@ export function createCodexBridgeServer({
       // Keep the last official snapshot when the driver cannot refresh quota.
     }
     return quotaSnapshot(lastOfficialRateLimits);
-  }
-
-  function getQuotaAdvisory(
-    supportedEfforts,
-    policy = normalizeQuotaPolicy(stateStore.getConfig().quotaPolicy),
-    agyQuota = null,
-  ) {
-    return computeQuotaAdvisory({
-      quota: quotaSnapshot(lastOfficialRateLimits),
-      circuit: stateStore.getCircuitState(),
-      supportedEfforts,
-      policy,
-      agyQuota,
-    });
   }
 
   async function startJobExecution(args, options = {}) {
@@ -880,10 +829,10 @@ export function createCodexBridgeServer({
     let modelsInfo = cachedModels;
     if (!checkCircuitBreaker().blocked) {
       const refreshed = await Promise.race([
-        Promise.all([refreshAvailableModels(), refreshQuota()]), pending.whenCanceled,
+        refreshAvailableModels(), pending.whenCanceled,
       ]);
       if (!refreshed) return { rejected: true, payload: { status: 'canceled' } };
-      [modelsInfo] = refreshed;
+      modelsInfo = refreshed;
     }
     const cb = checkCircuitBreaker();
     if (cb.blocked) {
@@ -893,7 +842,7 @@ export function createCodexBridgeServer({
         summary: `Codex is in 429 cooldown for ${cb.remainingSec}s (${cb.lastError}). Take over via Gemini subagent or Master.`,
         blockers: [{ category: 'RATE_LIMITED', reason: cb.lastError }],
         escalation: 'ESCALATE_TO_MASTER',
-        ...receiptQuota(getQuotaAdvisory()),
+        ...cooldownReceipt(stateStore.getCircuitState()),
         maxChars: RECEIPT_MAX_CHARS,
       });
       return { rejected: true, payload: receipt };
@@ -920,42 +869,23 @@ export function createCodexBridgeServer({
     const scopeKey = String(args.scopeKey || (mode === 'review' ? 'code-review' : 'default')).trim();
     const conversationId = String(args.conversationId || 'default').trim();
     const contract = normalizeContractInput(args);
-    const config = stateStore.getConfig();
-    const policy = normalizeQuotaPolicy(config.quotaPolicy);
-    const initialAdvisory = getQuotaAdvisory(undefined, policy);
-    const requestedModel = args.model || config.selectedModel || modelsInfo.defaultModel || null;
-    const requestedEffort = args.effort || config.defaultEffort || 'auto';
-    let effectiveModel = requestedModel;
-    const fallbackModel = policy.codexFallbackModel;
-    if (
-      !args.model && initialAdvisory.pressure === 'low' && fallbackModel &&
-      (modelsInfo.available.length === 0 || modelsInfo.available.some((model) => model.id === fallbackModel))
-    ) {
-      effectiveModel = fallbackModel;
+    const effectiveModel = args.model || resolveDefaultCodexModel(modelsInfo.available, modelsInfo.defaultModel);
+    // A CLI default can still point to Astra when the live catalog contains no Sol.
+    if (!args.model && findLatestCodexFamily([{ id: effectiveModel }], 'astra')) {
+      return {
+        rejected: true,
+        payload: {
+          status: 'blocked',
+          summary: 'Select a Codex model explicitly. The catalog has no Sol and the CLI default is Astra.',
+        },
+      };
     }
-    const modelInfo = modelsInfo.available.find((model) => model.id === effectiveModel);
-    const supportedEfforts = modelInfo?.supportedEfforts;
-    const effortOptions = {
-      requested: args.effort,
-      configured: config.defaultEffort,
-      mode,
-      supportedEfforts,
-      defaultReasoningEffort: modelInfo?.defaultReasoningEffort,
-      policy,
-    };
-    const effectiveEffort = resolveEffort({ ...effortOptions, quotaPressure: initialAdvisory.pressure });
-    const fallbackChanges = [];
-    if (initialAdvisory.pressure === 'low') {
-      if (requestedModel !== effectiveModel) {
-        fallbackChanges.push(`model ${requestedModel || 'CLI default'} → ${effectiveModel}`);
-      }
-      const normalEffort = resolveEffort(effortOptions);
-      if (normalEffort !== effectiveEffort) {
-        fallbackChanges.push(`effort ${normalEffort || 'CLI default'} → ${effectiveEffort}`);
-      }
-    }
-    const fallbackApplied = fallbackChanges.length > 0;
-    const fallbackReason = fallbackApplied ? `Low Codex quota: ${fallbackChanges.join(', ')}` : null;
+    const supportedEfforts = modelsInfo.available.find((model) => model.id === effectiveModel)?.supportedEfforts;
+    const effort = enforceMinimumEffort(args.effort, supportedEfforts);
+    const effectiveEffort = EFFORT_ORDER.indexOf(effort) >= EFFORT_ORDER.indexOf(MIN_SUBAGENT_EFFORT)
+      ? effort : MIN_SUBAGENT_EFFORT;
+    const routingReason = typeof args.routingReason === 'string'
+      ? args.routingReason.replace(/\s+/g, ' ').trim().slice(0, 120) || null : null;
     const sandbox = mode === 'review' ? 'read-only' : String(args.sandbox || DEFAULT_SANDBOX);
     const isolated = mode === 'review' ? false : Boolean(args.isolated);
 
@@ -1019,12 +949,9 @@ export function createCodexBridgeServer({
       extraPath,
       family: 'codex',
       model: effectiveModel,
-      requestedModel,
       resolvedModel: effectiveModel,
-      requestedEffort,
       effort: effectiveEffort,
-      fallbackApplied,
-      fallbackReason,
+      routingReason,
       objective: String(contract.objective || '').trim().slice(0, 240),
       targetFiles: Array.isArray(contract.targetFiles) ? contract.targetFiles.slice(0, 12) : [],
       threadId,
@@ -1365,14 +1292,8 @@ export function createCodexBridgeServer({
           logPath: job.logPath,
           diffPath: fs.existsSync(job.diffPath) ? job.diffPath : null,
         });
-        // Extend the shared report with allocation telemetry from this server.
-        const escape = (value) => String(value).replace(/\s+/g, ' ').replace(/[\\`*_\[\]<>|]/g, '\\$&');
-        const allocation = [
-          `- **Family**: ${job.family}`,
-          `- **Requested Model**: ${escape(job.requestedModel || 'CLI default')}`,
-          `- **Resolved Model**: ${escape(job.resolvedModel || 'CLI default')}`,
-          ...(job.fallbackApplied ? [`- **Quota Fallback**: ${escape(job.fallbackReason)}`] : []),
-        ].join('\n');
+        const reason = job.routingReason?.replace(/[\\`*_\[\]<>|]/g, '\\$&');
+        const allocation = ['- **Family**: codex', ...(reason ? ['- **Routing Reason**: ' + reason] : [])].join('\n');
         offloader.writeReport(report.replace('\n\n', () => `\n\n${allocation}\n\n`));
       } catch (err) {
         job.reportPath = null;
@@ -1429,7 +1350,6 @@ export function createCodexBridgeServer({
         status: finalStatus,
         driverUsed,
         ...modelTelemetry(job),
-        requestedEffort: job.requestedEffort,
         inputTokens: totalUsage.inputTokens,
         cachedInputTokens: totalUsage.cachedInputTokens,
         outputTokens: totalUsage.outputTokens,
@@ -1452,7 +1372,7 @@ export function createCodexBridgeServer({
         blockers,
         escalation,
         ...runArtifacts(job),
-        ...receiptQuota(getQuotaAdvisory(supportedEfforts, policy)),
+        ...cooldownReceipt(stateStore.getCircuitState()),
         worktreePath: job.worktreePath,
         mode,
         maxChars: RECEIPT_MAX_CHARS,
@@ -1544,6 +1464,12 @@ export function createCodexBridgeServer({
 
   const effortSchema = z.string().trim().min(1).max(32).regex(/^[a-z0-9_-]+$/i).optional();
 
+  const routingInputSchema = {
+    effort: effortSchema.describe('Requested reasoning effort. The minimum is medium.'),
+    model: z.string().optional().describe('Requested Codex model. Defaults to the latest discovered Sol.'),
+    routingReason: z.string().max(120).optional(),
+  };
+
   const dispatchInputSchema = {
     scopeKey: z.string().min(1).describe('Semantic thread scope key (e.g. "backend-sync") for cache reuse.'),
     cwd: z.string().optional().describe('Target workspace directory inside workspacePaths.'),
@@ -1555,8 +1481,7 @@ export function createCodexBridgeServer({
     nonGoals: z.array(z.string()).optional().describe('Forbidden scope / non-goals.'),
     verifyCommand: z.string().optional().describe('Offline verification command.'),
     replanIf: z.array(z.string()).optional().describe('Conditions requiring escalation back to Master.'),
-    effort: effortSchema.describe('Requested reasoning effort when preferences are set to Auto.'),
-    model: z.string().optional().describe('Explicit model override.'),
+    ...routingInputSchema,
     isolated: z.boolean().optional().describe('Run inside an isolated git worktree.'),
     round: z.number().int().min(1).optional().describe('Task round number (2-round stop-loss).'),
   };
@@ -1610,6 +1535,7 @@ export function createCodexBridgeServer({
         threadId: job.threadId,
         isolated: job.isolated,
         worktreePath: job.worktreePath,
+        routingReason: job.routingReason,
         ...runArtifacts(job),
       });
     },
@@ -1639,7 +1565,7 @@ export function createCodexBridgeServer({
             status: persisted.status,
             worktreePath: persisted.worktreePath || null,
             ...runArtifacts(persisted),
-            ...receiptQuota(getQuotaAdvisory()),
+            ...cooldownReceipt(stateStore.getCircuitState()),
             message: 'Job was created in a previous server process.',
           });
         }
@@ -1674,8 +1600,7 @@ export function createCodexBridgeServer({
         targetFiles: z.array(z.string()).optional().describe('Files to inspect in read-only mode.'),
         criteria: z.union([z.string(), z.array(z.string())]).optional().describe('Review criteria.'),
         interfaceContract: z.string().optional().describe('Expected contract to verify against.'),
-        effort: effortSchema.describe('Requested reasoning effort when preferences are set to Auto.'),
-        model: z.string().optional().describe('Explicit model override.'),
+        ...routingInputSchema,
         waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (capped at 45).'),
       },
     },
@@ -1707,14 +1632,11 @@ export function createCodexBridgeServer({
     const { action, jobId, scopeKey, cwd, worktreePath } = args;
     if (action === 'status') {
       const config = stateStore.getConfig();
-      const policy = normalizeQuotaPolicy(config.quotaPolicy);
       const [modelsInfo, quota, agyQuota] = await Promise.all([
         refreshAvailableModels(),
         refreshQuota(),
-        refreshAgyQuota(policy),
+        refreshAgyQuota(),
       ]);
-      const selected = config.selectedModel || modelsInfo.defaultModel;
-      const supportedEfforts = modelsInfo.available.find((model) => model.id === selected)?.supportedEfforts;
       const circuit = stateStore.getCircuitState();
       const agy = syncAgySubagentsState(dataDir, { stateStore });
       const activeJobs = getUnifiedActiveJobs(agy, { includePending: true }).map((j) => ({
@@ -1731,7 +1653,10 @@ export function createCodexBridgeServer({
         ok: true,
         driver: driverManager.getActiveDriverName(),
         circuit,
-        quota: computeQuotaAdvisory({ quota, circuit, supportedEfforts, policy, agyQuota }),
+        routing: routingSummary(config),
+        models: buildCodexCatalogSummary(modelsInfo.available, modelsInfo.defaultModel),
+        agyModels: AGY_RECOMMENDED_MODELS,
+        quota: manageQuota(quota, agyQuota),
         runningCount: getRunningJobsCount(),
         maxConcurrency: LOCAL_CONCURRENCY,
         superagent: getActiveSuperagentInfo(dataDir),
@@ -1853,66 +1778,20 @@ export function createCodexBridgeServer({
 
     if (action === 'get_config') {
       const config = stateStore.getConfig();
-      const policy = normalizeQuotaPolicy(config.quotaPolicy);
-      const [modelsInfo, , agyQuota] = await Promise.all([
-        refreshAvailableModels({ force: false }),
-        refreshQuota(),
-        refreshAgyQuota(policy),
+      const [modelsInfo, quota, agyQuota] = await Promise.all([
+        refreshAvailableModels(), refreshQuota(), refreshAgyQuota(),
       ]);
-      const pinnedModel = config.selectedModel || null;
-      const defaultModel = modelsInfo.defaultModel || null;
-      const effectiveModel = pinnedModel || defaultModel || '';
-      const supportedEfforts =
-        modelsInfo.available.find((model) => model.id === effectiveModel)?.supportedEfforts ?? [];
       return {
-        ok: true,
-        dataDir: stateStore.dataDir,
-        config: {
-          selectedModel: pinnedModel,
-          defaultEffort: config.defaultEffort || DEFAULT_EFFORT,
-          quotaPolicy: policy,
-          updatedAt: config.updatedAt || null,
-        },
-        models: {
-          available: modelsInfo.available || [],
-          selected: effectiveModel,
-          pinned: pinnedModel,
-          defaultModel,
-          supportedEfforts,
-        },
-        quota: getQuotaAdvisory(supportedEfforts, policy, agyQuota),
+        ok: true, dataDir, config, routing: routingSummary(config),
+        models: buildCodexCatalogSummary(modelsInfo.available, modelsInfo.defaultModel),
+        agyModels: AGY_RECOMMENDED_MODELS,
+        quota: manageQuota(quota, agyQuota),
       };
     }
 
     if (action === 'set_config') {
-      const patch = {};
-      if (args.selectedModel !== undefined) {
-        const rawModel = typeof args.selectedModel === 'string' ? args.selectedModel.trim() : args.selectedModel;
-        patch.selectedModel =
-          !rawModel || /^(auto|default)$/i.test(String(rawModel)) ? null : String(rawModel);
-      }
-      const nextEffort = args.defaultEffort ?? args.effort;
-      if (nextEffort !== undefined) {
-        patch.defaultEffort = String(nextEffort).trim().toLowerCase();
-      }
-      if (args.quotaPolicy !== undefined && args.quotaPolicy && typeof args.quotaPolicy === 'object') {
-        const qp = { ...args.quotaPolicy };
-        if (typeof qp.codexFallbackModel === 'string' && /^(none|null|auto|default)$/i.test(qp.codexFallbackModel.trim())) {
-          qp.codexFallbackModel = null;
-        }
-        patch.quotaPolicy = qp;
-      }
-      const updated = stateStore.updateConfig(patch);
-      return {
-        ok: true,
-        dataDir: stateStore.dataDir,
-        config: {
-          selectedModel: updated.selectedModel ?? null,
-          defaultEffort: updated.defaultEffort || DEFAULT_EFFORT,
-          quotaPolicy: normalizeQuotaPolicy(updated.quotaPolicy),
-          updatedAt: updated.updatedAt || null,
-        },
-      };
+      const config = stateStore.updateConfig({ routingProfile: args.routingProfile });
+      return { ok: true, config, routing: routingSummary(config) };
     }
 
     return { ok: false, error: `Unsupported control action: ${action}` };
@@ -1924,7 +1803,7 @@ export function createCodexBridgeServer({
     {
       title: 'Manage Codex Workers & Worktrees',
       description:
-        'Inspect status, read/update global Codex & AGY quota configuration (get_config/set_config), cancel a running job, safely merge or discard an isolated worktree, reset a cached scopeKey thread, or clear 429 cooldown.',
+        'Inspect status, read/update the routing profile (get_config/set_config), cancel a running job, safely merge or discard an isolated worktree, reset a cached scopeKey thread, or clear 429 cooldown.',
       inputSchema: {
         action: z
           .enum([
@@ -1943,24 +1822,7 @@ export function createCodexBridgeServer({
         scopeKey: z.string().optional().describe('Target scopeKey or "*" (for reset_thread).'),
         cwd: z.string().optional().describe('Workspace path (optional override for worktree operations).'),
         worktreePath: z.string().optional().describe('Explicit worktree path.'),
-        selectedModel: z
-          .string()
-          .nullable()
-          .optional()
-          .describe('For set_config: Codex model ID, or null/"auto" to follow Codex default.'),
-        defaultEffort: effortSchema.describe('For set_config: default reasoning effort ("auto" or model effort tier).'),
-        effort: effortSchema.describe('Alias for defaultEffort in set_config.'),
-        quotaPolicy: z
-          .object({
-            codexLowQuotaPct: z.number().optional(),
-            codexCriticalQuotaPct: z.number().optional(),
-            codexFallbackModel: z.string().nullable().optional(),
-            codexFallbackEffort: effortSchema,
-            agyLowQuotaPct: z.number().optional(),
-            agyFallbackSubagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
-          })
-          .optional()
-          .describe('For set_config: partial low-quota routing policy update (unspecified fields preserved).'),
+        routingProfile: z.enum(ROUTING_PROFILES).optional().describe('For set_config: Superagent routing profile.'),
       },
     },
     async (args) => {
@@ -1996,8 +1858,7 @@ export function createCodexBridgeServer({
       const summary = {
         status: circuit.status || 'ready',
         driver: driverManager.getActiveDriverName(),
-        selectedModel: config.selectedModel || null,
-        effort: config.defaultEffort || DEFAULT_EFFORT,
+        routing: routingSummary(config),
         runningJobs: getRunningJobsCount(),
         pendingWorktrees: worktreeManager.listPendingWorktrees().length,
       };
@@ -2028,7 +1889,6 @@ export function createCodexBridgeServer({
     },
     async () => {
       const config = stateStore.getConfig();
-      const policy = normalizeQuotaPolicy(config.quotaPolicy);
       const [driverStatus, authStatus, modelsInfo, quota, agyQuota] = await Promise.all([
         driverManager.getStatus().catch((err) => ({
           active: driverManager.getActiveDriverName(),
@@ -2043,12 +1903,9 @@ export function createCodexBridgeServer({
         })),
         refreshAvailableModels({ force: false }),
         refreshQuota(),
-        refreshAgyQuota(policy),
+        refreshAgyQuota(),
       ]);
 
-      const pinnedModel = config.selectedModel || null;
-      const defaultModel = modelsInfo.defaultModel || null;
-      const selected = pinnedModel || defaultModel || '';
       const circuit = stateStore.getCircuitState();
       const agy = syncAgySubagentsState(dataDir, { stateStore });
       const activeJobs = getUnifiedActiveJobs(agy);
@@ -2140,19 +1997,13 @@ export function createCodexBridgeServer({
           cooldownUntil: cooldownUntilMs,
           lastError: circuit.lastError || driverStatus.lastError || null,
         },
-        models: {
-          available: modelsInfo.available || [],
-          selected,
-          pinned: pinnedModel,
-          defaultModel,
-          effort: config.defaultEffort || DEFAULT_EFFORT,
-          supportedEfforts: modelsInfo.available.find((model) => model.id === selected)?.supportedEfforts ?? [],
-        },
+        routing: routingSummary(config),
+        models: buildCodexCatalogSummary(modelsInfo.available, modelsInfo.defaultModel),
+        agyModels: AGY_RECOMMENDED_MODELS,
         quota: {
           source: quota.source,
           fiveHour: { ...quota.fiveHour, ...localQuota.fiveHour },
           weekly: { ...quota.weekly, ...localQuota.weekly },
-          policy,
           ...(agyQuota ? { agy: agyQuota } : {}),
         },
         cache,
@@ -2172,36 +2023,13 @@ export function createCodexBridgeServer({
     'app_set_preferences',
     {
       title: 'Set Codex Preferences',
-      description: 'App-only immediate persistence for the selected model, default effort, and quota policy.',
-      inputSchema: {
-        selectedModel: z.string().nullable().optional(),
-        defaultEffort: effortSchema,
-        effort: effortSchema,
-        quotaPolicy: z.object({
-          codexLowQuotaPct: z.number().optional(),
-          codexCriticalQuotaPct: z.number().optional(),
-          codexFallbackModel: z.string().nullable().optional(),
-          codexFallbackEffort: effortSchema,
-          agyLowQuotaPct: z.number().optional(),
-          agyFallbackSubagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
-        }).optional(),
-      },
+      description: 'Save the Superagent routing profile.',
+      inputSchema: { routingProfile: z.enum(ROUTING_PROFILES) },
       _meta: APP_ONLY_META,
     },
-    async (args) => {
-      const patch = {};
-      if (args.selectedModel !== undefined) {
-        patch.selectedModel = args.selectedModel || null;
-      }
-      const nextEffort = args.defaultEffort ?? args.effort;
-      if (nextEffort !== undefined) {
-        patch.defaultEffort = nextEffort;
-      }
-      if (args.quotaPolicy !== undefined) {
-        patch.quotaPolicy = args.quotaPolicy;
-      }
-      const updated = stateStore.updateConfig(patch);
-      return makeToolResult({ ok: true, config: updated });
+    async ({ routingProfile }) => {
+      const config = stateStore.updateConfig({ routingProfile });
+      return makeToolResult({ ok: true, config, routing: routingSummary(config) });
     },
   );
 

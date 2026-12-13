@@ -157,7 +157,7 @@ async function serve({ values, dataDir, account, store }) {
     // The same listener is usable with an MCP client on this machine.
     process.stderr.write('Serving on loopback. Set --public-url to the HTTPS origin advertised to Gemini.\n');
   }
-  const model = values['agy-model'] ?? 'gemini-4-hydrogen-medium';
+  const model = values['agy-model'] ?? 'gemini-4-hydrogen-high';
   if (!/^gemini-[a-z0-9.-]+$/.test(model)) throw new Error('Select an AGY Gemini model slug.');
   const lock = acquireLock(dataDir);
   const pairFile = path.join(dataDir, `pair-${lock.runId}.json`);

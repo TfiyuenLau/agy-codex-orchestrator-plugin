@@ -94,39 +94,53 @@
 
     <!-- Signed-in Main Console -->
     <main class="content" id="view-main" hidden>
-      <!-- Model & Effort -->
+      <!-- Autonomous Routing -->
       <section class="section" id="sec-controls">
-        <div class="field-group">
-          <label
+        <div class="section-header">
+          <span
             class="section-title"
-            for="select-model"
-            title="Default Codex CLI model used for delegated worker tasks"
-          >MODEL</label>
-          <div class="select-wrap">
-            <select
-              id="select-model"
-              class="select-control"
-              aria-label="Codex model"
-              title="Select the Codex model for new tasks"
-            ></select>
-            <svg class="select-chevron icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4.5 6.25 8 9.75l3.5-3.5" />
-            </svg>
+            id="routing-label"
+            title="Superagent autonomous model and effort routing preference"
+          >ROUTING</span>
+          <div class="section-header-right">
+            <span
+              class="pill-badge"
+              id="routing-mode-pill"
+              title="Superagent chooses subagent models dynamically"
+            >Autonomous</span>
           </div>
         </div>
-
-        <div class="field-group mt-8">
-          <div
-            class="section-title"
-            id="effort-label"
-            title="Reasoning depth for Codex workers. Auto uses the selected model's default effort."
-          >EFFORT</div>
-          <div class="segmented" role="radiogroup" aria-labelledby="effort-label" id="effort-group">
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="auto" title="Auto: Use the selected model's default reasoning effort">Auto</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="low" title="Low: Fast responses with minimal reasoning">Low</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="medium" title="Med: Balanced speed and reasoning depth">Med</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-effort="high" title="High: Deeper reasoning for complex tasks">High</button>
-          </div>
+        <div class="segmented" role="radiogroup" aria-labelledby="routing-label" id="routing-profile-group">
+          <button
+            type="button"
+            class="seg-btn"
+            role="radio"
+            aria-checked="false"
+            tabindex="-1"
+            data-profile="balanced"
+            title="Balanced: Prefer latest Sol and Hydrogen Flash; reserve Astra for extreme tasks"
+          >Balanced</button>
+          <button
+            type="button"
+            class="seg-btn"
+            role="radio"
+            aria-checked="false"
+            tabindex="-1"
+            data-profile="quality"
+            title="Quality: Favor deeper reasoning and escalate to Astra or Neon when quota allows"
+          >Quality</button>
+          <button
+            type="button"
+            class="seg-btn"
+            role="radio"
+            aria-checked="false"
+            tabindex="-1"
+            data-profile="saver"
+            title="Saver: Conserve Codex and AGY quota while preserving the medium+ effort floor"
+          >Saver</button>
+        </div>
+        <div class="model-catalog-strip" id="model-catalog-strip" aria-label="Discovered Codex models">
+          <span class="catalog-empty">Waiting for Codex models...</span>
         </div>
       </section>
 
@@ -144,127 +158,9 @@
               hidden
               title="Estimated from local bridge logs because official Codex quota telemetry is unavailable"
             >Local</span>
-            <button
-              type="button"
-              class="btn-ghost btn-xs policy-toggle-btn"
-              id="btn-quota-policy"
-              aria-expanded="false"
-              aria-controls="quota-policy-drawer"
-              title="Configure low-quota thresholds and fallback subagent models for Codex and AGY"
-            >
-              <span>Policy</span>
-              <svg class="icon-12 policy-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4.5 6.25 8 9.75l3.5-3.5" />
-              </svg>
-            </button>
           </div>
         </div>
         <div class="quota-list" id="quota-list"></div>
-        <div class="policy-drawer" id="quota-policy-drawer" hidden>
-          <div class="policy-row">
-            <span class="policy-row-label">Codex</span>
-            <div class="policy-fields">
-              <label class="policy-inline-field" for="input-codex-low">
-                <span class="policy-op">Low &lt;=</span>
-                <input
-                  type="number"
-                  id="input-codex-low"
-                  class="policy-num tabular"
-                  min="1"
-                  max="80"
-                  step="1"
-                  inputmode="numeric"
-                  aria-label="Codex low quota threshold percent"
-                  title="Codex low-quota threshold % (1-80)"
-                />
-                <span class="policy-unit">%</span>
-              </label>
-              <span class="policy-sep" aria-hidden="true">·</span>
-              <label class="policy-inline-field" for="input-codex-crit">
-                <span class="policy-op">Crit &lt;=</span>
-                <input
-                  type="number"
-                  id="input-codex-crit"
-                  class="policy-num tabular"
-                  min="1"
-                  max="50"
-                  step="1"
-                  inputmode="numeric"
-                  aria-label="Codex critical quota threshold percent"
-                  title="Codex critical-quota threshold % (1-50)"
-                />
-                <span class="policy-unit">%</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="policy-row policy-row-stack">
-            <span class="policy-row-label">Codex Fallback</span>
-            <div class="policy-select-pair">
-              <div class="select-wrap policy-select-main">
-                <select
-                  id="select-codex-fallback-model"
-                  class="select-control select-sm"
-                  aria-label="Codex fallback model"
-                  title="Fallback Codex model when Codex quota is low"
-                ></select>
-                <svg class="select-chevron icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M4.5 6.25 8 9.75l3.5-3.5" />
-                </svg>
-              </div>
-              <div class="select-wrap policy-select-effort">
-                <select
-                  id="select-codex-fallback-effort"
-                  class="select-control select-sm"
-                  aria-label="Codex fallback reasoning effort"
-                  title="Reasoning effort for Codex fallback model"
-                ></select>
-                <svg class="select-chevron icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M4.5 6.25 8 9.75l3.5-3.5" />
-                </svg>
-              </div>
-            </div>
-          </div>
-
-          <div class="policy-row policy-row-stack">
-            <span class="policy-row-label">AGY Subagent</span>
-            <div class="policy-agy-pair">
-              <label class="policy-inline-field" for="input-agy-low">
-                <span class="policy-op">Low &lt;=</span>
-                <input
-                  type="number"
-                  id="input-agy-low"
-                  class="policy-num tabular"
-                  min="1"
-                  max="80"
-                  step="1"
-                  inputmode="numeric"
-                  aria-label="AGY low quota threshold percent"
-                  title="AGY low-quota threshold % (1-80)"
-                />
-                <span class="policy-unit">%</span>
-              </label>
-              <div class="select-wrap policy-select-main">
-                <select
-                  id="select-agy-fallback"
-                  class="select-control select-sm"
-                  aria-label="AGY fallback subagent model"
-                  title="Fallback AGY subagent model tier when AGY quota is low"
-                >
-                  <option value="flash">Flash (Hydrogen / Fast)</option>
-                  <option value="flash_lite">Flash Lite (Lightest)</option>
-                  <option value="pro">Pro</option>
-                  <option value="inherit">Inherit (Master)</option>
-                </select>
-                <svg class="select-chevron icon-12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M4.5 6.25 8 9.75l3.5-3.5" />
-                </svg>
-              </div>
-            </div>
-          </div>
-
-          <p class="policy-hint tabular">Master model is chosen directly in AGY.</p>
-        </div>
       </section>
 
       <!-- Prompt Cache -->

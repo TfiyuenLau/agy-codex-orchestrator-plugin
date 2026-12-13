@@ -13,8 +13,10 @@ import {
   normalizePathForCompare,
   isPathInsideWorkspace,
 } from '../platform.mjs';
-import { createStateStore, DEFAULT_QUOTA_POLICY, normalizeQuotaPolicy, writeAtomicJson } from '../state-store.mjs';
-import { parseAgyUsageOutput } from '../server.mjs';
+import { createStateStore, writeAtomicJson } from '../state-store.mjs';
+import { parseAgyUsageWindows } from '../agy-usage.mjs';
+import { buildCodexCatalogSummary, enforceMinimumEffort, findLatestCodexFamily, parseModelVersion }
+  from '../../packages/core/model-routing.mjs';
 import {
   ANTI_DEFENSIVE_PREFIX,
   buildClosedWorldPrompt,
@@ -161,82 +163,46 @@ describe('state-store.mjs', () => {
     assert.equal(strayTmps.length, 0);
   });
 
-  it('persists config preferences cleanly', () => {
-    const def = store.getConfig();
-    assert.equal(def.selectedModel, null);
-    assert.equal(typeof def.defaultEffort, 'string');
-    assert.deepEqual(def.quotaPolicy, DEFAULT_QUOTA_POLICY);
-
-    const updated = store.updateConfig({ selectedModel: 'gpt-6.2-sol', defaultEffort: 'high' });
-    assert.equal(updated.selectedModel, 'gpt-6.2-sol');
-    assert.equal(updated.defaultEffort, 'high');
-    assert.ok(updated.updatedAt);
-
-    const reloaded = store.getConfig();
-    assert.equal(reloaded.selectedModel, 'gpt-6.2-sol');
-    assert.equal(reloaded.defaultEffort, 'high');
+  it('reads legacy config as balanced and persists only the normalized routing profile', () => {
+    assert.deepEqual(store.getConfig(), { routingProfile: 'balanced', updatedAt: null });
+    const configPath = path.join(tmpDir, 'config.json');
+    const updatedAt = '2026-01-03T01:02:03.000Z';
+    writeAtomicJson(configPath, { selectedModel: 'old-model', defaultEffort: 'low', quotaPolicy: {}, updatedAt });
+    assert.deepEqual(store.getConfig(), { routingProfile: 'balanced', updatedAt });
+    const update = store.updateConfig({ routingProfile: ' Quality-first ' });
+    assert.deepEqual(store.getConfig(), { routingProfile: 'quality', updatedAt: update.updatedAt });
+    assert.ok(Date.parse(update.updatedAt) > Date.parse(updatedAt));
+    assert.deepEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), update);
+    assert.equal(store.updateConfig({ routingProfile: 'invalid' }).routingProfile, 'quality');
+    assert.equal(store.updateConfig().routingProfile, 'quality');
+    assert.equal(store.updateConfig({ routingProfile: 'saver' }).routingProfile, 'saver');
   });
 
-  it('normalizes quota thresholds and falls back to valid policy values', () => {
-    assert.equal(DEFAULT_QUOTA_POLICY.codexFallbackEffort, 'high');
-    assert.deepEqual(normalizeQuotaPolicy(), DEFAULT_QUOTA_POLICY);
-    assert.deepEqual(normalizeQuotaPolicy({
-      codexLowQuotaPct: 12.6,
-      codexCriticalQuotaPct: 55,
-      codexFallbackModel: ' gpt-6-luna ',
-      codexFallbackEffort: ' Medium ',
-      agyLowQuotaPct: -2,
-      agyFallbackSubagentModel: 'pro',
-    }), {
-      codexLowQuotaPct: 13,
-      codexCriticalQuotaPct: 13,
-      codexFallbackModel: 'gpt-6-luna',
-      codexFallbackEffort: 'medium',
-      agyLowQuotaPct: 1,
-      agyFallbackSubagentModel: 'pro',
+  it('compares all numeric model version segments and excludes partial family names', () => {
+    const available = [
+      { id: 'gpt-6.9-sol' }, { id: 'gpt-6.10-sol', supportedEfforts: [{ id: 'medium' }] },
+      { id: 'gpt-9-solar' }, { id: 'gpt-6.9-astra' }, { id: 'gpt-6.9.2-astra' },
+    ];
+    const cliDefaultModel = 'gpt-6.9.2-astra';
+    assert.deepEqual(parseModelVersion(cliDefaultModel), [6, 9, 2]);
+    assert.equal(findLatestCodexFamily(available, 'sol'), available[1]);
+    assert.equal(findLatestCodexFamily(available, 'astra'), available[4]);
+    assert.deepEqual(buildCodexCatalogSummary(available, cliDefaultModel), {
+      available, latestSol: 'gpt-6.10-sol', latestAstra: cliDefaultModel,
+      defaultModel: 'gpt-6.10-sol', cliDefaultModel,
     });
-    assert.deepEqual(normalizeQuotaPolicy({
-      codexLowQuotaPct: 100,
-      codexCriticalQuotaPct: 100,
-      codexFallbackModel: 7,
-      codexFallbackEffort: 'invalid effort',
-      agyLowQuotaPct: NaN,
-      agyFallbackSubagentModel: 'unsupported',
-    }, { agyLowQuotaPct: 30, agyFallbackSubagentModel: 'flash_lite' }), {
-      ...DEFAULT_QUOTA_POLICY,
-      codexLowQuotaPct: 80,
-      codexCriticalQuotaPct: 50,
-      agyLowQuotaPct: 30,
-      agyFallbackSubagentModel: 'flash_lite',
+    assert.deepEqual(buildCodexCatalogSummary(), {
+      available: [], latestSol: null, latestAstra: null, defaultModel: null, cliDefaultModel: null,
     });
   });
 
-  it('fills missing policy fields and preserves siblings across partial preference updates', () => {
-    const policyDir = path.join(tmpDir, 'quota-policy');
-    writeAtomicJson(path.join(policyDir, 'config.json'), {
-      selectedModel: 'gpt-6.2-sol',
-      quotaPolicy: { codexFallbackModel: 'gpt-6-luna', codexCriticalQuotaPct: 18 },
-    });
-    const policyStore = createStateStore(policyDir);
-    assert.deepEqual(policyStore.getConfig().quotaPolicy, {
-      ...DEFAULT_QUOTA_POLICY,
-      codexFallbackModel: 'gpt-6-luna',
-      codexCriticalQuotaPct: 18,
-    });
-    const updated = policyStore.updateConfig({
-      quotaPolicy: { codexLowQuotaPct: 15, codexFallbackEffort: 'medium', agyFallbackSubagentModel: 'inherit' },
-    });
-    assert.deepEqual(updated.quotaPolicy, {
-      ...DEFAULT_QUOTA_POLICY,
-      codexLowQuotaPct: 15,
-      codexCriticalQuotaPct: 15,
-      codexFallbackModel: 'gpt-6-luna',
-      codexFallbackEffort: 'medium',
-      agyFallbackSubagentModel: 'inherit',
-    });
-    assert.equal(updated.selectedModel, 'gpt-6.2-sol');
-    policyStore.updateConfig({ quotaPolicy: { codexFallbackModel: null } });
-    assert.deepEqual(policyStore.getConfig().quotaPolicy, { ...updated.quotaPolicy, codexFallbackModel: null });
+  it('clamps omitted, automatic, and low efforts to medium or the next supported tier', () => {
+    for (const effort of [undefined, 'auto', 'none', 'low']) {
+      assert.equal(enforceMinimumEffort(effort), 'medium');
+      assert.equal(enforceMinimumEffort(effort, [{ id: 'low' }, { id: 'high' }]), 'high');
+    }
+    assert.equal(enforceMinimumEffort('persistent', ['medium', 'persistent']), 'persistent');
+    assert.equal(enforceMinimumEffort('persistent', ['none', 'medium', 'xhigh']), 'xhigh');
   });
 
   it('isolates sessions and active jobs per conversationId', () => {
@@ -349,7 +315,7 @@ describe('state-store.mjs', () => {
       'Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z',
     ].join('\n');
 
-    const parsed = parseAgyUsageOutput(sample, { ...DEFAULT_QUOTA_POLICY, agyLowQuotaPct: 25 }, nowMs);
+    const parsed = parseAgyUsageWindows(sample, nowMs);
     assert.equal(parsed.source, 'agy-cli');
     assert.equal(parsed.gemini.weeklyRemainingPct, 22);
     assert.equal(parsed.gemini.fiveHourRemainingPct, 70);
@@ -357,15 +323,7 @@ describe('state-store.mjs', () => {
     assert.equal(parsed.claudeGpt.weeklyRemainingPct, 80);
     assert.equal(parsed.claudeGpt.fiveHourRemainingPct, 100);
     assert.equal(parsed.claudeGpt.fiveHourResetsInSec, null);
-    assert.equal(parsed.pressure, 'low');
-
-    const crit = parseAgyUsageOutput(
-      'Gemini Models\tFive Hour Limit Remaining\t8%\t2026-12-04T12:00:00Z\n',
-      { ...DEFAULT_QUOTA_POLICY, agyLowQuotaPct: 25 },
-      nowMs,
-    );
-    assert.equal(crit.pressure, 'critical');
-    assert.equal(parseAgyUsageOutput('unrecognized text'), null);
+    assert.equal(parseAgyUsageWindows('unrecognized text'), null);
   });
 
   it('trips, auto-expires, and clears circuit cooldown state', () => {
@@ -754,9 +712,8 @@ describe('gateway snapshot permissions', () => {
   });
 
   it('retains Claude/GPT telemetry when Gemini windows are absent', () => {
-    const usage = parseAgyUsageOutput('Claude/GPT models\tWeekly Limit Remaining\t75%');
+    const usage = parseAgyUsageWindows('Claude/GPT models\tWeekly Limit Remaining\t75%');
     assert.equal(usage.gemini, null);
     assert.equal(usage.claudeGpt.weeklyRemainingPct, 75);
-    assert.equal(usage.pressure, 'unknown');
   });
 });

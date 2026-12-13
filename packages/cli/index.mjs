@@ -14,14 +14,7 @@ const dot = ' \u00b7 ';
 const watchHeading = `codex-orchestrator${dot}CLI Monitor\n`;
 const configOptions = {
   get: { type: 'boolean' },
-  model: { type: 'string' },
-  effort: { type: 'string' },
-  'codex-low': { type: 'string' },
-  'codex-crit': { type: 'string' },
-  'codex-fallback-model': { type: 'string' },
-  'codex-fallback-effort': { type: 'string' },
-  'agy-low': { type: 'string' },
-  'agy-fallback': { type: 'string' },
+  profile: { type: 'string' },
   'agy-account': { type: 'string' },
   'gateway-threshold': { type: 'string' },
 };
@@ -45,14 +38,7 @@ const configHelp = `Usage: agy-orch config [options]
 
   --get [--json]                   Show the saved settings
   --data-dir <path>                Override the shared plugin data directory
-  --model <id|auto>                Set the Codex model
-  --effort <auto|low|medium|high|xhigh|max|ultra>
-  --codex-low <1-80>               Set the Codex low-quota threshold
-  --codex-crit <1-50>              Set the Codex critical-quota threshold
-  --codex-fallback-model <id|none>
-  --codex-fallback-effort <effort>
-  --agy-low <1-80>                Set the AGY low-quota threshold
-  --agy-fallback <flash|flash_lite|pro|inherit>
+  --profile <balanced|quality|saver>  Set the Superagent routing profile
   --gateway-data-dir <path>        Default: ~/.gemini-codex-gateway
   --agy-account <name>             Default: default
   --gateway-threshold <0-100>      Set the account's AGY approval threshold
@@ -105,16 +91,6 @@ function showConfig(plugin, gateway, stdout, json) {
     stdout.write(`${JSON.stringify({ plugin, gateway }, null, 2)}\n`);
     return;
   }
-  const policy = plugin.quotaPolicy;
-  const fallback = `${oneLine(policy.codexFallbackModel) || 'none'}/${oneLine(policy.codexFallbackEffort)}`;
-  const codexSummary = [
-    `Model: ${oneLine(plugin.selectedModel) || 'Auto (Codex Default)'}`,
-    `Effort: ${oneLine(plugin.defaultEffort) || 'auto'}`,
-    `Low <= ${policy.codexLowQuotaPct}%`,
-    `Critical <= ${policy.codexCriticalQuotaPct}%`,
-    `Fallback: ${fallback}`,
-  ].join(dot);
-  const agySummary = `Low <= ${policy.agyLowQuotaPct}%${dot}Fallback: ${policy.agyFallbackSubagentModel}`;
   const gatewaySummary = [
     oneLine(gateway.dataDir),
     `AGY account: ${gateway.agyAccount}`,
@@ -122,7 +98,7 @@ function showConfig(plugin, gateway, stdout, json) {
     `Projects: ${gateway.projectCount}`,
     `Pending AGY approvals: ${gateway.pendingApprovalCount}`,
   ].join(dot);
-  stdout.write(`Codex: ${codexSummary}\nAGY: ${agySummary}\nGateway: ${gatewaySummary}\n`);
+  stdout.write(`Routing: ${oneLine(plugin.routingProfile)}\nGateway: ${gatewaySummary}\n`);
 }
 
 function config(flags, gateway, io) {

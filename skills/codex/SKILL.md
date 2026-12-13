@@ -32,51 +32,43 @@ Route every subtask by workload type, sandbox boundary, write-conflict risk, and
 | Task Category | Primary Owner | Model / Effort | Isolation Strategy |
 | :--- | :--- | :--- | :--- |
 | **Clarification, planning, tiny edits (`< 40 LOC`, 1 file), hotspot boundary files (`package.json`, `tsconfig.json`, shared `types/index.ts`), package installs, external/Docker services, git commits/pushes, final review & merge** | **Master Model (Direct)** | Current single model | Main workspace directly |
-| **Multi-directory read-only codebase research, call-graph tracing, unknown API/type discovery** | **Gemini Native Subagent** (`repo-researcher`) | `flash` / `flash_lite` | `workspace: "inherit"` (strictly read-only, ephemeral) |
-| **Frontend UI, CSS/theming, interactive components, MCP App views, tasks needing web/browser/AGY native tools** | **Gemini Native Subagent** (`define_subagent` with `EnableWriteTools: true`, or `frontend-ui` if read-only/auditing) | `flash` / Hydrogen when Neon/Pro quota is tight; `inherit` / `pro` for complex design polish | `inherit` + disjoint `targetFiles`, or `share`/`branch` when concurrent writes risk conflict |
-| **Multi-file implementation (`>= 2` files or `> 50 LOC`), backend logic, algorithms, parsers, data pipelines** | **Codex Offline Worker** (`codex_dispatch` / `codex_run`) | `Auto` (Master selects per task: `low`/`medium`/`high`/`xhigh`/`max`) or user-pinned UI tier | `isolated: false` (non-overlapping single task, baseline snapshot) or `isolated: true` (parallel or high-risk, `git worktree`) |
-| **Mechanical cross-file refactors & offline unit-test authoring / self-healing** | **Codex Offline Worker** | `effort: "low"` (refactors / warm follow-ups), `effort: "medium"` (new tests) | `isolated: true` recommended |
-| **High-risk security / core architecture cross-review** | **Codex Read-Only Review** (`codex_review`) | `effort: "high"` or `"xhigh"`, `sandbox: "read-only"` | Read-only sandbox, max 1-2 rounds |
+| **Multi-directory read-only codebase research, call-graph tracing, unknown API/type discovery** | **Gemini Native Subagent** (`repo-researcher`) | `flash` (Hydrogen High Thinking) or `flash_lite` | `workspace: "inherit"` (strictly read-only, ephemeral) |
+| **Frontend UI, CSS/theming, interactive components, MCP App views, general engineering needing web/browser/AGY native tools** | **Gemini Native Subagent** (`define_subagent` with `EnableWriteTools: true`, or `frontend-ui` if read-only/auditing) | `flash` (Hydrogen High Thinking — primary workhorse); `pro` (`Neon` preferred, **avoid `Carbon`**) only for top-tier design/reasoning polish | `inherit` + disjoint `targetFiles`, or `share`/`branch` when concurrent writes risk conflict |
+| **Multi-file implementation (`>= 2` files or `> 50 LOC`), backend logic, algorithms, parsers, mechanical refactors, offline unit tests** | **Codex Offline Worker** (`codex_dispatch` / `codex_run`) | Autonomous selection: latest `Sol` (e.g., `gpt-6.2-sol`) with `effort` **`>= medium`** (`medium` / `high` / `xhigh` / `max`) | `isolated: false` (non-overlapping single task, baseline snapshot) or `isolated: true` (parallel or high-risk, `git worktree`) |
+| **Extreme-difficulty tasks ONLY (multi-round unfixed stubborn bugs, top-level critical architecture debates, highest-risk security reviews)** | **Codex Offline Worker / Review** (`codex_dispatch` / `codex_review`) | Latest `Astra` (e.g., `gpt-6.3-astra`) ONLY when justified & quota permits, with quota-aware `effort` (`medium`–`xhigh`); otherwise latest `Sol` at `high`/`xhigh` | `read-only` sandbox for `codex_review` (1–2 rounds) or `isolated: true` |
 
 ---
 
-## 2. Quota-Aware Dynamic Routing & Auto-Effort Policy
+## 2. Superagent Autonomous Model Routing Doctrine
 
-Before dispatching heavy batches—or whenever a `[quota]` warning or `quotaPressure` receipt hint appears—check `codex_manage(action="status")` to read live remaining percentages for **both Codex and AGY (`quota.agy` via read-only `agy usage`)** along with the user's side-pane configured **`quota.policy`**:
+Before dispatching workers—or whenever quota telemetry shifts—call `codex_manage(action="status")` to inspect live telemetry:
+- `models.latestSol`, `models.latestAstra`, and `models.available` (read-only live Codex catalog)
+- Live remaining 5h / 7d quota across both **Codex** (`quota.fiveHour` / `quota.weekly`) and **AGY** (`quota.agy`)
+- User's **`routing.profile`**: `balanced` (default) | `quality` | `saver`
 
-```json
-{
-  "codexLowQuotaPct": 25,
-  "codexCriticalQuotaPct": 10,
-  "codexFallbackModel": null,
-  "codexFallbackEffort": "high",
-  "agyLowQuotaPct": 25,
-  "agyFallbackSubagentModel": "flash"
-}
-```
+**No hard-coded percentage fallback switching**: the Superagent makes holistic, per-task model and effort decisions dynamically and passes a concise **`routingReason`** (`<= 120` chars) on every Codex dispatch (`codex_dispatch`, `codex_run`, `codex_review`) for side-pane UI and receipt transparency.
 
-### A. Codex (ChatGPT Plus) Quota Pressure Rules
-| Codex Remaining Quota (min of 5h / Weekly) | `pressure` | Routing & Priority Adjustment |
-| :--- | :--- | :--- |
-| **> `codexLowQuotaPct` (default 25%)** | `normal` | Full priority for backend, refactors, offline tests, and high-risk `codex_review`. |
-| **Between `codexCriticalQuotaPct` and `codexLowQuotaPct`** | `low` | Lower Codex dispatch priority: `codex-bridge` automatically switches Codex calls (when `Auto` / no model override) to `policy.codexFallbackModel` (if set) while **preserving high reasoning intensity** (`policy.codexFallbackEffort`, default `high` — downgrade model tier without downgrading thinking quality unless user explicitly lowers it); Master shifts medium UI/glue/doc tasks to Gemini `policy.agyFallbackSubagentModel`. |
-| **<= `codexCriticalQuotaPct` (default 10%) or 429 Cooldown** | `critical` | Pause new Codex dispatches immediately; route urgent remaining tasks to **Gemini native subagents** (respecting `policy.agyFallbackSubagentModel` when AGY quota is also tight) or Master using the exact same Closed-World Task Contract. |
+### A. Codex Model Family Rules (ChatGPT Plus)
+- **Everyday powerhouse (`Sol`)**: Use `models.latestSol` (e.g., `gpt-6.2-sol`) as the primary workhorse for multi-file implementation, refactors, tests, and standard code reviews.
+- **Extreme-task reserve (`Astra`)**: `models.latestAstra` (e.g., `gpt-6.3-astra`) burns quota rapidly and MUST be reserved **ONLY for the most extreme tasks**—multi-round unfixed stubborn bugs, top-level critical architecture debates, or highest-risk security reviews—using quota-aware `effort`.
+- **Excluded tiers**: `Terra` and `Luna` are excluded from normal routing.
+- **Critical exhaustion / 429 cooldown**: When Codex enters 429 cooldown or is near exhaustion, pause new Codex dispatches and route urgent tasks to AGY native subagents (`flash`) or Master using the exact same Closed-World Task Contract.
 
-### B. Gemini (AGY) Quota Pressure Rules
-- The Master (Superagent) model itself is always chosen by the user in Antigravity's model picker.
-- `codex-bridge` reads live AGY remaining percentages via read-only `agy usage` (`quota.agy.gemini`, also rendered as `AGY 5h` / `AGY 7d` bars in the side pane).
-- When `quota.agy.pressure` is `low`/`critical` (or Master receives an AGY `[quota]` warning at/below `policy.agyLowQuotaPct`, default 25%):
-  1. **Maximize Codex offload**: Send all multi-file code edits, refactors, tests, and static reviews to **Codex** (if Codex quota is `normal`).
-  2. **Use the user's configured fallback AGY subagent model**: Pass `Model: policy.agyFallbackSubagentModel` (default `"flash"`, or `"flash_lite"` / `"pro"` / `"inherit"` as configured in the side-pane `QUOTA -> Policy` drawer) when calling `invoke_subagent` for scoped UI updates, doc edits, and reconnaissance.
-  3. **Stay concise & minimize turns**: Do parallel Master edits *before* calling `codex_collect(waitSec=45)` to avoid redundant context-replay polling turns.
+### B. AGY Native Subagent Model Rules (Gemini AI Pro)
+- The Master (Superagent) model itself is chosen directly by the user in Antigravity's model picker.
+- **Primary AGY workhorse (`flash`)**: Latest `flash` (currently Hydrogen High Thinking) is the most general-purpose engineering and research model (more general than `Neon`)—use `Model: "flash"` as the default for UI builds, docs, glue code, and codebase research (`flash_lite` is available for ultra-light read-only lookups).
+- **Pro / high-tier preference (`Neon` over `Carbon`)**: Among Pro/high-tier models, prefer `Neon` (e.g., `inherit` when Master is Neon, or `pro` resolved to Neon) and **avoid `Carbon`** (unacceptable quota burn) unless the user explicitly asks for `Carbon`.
+- When AGY 5h/7d quota is tight while Codex quota is healthy, offload multi-file implementation, tests, and static reviews to Codex (`models.latestSol`).
 
-### C. `Auto` Effort vs. User-Pinned Effort
-- When the side-pane UI is set to **`Auto`** (recommended default), Master chooses `effort` per task based on complexity and remaining quota:
-  - `low`: mechanical refactors or tiny follow-up tweaks on a warm `scopeKey` thread.
-  - `medium`: standard multi-file backend features and offline unit tests.
-  - `high`: complex state machines, tricky bug investigations, pre-merge `codex_review`, and **default low-quota fallback effort** (`policy.codexFallbackEffort: "high"`) so cheaper fallback models retain strong reasoning quality.
-  - `xhigh` / `max`: ONLY for unusually hard algorithmic/concurrency problems or critical security audits when Codex quota is healthy (avoid `ultra` unless explicitly requested by the user, as it burns quota rapidly).
-- When the user pins a specific tier in the side-pane UI (e.g., `XHigh` or `Low`), `codex-bridge` honors the user's explicit UI pin directly.
+### C. Effort Floor & `routing.profile` Behavior
+- **Hard Effort Floor (`>= medium`)**: Subagent reasoning `effort` is **ALWAYS at least `medium`** (never `low` or `none`).
+  - `medium`: mechanical refactors, doc/test authoring, or warm `scopeKey` follow-ups (and `Saver` profile default).
+  - `high`: standard complex multi-file backend features, tricky debugging, and pre-merge `codex_review`.
+  - `xhigh` / `max`: extreme algorithmic/concurrency challenges or critical security audits when quota is healthy (reserve `Astra` + `xhigh` strictly for extreme tasks).
+- **Profile guidance (`routing.profile`)**:
+  - **`balanced`** (default): Latest `Sol` (`medium`/`high`) + Hydrogen `flash`; reserve `Astra` and `Neon` for genuinely hard/critical tasks.
+  - **`quality`**: Higher reasoning depth (`high`/`xhigh`) and proactive escalation to `Astra` (for extreme tasks) or `Neon` when dual-pool quota allows.
+  - **`saver`**: Maximize quota conservation across both Codex and AGY (`Sol` at `medium`, `flash` / `flash_lite`, avoid `Astra` unless strictly necessary) while always respecting the **`medium` effort floor**.
 
 ---
 
@@ -109,15 +101,15 @@ Every dispatch—whether to Codex MCP or a Gemini native subagent—MUST carry a
     "An unresolved architectural decision blocks progress"
   ],
   "isolation": "Codex: isolated (true|false) | Gemini: inherit|share|branch",
-  "budget": "Codex: effort (auto|low|medium|high|xhigh|max) | Gemini: model tier (flash_lite|flash|pro|inherit)",
+  "budget": "Codex: model + effort (>= medium: medium|high|xhigh|max) + routingReason (<=120 chars) | Gemini: model tier (flash|flash_lite|pro|inherit; avoid Carbon)",
   "receiptLimitChars": 3500
 }
 ```
 
 ### Subagent Session & Prompt Cache Hygiene
-- **Codex threads (Per-Conversation Isolated)**: Codex threads are keyed by `workspaceHash + conversationId + scopeKey`. Starting a new AGY conversation automatically starts fresh Codex threads with zero cross-conversation contamination; within the same AGY conversation, reuse a descriptive, stable `scopeKey` (e.g., `backend-queue`, `auth-tests`) across related turns so Codex hits prompt caching (auto-rotates cleanly at 6 turns, 30 min idle, or model change). Always pass the current `conversationId` when calling `codex_dispatch` / `codex_run` / `codex_review` and specify exact file paths and line ranges in `interfaceContract`.
+- **Codex threads (Per-Conversation Isolated)**: Codex threads are keyed by `workspaceHash + conversationId + scopeKey`. Starting a new AGY conversation automatically starts fresh Codex threads with zero cross-conversation contamination; within the same AGY conversation, reuse a descriptive, stable `scopeKey` (e.g., `backend-queue`, `auth-tests`) across related turns so Codex hits prompt caching (auto-rotates cleanly at 6 turns, 30 min idle, or model change). Always pass the current `conversationId` and a concise `routingReason` (`<= 120` chars) when calling `codex_dispatch` / `codex_run` / `codex_review`, and specify exact file paths and line ranges in `interfaceContract`.
 - **Gemini subagents**:
-  - Static `agents/*.md` roles may be provisioned without file-write tools by the host; whenever a Gemini subagent must create or edit files, call `define_subagent({ Name, Description, SystemPrompt, EnableWriteTools: true })` first and invoke it with `Model: "flash"` (quota-friendly default) or `"inherit"` / `"pro"` when top-tier polish is needed.
+  - Static `agents/*.md` roles may be provisioned without file-write tools by the host; whenever a Gemini subagent must create or edit files, call `define_subagent({ Name, Description, SystemPrompt, EnableWriteTools: true })` first and invoke it with `Model: "flash"` (Hydrogen High Thinking — primary general-purpose engineering & research workhorse) or `"inherit"` / `"pro"` (`Neon` preferred; **avoid `Carbon`** unless explicitly requested by the user).
   - **Model-Tagged Native `Role` Titles**: Always prefix `invoke_subagent`'s `Role` with the assigned model tier—e.g., `[Flash] Codebase Researcher`, `[Flash Lite] Quick Auditor`, `[Pro] Architecture Reviewer`, or `[Inherit] Frontend Builder`—so native AGY chat subagent cards immediately identify which model is running. (In active `/codex` sessions, `pre-guard.mjs` automatically prepends the tag if omitted.)
   - Reuse an existing domain specialist via `send_message` for follow-up tweaks on the same module to keep its warm prefix cache.
   - Keep one-off codebase research (`repo-researcher`) on `flash` / `flash_lite` and ephemeral so it never pollutes long-lived implementation subagents.

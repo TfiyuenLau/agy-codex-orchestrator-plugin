@@ -1,13 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isProjectPath, normalizeFile, projectRoot, projectScopeMode, readProjectFiles,
   validateVerifyCommand, validateWriteTargets } from './store.mjs';
+import { bridgeDirectory, coreDirectory } from './paths.mjs';
 import { withWorktreeLock, WorkerError } from './workers.mjs';
+
+const { AGY_RECOMMENDED_MODELS, buildCodexCatalogSummary } = await import(new URL('model-routing.mjs', coreDirectory));
+const { createStateStore } = await import(new URL('state-store.mjs', coreDirectory));
+const { resolveCliDataDir } = await import(new URL('cli.mjs', bridgeDirectory));
 
 function publicTask(task) {
   const { id, projectId, worker, targetFiles, status, summary, errorCode, resetAt, approvalReason,
     mode = 'read', selectedWorker, filesChanged, insertions, deletions, diffStat, verifyCommand,
-    verifyPassed, verifyOutputSummary, worktreeStatus, resumedFromTaskId } = task;
-  return { taskId: id, projectId, worker, targetFiles, status,
+    verifyPassed, verifyOutputSummary, worktreeStatus, resumedFromTaskId, model, effort, routingReason } = task;
+  return { taskId: id, projectId, worker, targetFiles, status, effort,
+    model: model === undefined ? undefined : sanitizeText(model),
+    routingReason: routingReason === undefined ? undefined : sanitizeText(routingReason),
     summary: summary === undefined ? undefined : sanitizeText(summary), errorCode, resetAt, approvalReason,
     mode, selectedWorker: selectedWorker ?? (worker === 'auto' ? undefined : worker),
     filesChanged: filesChanged?.filter(isProjectPath), insertions, deletions,
@@ -48,7 +55,8 @@ export function selectAutoWorker({ agyQuota, codexQuota, codexCircuit, threshold
   return agyEligible && (cooldown || (hasQuota(codexQuota) && agyHealth > codexHealth)) ? 'agy' : 'codex';
 }
 
-export function createTasks({ store, workers, account, dataDir = store.dataDir }) {
+export function createTasks({ store, workers, account, dataDir = store.dataDir,
+  routingStore = createStateStore(resolveCliDataDir()) }) {
   const scheduled = new Set();
   const waiters = new Map();
   const awaitingApproval = new Map(store.listAwaitingApprovals()
@@ -202,14 +210,15 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir }
   }
 
   return {
-    submit({ projectId, requestId, mode = 'read', worker = 'auto', objective, targetFiles, verifyCommand, resumeTaskId }) {
+    submit({ projectId, requestId, mode = 'read', worker = 'auto', objective, targetFiles, verifyCommand, resumeTaskId,
+      model, effort, routingReason }) {
       const id = `T-${createHash('sha256').update(JSON.stringify([projectId, requestId])).digest('hex').slice(0, 16)}`;
       const existing = load(projectId, id);
       const submittedFiles = [...new Set(targetFiles.map(normalizeFile))];
       const contract = (task) => [task.mode ?? 'read', task.worker, task.objective,
-        task.submittedFiles ?? task.targetFiles, task.verifyCommand, task.resumedFromTaskId];
+        task.submittedFiles ?? task.targetFiles, task.verifyCommand, task.resumedFromTaskId, task.model, task.effort, task.routingReason];
       const task = { id, projectId, account, mode, worker, objective, submittedFiles,
-        resumedFromTaskId: resumeTaskId, verifyCommand, history: [] };
+        resumedFromTaskId: resumeTaskId, verifyCommand, model, effort, routingReason, history: [] };
       if (existing) {
         if (!existing.mode && existing.worker === 'codex' && worker === 'auto') task.worker = 'codex';
         if (JSON.stringify(contract(existing)) !== JSON.stringify(contract(task))) {
@@ -277,12 +286,19 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir }
         workers.agyQuota().catch(() => null),
         workers.codexQuota().catch(() => null),
       ]);
+      const { latestSol, latestAstra, defaultModel, available } = codex?.models ?? buildCodexCatalogSummary();
       return {
-        agy: { ...agy, weeklyApprovalThreshold: store.getThreshold(account), known: hasQuota(agy) },
+        routingProfile: routingStore.getConfig().routingProfile,
+        agy: {
+          ...agy, weeklyApprovalThreshold: store.getThreshold(account), known: hasQuota(agy),
+          recommendedModels: AGY_RECOMMENDED_MODELS.preferredCliModels,
+          avoidedFamilies: AGY_RECOMMENDED_MODELS.avoidedFamilies,
+        },
         codex: {
           fiveHourRemainingPct: codex?.quota?.fiveHourRemainingPct ?? null,
           weeklyRemainingPct: codex?.quota?.weeklyRemainingPct ?? null,
           cooldownUntil: codex?.circuit?.cooldownUntil ?? null,
+          models: { latestSol, latestAstra, defaultModel, available },
         },
       };
     },

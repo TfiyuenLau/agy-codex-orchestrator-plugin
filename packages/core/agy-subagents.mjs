@@ -568,8 +568,9 @@ export function buildAgyReadableReport(info) {
     `- **Status**: \`${info.status || 'succeeded'}\``,
     `- **Assigned Model**: \`${badge.text}\`${info.resolvedModel ? ` (\`${info.resolvedModel}\`)` : ''}`,
   ];
-  if (info.fallbackApplied) {
-    lines.push(`- **Quota Fallback**: Yes${info.fallbackReason ? ` (${info.fallbackReason})` : ''}`);
+  if (info.routingReason) {
+    const reason = String(info.routingReason).replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (reason) lines.push('- **Routing Reason**: ' + reason.replace(/[\\`*_\[\]<>|]/g, '\\$&'));
   }
   lines.push(`- **Duration**: ${Math.max(0, Math.round(Number(info.elapsedSec) || 0))}s`);
   if (inTok > 0 || outTok > 0) {
@@ -747,8 +748,7 @@ function toUnifiedActiveJob(record, nowMs) {
     requestedModel: record.requestedModel || 'inherit',
     resolvedModel: record.resolvedModel || null,
     effort: null,
-    fallbackApplied: Boolean(record.fallbackApplied),
-    fallbackReason: record.fallbackReason || null,
+    routingReason: record.routingReason || null,
     objective: record.objective || '',
     targetFiles: [],
     status: record.status || 'running',
@@ -895,8 +895,7 @@ export function syncAgySubagentsState(dataDir, { stateStore = null, conversation
             requestedModel: rec.requestedModel || 'inherit',
             resolvedModel: rec.resolvedModel || null,
             effort: null,
-            fallbackApplied: Boolean(rec.fallbackApplied),
-            fallbackReason: rec.fallbackReason || null,
+            routingReason: rec.routingReason || null,
             inputTokens: inTok,
             cachedInputTokens: cachedTok,
             outputTokens: outTok,

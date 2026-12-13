@@ -108,20 +108,41 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
     assert.ok(html.includes('updateAvailable'), 'Missing updateAvailable handling in UI bundle');
     assert.ok(html.includes('job-detail'), 'Missing expandable live Active job monitor drawer');
     assert.ok(html.includes('job-timeline'), 'Missing live Active job timeline view');
-    assert.ok(html.includes('Auto (Codex Default)'), 'Missing Auto (Codex Default) model option');
+    assert.ok(
+      html.includes('id="routing-profile-group"') || html.includes('id=routing-profile-group'),
+      'Missing #routing-profile-group segmented control',
+    );
+    assert.ok(
+      html.includes('id="model-catalog-strip"') || html.includes('id=model-catalog-strip'),
+      'Missing #model-catalog-strip live catalog display',
+    );
+    assert.ok(html.includes('routingProfile'), 'Missing routingProfile preference payload');
     assert.ok(html.includes('id="superagent-badge"') || html.includes('id=superagent-badge'), 'Missing #superagent-badge element');
     assert.ok(html.includes('.job-tag-agy') && html.includes('job-tag-agy'), 'Missing .job-tag-agy badge styling and usage');
     assert.ok(html.includes('.job-tag-codex') && html.includes('job-tag-codex'), 'Missing .job-tag-codex badge styling and usage');
-    assert.ok(html.includes('.job-tag-fallback') && html.includes('job-tag-fallback'), 'Missing .job-tag-fallback badge styling and usage');
+    assert.ok(html.includes('.job-routing-reason') && html.includes('job-routing-reason'), 'Missing .job-routing-reason styling and usage');
     assert.ok(html.includes('.recent-model') && html.includes('recent-model'), 'Missing .recent-model pill styling and usage');
+
+    for (const forbidden of [
+      'quota-policy-drawer',
+      'select-model',
+      'effort-group',
+      'btn-quota-policy',
+      'job-tag-fallback',
+      'renderModelAndEffort',
+      'renderQuotaPolicy',
+    ]) {
+      assert.equal(html.includes(forbidden), false, `Legacy control or dead code "${forbidden}" must be removed`);
+    }
   });
 
-  it('renders superagent badge, dual-family ACTIVE cards, and up to 8 RECENT runs in bundled runtime', async () => {
+  it('renders routing profile switcher, live model catalog, routingReason, and handles app_set_preferences in bundled runtime', async () => {
     const html = fs.readFileSync(distPath, 'utf8');
     const scriptMatch = /<script>([\s\S]*)<\/script>/i.exec(html);
     assert.ok(scriptMatch, 'Expected inline <script> in console.html');
 
     const byId = new Map();
+    const doc = { activeElement: null };
     const mkNode = (tag, id = null) => {
       const children = [];
       const attrs = new Map();
@@ -134,10 +155,12 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
         hidden: false,
         disabled: false,
         value: '',
+        tabIndex: 0,
         scrollTop: 0,
         scrollHeight: 0,
         title: '',
         dataset: {},
+        parentNode: null,
         style: { setProperty() {}, getBoundingClientRect: () => ({ height: 400 }) },
         children,
         get childElementCount() { return children.length; },
@@ -162,19 +185,41 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
           if (k === 'class') node.className = v;
         },
         getAttribute(k) { return attrs.get(k) ?? null; },
-        appendChild(c) { children.push(c); return c; },
-        append(...items) { for (const c of items) children.push(typeof c === 'string' ? { textContent: c, children: [] } : c); },
+        appendChild(c) {
+          if (c && typeof c === 'object') c.parentNode = node;
+          children.push(c);
+          return c;
+        },
+        append(...items) {
+          for (const c of items) {
+            const child = typeof c === 'string' ? { textContent: c, children: [] } : c;
+            if (child && typeof child === 'object') child.parentNode = node;
+            children.push(child);
+          }
+        },
         addEventListener(ev, fn) {
           if (!listeners.has(ev)) listeners.set(ev, []);
           listeners.get(ev).push(fn);
         },
         removeEventListener() {},
+        dispatchEvent(ev) {
+          const eventObj = { target: node, key: '', preventDefault() {}, ...ev };
+          let cur = node;
+          while (cur) {
+            const fns = cur._listeners?.get(eventObj.type) || [];
+            for (const fn of fns) fn(eventObj);
+            cur = cur.parentNode;
+          }
+        },
+        _listeners: listeners,
+        focus() { doc.activeElement = node; },
         querySelectorAll(sel) {
           const out = [];
-          const cls = sel.startsWith('.') ? sel.slice(1) : null;
+          const cleanSel = sel.replace(/:not\([^)]*\)/g, '');
+          const cls = cleanSel.startsWith('.') ? cleanSel.slice(1) : null;
           const walk = (n) => {
             for (const c of n.children || []) {
-              if (cls && c.classList && c.classList.contains(cls)) out.push(c);
+              if (cls && c.classList && c.classList.contains(cls) && !c.disabled) out.push(c);
               walk(c);
             }
           };
@@ -182,7 +227,15 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
           return out;
         },
         getBoundingClientRect: () => ({ height: 400 }),
-        closest: () => null,
+        closest(sel) {
+          const cls = sel.startsWith('.') ? sel.slice(1) : null;
+          let cur = node;
+          while (cur) {
+            if (cls && cur.classList && cur.classList.contains(cls)) return cur;
+            cur = cur.parentNode;
+          }
+          return null;
+        },
       };
       if (id) byId.set(id, node);
       return node;
@@ -193,9 +246,20 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
       if (!byId.has(id)) mkNode('div', id);
     }
 
+    const profileGroup = byId.get('routing-profile-group');
+    for (const profile of ['balanced', 'quality', 'saver']) {
+      const btn = mkNode('button');
+      btn.className = 'seg-btn';
+      btn.dataset.profile = profile;
+      btn.setAttribute('role', 'radio');
+      btn.setAttribute('aria-checked', 'false');
+      profileGroup.appendChild(btn);
+    }
+
     const rootDocEl = mkNode('html');
     const bodyEl = mkNode('body');
     const msgListeners = [];
+    const setPreferenceCalls = [];
     const mockState = {
       auth: { signedIn: true },
       driver: { status: 'ready', active: 'exec' },
@@ -206,8 +270,21 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
         shortName: 'Neon',
         clientSurface: 'ide',
       },
-      models: { defaultModel: 'gpt-5.4', selected: 'gpt-5.4', pinned: null, effort: 'high', available: [{ id: 'gpt-5.4', label: 'gpt-5.4' }] },
-      quota: { source: 'local', fiveHour: { calls: 1, tokens: 100 }, weekly: { calls: 2, tokens: 200 }, policy: {} },
+      routing: {
+        profile: 'balanced',
+        profiles: ['balanced', 'quality', 'saver'],
+      },
+      models: {
+        defaultModel: 'gpt-6.2-sol',
+        latestSol: 'gpt-6.2-sol',
+        latestAstra: 'gpt-6.3-astra',
+        available: [
+          { id: 'gpt-6.2-sol', label: 'gpt-6.2-sol', isDefault: true },
+          { id: 'gpt-6.3-astra', label: 'gpt-6.3-astra' },
+          { id: 'gpt-6.1-terra', label: 'gpt-6.1-terra' },
+        ],
+      },
+      quota: { source: 'local', fiveHour: { calls: 1, tokens: 100 }, weekly: { calls: 2, tokens: 200 } },
       cache: { sessionHitRate: 0.75, sevenDayHitRate: 0.65, dailySparkline: [0.5, 0.7] },
       activeJobs: [
         {
@@ -219,8 +296,7 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
           requestedModel: 'flash',
           resolvedModel: 'gemini-3-Hydrogen-high',
           effort: null,
-          fallbackApplied: true,
-          fallbackReason: 'AGY quota <= 30%',
+          routingReason: 'Frontend UI task routed to Hydrogen Flash under Balanced profile',
           objective: 'Audit UI layout',
           targetFiles: ['bridge/ui/src/app.mjs'],
           status: 'running',
@@ -241,12 +317,11 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
           jobId: 'codex-1',
           scopeKey: 'bridge-fix',
           mode: 'execute',
-          model: 'gpt-5.4',
-          requestedModel: 'gpt-5.4',
-          resolvedModel: 'gpt-5.4',
-          effort: 'xhigh',
-          fallbackApplied: false,
-          fallbackReason: null,
+          model: 'gpt-6.2-sol',
+          requestedModel: 'gpt-6.2-sol',
+          resolvedModel: 'gpt-6.2-sol',
+          effort: 'high',
+          routingReason: 'Multi-file backend fix on Sol 6.2 with high effort',
           objective: 'Fix bridge',
           targetFiles: [],
           status: 'running',
@@ -270,12 +345,11 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
         jobId: `job-${idx}`,
         scopeKey: `scope-${idx}`,
         status: 'completed',
-        model: idx % 2 === 0 ? 'pro' : 'gpt-5.4',
-        requestedModel: idx % 2 === 0 ? 'pro' : 'gpt-5.4',
-        resolvedModel: idx % 2 === 0 ? 'gemini-2.5-Carbon-tiered' : 'gpt-5.4',
-        effort: idx % 2 === 0 ? null : 'xhigh',
-        fallbackApplied: idx === 0,
-        fallbackReason: idx === 0 ? 'Quota low' : null,
+        model: idx % 2 === 0 ? 'flash' : 'gpt-6.2-sol',
+        requestedModel: idx % 2 === 0 ? 'flash' : 'gpt-6.2-sol',
+        resolvedModel: idx % 2 === 0 ? 'gemini-3-Hydrogen-high' : 'gpt-6.2-sol',
+        effort: idx % 2 === 0 ? null : 'high',
+        routingReason: idx === 0 ? 'Routed to Hydrogen Flash for balanced speed' : null,
         elapsedSec: 10 + idx,
         hitRate: idx % 2 === 0 ? null : 0.82,
         finishedAt: Date.now() - idx * 60_000,
@@ -318,6 +392,20 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
               };
               for (const fn of [...msgListeners]) fn({ data: resp, source: windowObj.parent });
             });
+          } else if (msg && msg.method === 'tools/call' && msg.params?.name === 'app_set_preferences') {
+            const args = msg.params.arguments || {};
+            setPreferenceCalls.push(args);
+            if (args.routingProfile) {
+              mockState.routing.profile = args.routingProfile;
+            }
+            queueMicrotask(() => {
+              const resp = {
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] },
+              };
+              for (const fn of [...msgListeners]) fn({ data: resp, source: windowObj.parent });
+            });
           }
         },
       },
@@ -331,7 +419,8 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
         documentElement: rootDocEl,
         head: mkNode('head'),
         body: bodyEl,
-        activeElement: null,
+        get activeElement() { return doc.activeElement; },
+        set activeElement(v) { doc.activeElement = v; },
         getElementById: (id) => byId.get(id) || null,
         createElement: (tag) => mkNode(tag),
         createElementNS: (_ns, tag) => mkNode(tag),
@@ -359,29 +448,63 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
     assert.equal(saBadge.textContent, 'Super: Neon');
     assert.equal(saBadge.title, 'Superagent: Gemini 3 Neon');
 
+    // Verify 3-way routing profile switcher initial state + click/keydown -> app_set_preferences
+    const profileBtns = profileGroup.querySelectorAll('.seg-btn');
+    assert.equal(profileBtns.length, 3);
+    assert.equal(profileBtns[0].getAttribute('aria-checked'), 'true');
+    assert.equal(profileBtns[1].getAttribute('aria-checked'), 'false');
+
+    profileBtns[1].focus();
+    profileBtns[1].dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(JSON.parse(JSON.stringify(setPreferenceCalls[0])), { routingProfile: 'quality' });
+    assert.equal(profileBtns[1].getAttribute('aria-checked'), 'true');
+
+    profileBtns[1].dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(JSON.parse(JSON.stringify(setPreferenceCalls[1])), { routingProfile: 'saver' });
+    assert.equal(profileBtns[2].getAttribute('aria-checked'), 'true');
+
+    // Verify read-only live model catalog strip
+    const catalogStrip = byId.get('model-catalog-strip');
+    assert.equal(catalogStrip.children.length, 3);
+    assert.equal(catalogStrip.children[0].textContent, 'Sol 6.2');
+    assert.equal(catalogStrip.children[1].textContent, 'Astra 6.3');
+    assert.equal(catalogStrip.children[2].textContent, '+3');
+    assert.match(catalogStrip.children[2].title, /gpt-6\.1-terra/);
+
     const activeList = byId.get('active-jobs-list');
     assert.equal(activeList.children.length, 2, 'Expected 2 active jobs (1 AGY + 1 CODEX)');
     const agyCard = activeList.children[0];
     const codexCard = activeList.children[1];
     assert.equal(agyCard.querySelectorAll('.job-tag-agy').length, 1);
-    assert.equal(agyCard.querySelectorAll('.job-tag-fallback').length, 1);
+    assert.equal(agyCard.querySelectorAll('.job-tag-fallback').length, 0);
     assert.equal(agyCard.querySelectorAll('.job-tag-model')[0].textContent, 'flash · Hydrogen');
-    assert.equal(agyCard.querySelectorAll('.job-tag-fallback')[0].title, 'AGY quota <= 30%');
+    assert.equal(agyCard.querySelectorAll('.job-routing-reason').length, 1);
+    assert.equal(
+      agyCard.querySelectorAll('.job-routing-reason')[0].textContent,
+      'Frontend UI task routed to Hydrogen Flash under Balanced profile',
+    );
     const agyActionLabels = agyCard.querySelectorAll('.btn-ghost').map((b) => b.textContent);
     assert.equal(agyActionLabels.includes('Cancel'), false, 'Running AGY subagent must NOT show Cancel button');
     assert.ok(agyActionLabels.includes('Report') && agyActionLabels.includes('Log'));
     assert.equal(codexCard.querySelectorAll('.job-tag-codex').length, 1);
-    assert.equal(codexCard.querySelectorAll('.job-tag-model')[0].textContent, 'gpt-5.4 · xhigh');
+    assert.equal(codexCard.querySelectorAll('.job-tag-model')[0].textContent, 'sol · high');
+    assert.equal(
+      codexCard.querySelectorAll('.job-routing-reason')[0].textContent,
+      'Multi-file backend fix on Sol 6.2 with high effort',
+    );
     const codexActionLabels = codexCard.querySelectorAll('.btn-ghost').map((b) => b.textContent);
     assert.ok(codexActionLabels.includes('Cancel'), 'Running Codex worker must keep Cancel button');
 
     const recentList = byId.get('recent-list');
     assert.equal(recentList.children.length, 8, 'RECENT RUNS must render up to 8 dual-family runs');
     assert.equal(recentList.children[0].querySelectorAll('.job-tag-agy').length, 1);
-    assert.equal(recentList.children[0].querySelectorAll('.recent-model')[0].textContent, 'pro · Carbon');
-    assert.equal(recentList.children[0].querySelectorAll('.job-tag-fallback')[0].textContent, 'FB');
+    assert.equal(recentList.children[0].querySelectorAll('.recent-model')[0].textContent, 'flash · Hydrogen');
+    assert.equal(recentList.children[0].querySelectorAll('.job-tag-fallback').length, 0);
+    assert.match(recentList.children[0].title, /Routed to Hydrogen Flash for balanced speed/);
     assert.equal(recentList.children[1].querySelectorAll('.job-tag-codex').length, 1);
-    assert.equal(recentList.children[1].querySelectorAll('.recent-model')[0].textContent, 'gpt-5.4 · xhigh');
+    assert.equal(recentList.children[1].querySelectorAll('.recent-model')[0].textContent, 'sol · high');
     assert.equal(recentList.children[1].querySelectorAll('.job-tag-fallback').length, 0);
   });
 });

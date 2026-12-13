@@ -20,7 +20,7 @@ agy-orch watch --once --no-quota
 
 `config` reads plugin and Gateway settings together. `watch` shows Gateway projects, pending AGY approvals, and pending worktree IDs alongside IDE activity in text and JSON. When using a custom Gateway state directory, pass `--gateway-data-dir` to `config` and `watch`, and `--data-dir` to `gateway` subcommands.
 
-In the Plan A layout, `packages/core` holds shared platform, state, and quota logic. `packages/agy-worker` runs AGY reviews and worktree edits and exposes a read-only Stdio MCP server. `bridge` provides the IDE integration and Codex drivers, `gemini-gateway` handles Gemini Apps pairing and tasks, and `packages/cli` provides the unified commands.
+In the Plan A layout, `packages/core` holds shared platform, state, quota, and model routing logic. `packages/agy-worker` runs AGY reviews and worktree edits and exposes a read-only Stdio MCP server. `bridge` provides the IDE integration and Codex drivers, `gemini-gateway` handles Gemini Apps pairing and tasks, and `packages/cli` provides the unified commands.
 
 ## Pair Gemini Apps
 
@@ -63,13 +63,21 @@ Quote globs so Git expands them against tracked files. Both slash styles work. I
 
 Paste [GEM_PROMPT.md](GEM_PROMPT.md) into a custom Gemini Gem for the complete workflow. Submit read tasks with an objective and up to 12 tracked UTF-8 files of at most 32,768 bytes each and 64,000 bytes combined. For writes, set `mode: "write"`, describe the expected behavior, and select 1 to 24 target paths. New project-relative files are accepted. Write targets use the worktree directly, so the snapshot byte limits apply only to read tasks. A write starts from the repository's Git HEAD and the tracked changes carried over by the worktree manager.
 
-`worker: "auto"` is the default. The gateway compares the lower of the five-hour and weekly remaining percentages for each pool. Codex wins ties and is used when telemetry is incomplete and its circuit is available. An eligible AGY pool can handle work when Codex is cooling down. You can also select `codex` or `agy` explicitly.
+Before submitting a task, call `quota_status` for the shared routing profile, live Codex model catalog, five-hour and weekly windows, Codex cooldown, and AGY model recommendations. Set the shared profile with `agy-orch config --profile balanced|quality|saver`.
+
+- `balanced` fits the model and effort to task complexity and current quota. `quality` favors stronger justified choices when quota allows. `saver` favors Sol or Hydrogen and the lowest sufficient effort.
+- Use the latest Sol as the Codex default. Use the latest Astra only for extreme multi-round stubborn bugs or top-level architecture when both quota windows support the chosen effort. Never choose Terra or Luna. Check `available[].supportedEfforts` and use at least `medium`.
+- Use Hydrogen for general AGY engineering and Neon for high-tier AGY work. Use Carbon only when the user asks for it.
+
+`submit_task` accepts optional `model`, `effort`, and `routingReason` fields. Name the worker explicitly when choosing a model. The effort field applies to Codex and accepts `medium`, `high`, `xhigh`, `max`, `ultra`, or `persistent`. Keep the routing reason within 120 characters. Task status includes the submitted routing fields.
+
+`worker: "auto"` is the default when the caller leaves the worker unspecified. The gateway compares the lower of the five-hour and weekly remaining percentages for each pool. Codex wins ties and is used when telemetry is incomplete and its circuit is available. An eligible AGY pool can handle work when Codex is cooling down. You can also select `codex` or `agy` explicitly.
 
 Gemini receives a task ID after validation. `gateway_task_status` waits up to 15 seconds by default for completion or approval. Set `waitSec` to 0 for immediate status or up to 25 for a longer wait. The same project and task IDs retrieve the saved result from another chat.
 
 Unattended AGY work requires both the Gemini five-hour and weekly remaining percentages to exceed the threshold. If either reading is missing or low, run `agy-orch gateway pending` to see the task ID, project, objective, files, account and approval reason. Run `agy-orch gateway approve TASK_ID` to print the details and approve immediately. The gateway rechecks quota before dispatch. An approved task with an exhausted window returns the available reset time. A Codex rate limit leaves the affected task in a rate-limited state. You can ask Gemini to make a new request when ready.
 
-The threshold defaults to 25%. If you switch the login used by AGY CLI, assign it a separate local label with `--agy-account NAME` on the `serve`, `threshold`, and `approve` commands. `--agy-model` sets the Gemini model slug to use in AGY CLI.
+The threshold defaults to 25%. If you switch the login used by AGY CLI, assign it a separate local label with `--agy-account NAME` on the `serve`, `threshold`, and `approve` commands. `--agy-model` sets the default AGY CLI model. It defaults to `gemini-4-hydrogen-high`.
 
 ## Verify and review a write
 

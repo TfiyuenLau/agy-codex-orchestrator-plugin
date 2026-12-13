@@ -57,18 +57,12 @@ test('config reads legacy plugin JSON alongside gateway settings and updates the
   const custom = `${gatewayDir} work`;
   const updated = run([
     'config', '--json', '--gateway-data-dir', custom, '--gateway-threshold', '30', '--agy-account', 'work',
-    '--model', 'codex-test', '--effort', 'high', '--codex-low', '39', '--codex-crit', '19',
-    '--codex-fallback-model', 'fallback-test', '--codex-fallback-effort', 'medium', '--agy-low', '33', '--agy-fallback', 'pro',
+    '--profile', 'quality',
   ], env);
   assert.equal(updated.status, 0, updated.stderr);
   const result = JSON.parse(updated.stdout);
   assert.deepEqual(result.plugin, createStateStore(pluginDir).getConfig());
-  assert.equal(result.plugin.selectedModel, 'codex-test');
-  assert.equal(result.plugin.defaultEffort, 'high');
-  assert.deepEqual(result.plugin.quotaPolicy, {
-    codexLowQuotaPct: 39, codexCriticalQuotaPct: 19, codexFallbackModel: 'fallback-test',
-    codexFallbackEffort: 'medium', agyLowQuotaPct: 33, agyFallbackSubagentModel: 'pro',
-  });
+  assert.equal(result.plugin.routingProfile, 'quality');
   assert.deepEqual(result.gateway, {
     dataDir: custom, agyAccount: 'work', approvalThreshold: 30, projectCount: 0, pendingApprovalCount: 0,
   });
@@ -78,9 +72,9 @@ test('config reads legacy plugin JSON alongside gateway settings and updates the
 
   const text = run(['config', '--get', '--gateway-data-dir', custom, '--agy-account', 'work'], env);
   assert.equal(text.status, 0, text.stderr);
-  assert.match(text.stdout, /^Codex:.*codex-test.*\nAGY:.*pro\nGateway:.*AGY account: work.*30%/);
+  assert.match(text.stdout, /^Routing: quality\nGateway:.*AGY account: work.*30%/);
 
-  const rejected = run(['config', '--model', 'unsaved', '--gateway-threshold', '101'], env);
+  const rejected = run(['config', '--profile', 'saver', '--gateway-threshold', '101'], env);
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /--gateway-threshold expects/);
   assert.deepEqual(createStateStore(pluginDir).getConfig(), result.plugin);
@@ -96,10 +90,10 @@ test('interactive config delegates to the bridge menu', async (t) => {
   stdout.on('data', (chunk) => { output += chunk; });
 
   const result = main(['config'], { env: { ...env, TERM: 'dumb' }, stdin, stdout, stderr });
-  stdin.end('1\nmenu-model\n0\n');
+  stdin.end('1\nsaver\n0\n');
   assert.equal(await result, 0, stderr.read()?.toString());
-  assert.match(output, /Quota Policy/);
-  assert.equal(createStateStore(pluginDir).getConfig().selectedModel, 'menu-model');
+  assert.match(output, /Routing profile/);
+  assert.equal(createStateStore(pluginDir).getConfig().routingProfile, 'saver');
 });
 
 test('watch appends gateway activity to a bridge snapshot when present', (t) => {

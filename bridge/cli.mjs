@@ -7,16 +7,14 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify, stripVTControlCharacters } from 'node:util';
-import { parseAgyUsageOutput, resolveAgyCommand } from './agy-usage.mjs';
+import { parseAgyUsageWindows, resolveAgyCommand } from './agy-usage.mjs';
 import { extractModelShortName, formatAgyModelBadge, getActiveSuperagentInfo, syncAgySubagentsState } from './agy-subagents.mjs';
+import { buildCodexCatalogSummary, normalizeRoutingProfile, ROUTING_PROFILES } from '../packages/core/model-routing.mjs';
 import { sortActiveJobs } from './hooks/common.mjs';
 import { isWindows } from './platform.mjs';
-import { createStateStore, normalizeQuotaPolicy, sanitizeId } from './state-store.mjs';
+import { createStateStore, sanitizeId } from './state-store.mjs';
 
 const DOT = ' \u00b7 ';
-const AUTO_MODEL = 'Auto (Codex Default)';
-const EFFORTS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-const AGY_MODELS = ['flash', 'flash_lite', 'pro', 'inherit'];
 const QUOTA_TTL_MS = 60_000;
 const execFileAsync = promisify(execFile);
 
@@ -35,53 +33,11 @@ export function resolveCliDataDir(explicitDir, env = process.env) {
   return fs.statSync(legacy, { throwIfNoEntry: false })?.isDirectory() ? legacy : primary;
 }
 
-function readModel(value, automatic) {
-  return !value || value.toLowerCase() === automatic ? null : value;
-}
-
-function readChoice(value, flag, choices) {
-  const choice = value.toLowerCase();
-  if (!choices.includes(choice)) throw new Error(`--${flag} expects ${choices.join(', ')}.`);
-  return choice;
-}
-
-function readPercent(value, flag) {
-  if (!value || !Number.isFinite(Number(value))) throw new Error(`--${flag} expects a percentage.`);
-  return Number(value);
-}
-
-const CONFIG_FLAGS = {
-  model: { field: 'selectedModel', read: (value) => readModel(value, 'auto') },
-  effort: { field: 'defaultEffort', read: (value, flag) => readChoice(value, flag, EFFORTS) },
-  'codex-low': { field: 'codexLowQuotaPct', read: readPercent, quota: true, label: 'Codex low threshold (1-80)' },
-  'codex-crit': { field: 'codexCriticalQuotaPct', read: readPercent, quota: true, label: 'Codex critical threshold (1-50)' },
-  'codex-fallback-model': {
-    field: 'codexFallbackModel', read: (value) => readModel(value, 'none'), quota: true, label: 'Codex fallback model (ID or none)',
-  },
-  'codex-fallback-effort': {
-    field: 'codexFallbackEffort', quota: true, label: 'Codex fallback effort',
-    read(value, flag) {
-      if (!/^[a-z0-9_-]{1,32}$/i.test(value)) throw new Error(`--${flag} expects an effort ID.`);
-      return value.toLowerCase();
-    },
-  },
-  'agy-low': { field: 'agyLowQuotaPct', read: readPercent, quota: true, label: 'AGY low threshold (1-80)' },
-  'agy-fallback': {
-    field: 'agyFallbackSubagentModel', quota: true, label: `AGY fallback (${AGY_MODELS.join('/')})`,
-    read: (value, flag) => readChoice(value, flag, AGY_MODELS),
-  },
-};
-
-export function applyConfigFlags(stateStore, flags) {
-  const patch = {};
-  for (const [flag, { field, read, quota }] of Object.entries(CONFIG_FLAGS)) {
-    const camelCase = flag.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
-    const value = flags[flag] ?? flags[camelCase] ?? flags[field];
-    if (value === undefined) continue;
-    const target = quota ? (patch.quotaPolicy ??= {}) : patch;
-    target[field] = read(String(value).trim(), flag);
+export function applyConfigFlags(stateStore, { profile }) {
+  if (profile !== undefined && !ROUTING_PROFILES.includes(profile)) {
+    throw new Error('--profile expects balanced, quality, or saver.');
   }
-  const config = Object.keys(patch).length ? stateStore.updateConfig(patch) : stateStore.getConfig();
+  const config = profile === undefined ? stateStore.getConfig() : stateStore.updateConfig({ routingProfile: profile });
   return { ok: true, dataDir: stateStore.dataDir, config };
 }
 
@@ -90,10 +46,6 @@ function oneLine(value, limit = Infinity) {
     .replace(/[\p{Extended_Pictographic}\p{Regional_Indicator}\u200d\ufe0e\ufe0f\u20e3]/gu, '')
     .replace(/[\p{Cc}\s]+/gu, ' ').trim();
   return line.length > limit ? `${line.slice(0, limit - 3)}...` : line;
-}
-
-function quotaPolicyLine(policy) {
-  return `Codex low<=${policy.codexLowQuotaPct}% crit<=${policy.codexCriticalQuotaPct}% -> ${oneLine(policy.codexFallbackModel) || 'none'}/${oneLine(policy.codexFallbackEffort)} | AGY low<=${policy.agyLowQuotaPct}% -> ${policy.agyFallbackSubagentModel}`;
 }
 
 function rateText(rate) {
@@ -137,9 +89,8 @@ function watchModel(job, { short = false } = {}) {
   const resolved = job.resolvedModel || job.model;
   const model = job.family === 'agy'
     ? formatAgyModelBadge(job.requestedModel, job.resolvedModel || (resolved !== job.requestedModel ? resolved : null)).text
-    : (short ? extractModelShortName(resolved) : resolved) || AUTO_MODEL;
-  const effort = job.effort || (job.family === 'agy' ? null : 'auto');
-  return `${oneLine(model)}${effort ? DOT + oneLine(effort) : ''}${job.fallbackApplied ? ' [FALLBACK]' : ''}`;
+    : (short ? extractModelShortName(resolved) : resolved) || 'model pending';
+  return [model, job.effort, job.routingReason].map((value) => oneLine(value)).filter(Boolean).join(DOT);
 }
 
 export function renderWatchSnapshot({
@@ -149,12 +100,11 @@ export function renderWatchSnapshot({
   const heading = (text) => useColor ? `\x1b[1m${text}\x1b[22m` : text;
   const lines = [
     heading(`codex-orchestrator${DOT}CLI Monitor`),
-    `${oneLine(config.selectedModel) || AUTO_MODEL}${DOT}Effort: ${oneLine(config.defaultEffort) || 'auto'}${DOT}Circuit: ${oneLine(circuit?.status) || 'ready'}`,
+    `Routing: ${normalizeRoutingProfile(config.routingProfile)}${DOT}Circuit: ${oneLine(circuit?.status) || 'ready'}`,
   ];
   if (superagent?.displayName) lines.push(`Superagent: ${oneLine(superagent.displayName)}`);
   if (dataDir) lines.push(oneLine(dataDir));
-  lines.push('', heading('QUOTA'), ...quotaDisplay(codexQuota, agyQuota),
-    `  ${quotaPolicyLine(normalizeQuotaPolicy(config.quotaPolicy))}`, '', heading('ACTIVE'));
+  lines.push('', heading('QUOTA'), ...quotaDisplay(codexQuota, agyQuota), '', heading('ACTIVE'));
 
   if (activeJobs.length === 0) lines.push('  (no active jobs)');
   for (const job of activeJobs) {
@@ -297,7 +247,7 @@ function readWatchSnapshot(store, quota, noQuota, now) {
     pendingWorktrees: readPendingWorktrees(dataDir, runningIds),
     threads: store.getThreads(),
     circuit: store.getCircuitState(),
-    agyQuota: quota.read(config.quotaPolicy),
+    agyQuota: quota.read(),
   };
 }
 
@@ -324,29 +274,23 @@ function createAgyQuotaCache({ env, probe, now, signal, noQuota }) {
       });
       return inFlight;
     },
-    read(policy) {
-      return text ? parseAgyUsageOutput(text, policy, now()) : null;
+    read() {
+      return parseAgyUsageWindows(text, now());
     },
   };
 }
 
-function printConfig(config, stdout, json) {
-  stdout.write(json ? `${JSON.stringify(config, null, 2)}\n` : [
-    `Model: ${oneLine(config.selectedModel) || AUTO_MODEL}`,
-    `Effort: ${oneLine(config.defaultEffort) || 'auto'}`,
-    quotaPolicyLine(config.quotaPolicy), '',
-  ].join('\n'));
-}
-
-function formatModelLine(model, idx, activeId, defaultId) {
-  const tags = [];
-  if (model.id === activeId) tags.push('current');
-  if (model.id === defaultId || model.isDefault) tags.push('default');
-  const tagStr = tags.length ? ` [${tags.join(', ')}]` : '';
-  const efforts = Array.isArray(model.supportedEfforts) && model.supportedEfforts.length
-    ? ` (${model.supportedEfforts.map((e) => e.id).join('/')})`
-    : '';
-  return `  ${idx}) ${model.id}${efforts}${tagStr}`;
+function printConfig(config, stdout, json, models) {
+  if (json) {
+    stdout.write(JSON.stringify({ ...config, ...(models ? { models } : {}) }, null, 2) + '\n');
+    return;
+  }
+  stdout.write('Routing: ' + config.routingProfile + '\n');
+  if (models) {
+    stdout.write('Latest Sol: ' + (oneLine(models.latestSol) || 'unavailable') + '\n');
+    stdout.write('Latest Astra: ' + (oneLine(models.latestAstra) || 'unavailable') + '\n');
+    stdout.write('Available Codex models: ' + models.available.length + '\n');
+  }
 }
 
 async function probeCodexModels({ env = process.env, listModels = null } = {}) {
@@ -390,17 +334,7 @@ async function editConfig(store, { stdin, stdout, env }, { signal, onInterrupt, 
     rl.close();
   });
   const lines = rl[Symbol.asyncIterator]();
-  let cachedModelsPromise = null;
-  const getModels = () => {
-    if (!cachedModelsPromise) {
-      cachedModelsPromise = probeCodexModels({ env, listModels });
-    }
-    return cachedModelsPromise;
-  };
-  // Preload dynamic Codex model list in background while user reads the menu
-  if (typeof listModels === 'function' || env.CODEX_TEST_OFFLINE !== '1') {
-    getModels();
-  }
+  let models;
   async function ask(prompt) {
     stdout.write(prompt);
     const { done, value } = await lines.next();
@@ -410,90 +344,27 @@ async function editConfig(store, { stdin, stdout, env }, { signal, onInterrupt, 
     while (!signal?.aborted) {
       const config = store.getConfig();
       stdout.write('\n');
-      printConfig(config, stdout, false);
-      stdout.write('\n  1) Model\n  2) Effort\n  3) Quota Policy\n  0) Back\n');
-      const choice = await ask('Select [0-3]: ');
-      if (!choice || choice === '0' || choice.toLowerCase() === 'q') break;
-      const flags = {};
-      if (choice === '1') {
-        const modelsInfo = await getModels();
-        const available = modelsInfo.available;
-        const autoLabel = modelsInfo.defaultModel ? `${AUTO_MODEL}: ${modelsInfo.defaultModel}` : AUTO_MODEL;
-        if (available.length > 0) {
-          stdout.write('\nAvailable Codex models:\n');
-          stdout.write(`  0) ${autoLabel}${!config.selectedModel ? ' [current]' : ''}\n`);
-          available.forEach((m, i) => {
-            stdout.write(`${formatModelLine(m, i + 1, config.selectedModel, modelsInfo.defaultModel)}\n`);
-          });
-          const value = await ask(`Select [0-${available.length}] or enter model ID [Enter to keep]: `);
-          if (value === null) break;
-          if (value) {
-            if (/^\d+$/.test(value)) {
-              const num = Number.parseInt(value, 10);
-              if (num === 0) flags.model = 'auto';
-              else if (num >= 1 && num <= available.length) flags.model = available[num - 1].id;
-              else throw new Error(`Model index ${num} out of range (0-${available.length}).`);
-            } else {
-              flags.model = value;
-            }
-          }
-        } else {
-          const value = await ask('Model ID or auto (Codex list unavailable) [Enter to keep]: ');
-          if (value === null) break;
-          if (value) flags.model = value;
-        }
-      } else if (choice === '2') {
-        const modelsInfo = await getModels();
-        const activeModelId = config.selectedModel || modelsInfo.defaultModel;
-        const activeModelObj = modelsInfo.available.find((m) => m.id === activeModelId);
-        const supported = activeModelObj?.supportedEfforts?.map((e) => e.id) || EFFORTS.slice(1);
-        const effortChoices = ['auto', ...supported.filter((e) => e !== 'auto')];
-        const value = await ask(`Effort (${effortChoices.join('/')}) [Enter to keep]: `);
-        if (value === null) break;
-        if (value) flags.effort = value;
-      } else if (choice === '3') {
-        const modelsInfo = await getModels();
-        for (const [flag, { field, label, quota }] of Object.entries(CONFIG_FLAGS)) {
-          if (!quota) continue;
-          if (flag === 'codex-fallback-model' && modelsInfo.available.length > 0) {
-            stdout.write('\nAvailable Codex fallback models:\n');
-            stdout.write(`  0) none${!config.quotaPolicy[field] ? ' [current]' : ''}\n`);
-            modelsInfo.available.forEach((m, i) => {
-              stdout.write(`${formatModelLine(m, i + 1, config.quotaPolicy[field], modelsInfo.defaultModel)}\n`);
-            });
-            const value = await ask(`Fallback model [0-${modelsInfo.available.length}] or ID [${oneLine(config.quotaPolicy[field]) || 'none'}]: `);
-            if (value === null) return;
-            if (value) {
-              if (/^\d+$/.test(value)) {
-                const num = Number.parseInt(value, 10);
-                if (num === 0) flags[flag] = 'none';
-                else if (num >= 1 && num <= modelsInfo.available.length) flags[flag] = modelsInfo.available[num - 1].id;
-                else {
-                  stdout.write(`Fallback index ${num} out of range (0-${modelsInfo.available.length}).\n`);
-                  continue;
-                }
-              } else {
-                flags[flag] = value;
-              }
-            }
-            continue;
-          }
-          const value = await ask(`${label} [${oneLine(config.quotaPolicy[field]) || 'none'}]: `);
-          if (value === null) return;
-          if (value) flags[flag] = value;
-        }
-      } else {
-        stdout.write('Select a number from 0 to 3.\n');
+      printConfig(config, stdout, false, models);
+      stdout.write('\n  1) Routing profile\n  2) Discover Codex models\n  0) Back\n');
+      const choice = await ask('Select [0-2]: ');
+      if (choice === null || choice === '0') return;
+      if (choice === '2') {
+        const { available, defaultModel } = await probeCodexModels({ env, listModels });
+        models = buildCodexCatalogSummary(available, defaultModel);
         continue;
       }
-      if (signal?.aborted) break;
+      if (choice !== '1') {
+        stdout.write('Select a number from 0 to 2.\n');
+        continue;
+      }
+      const profile = await ask('Routing profile (balanced/quality/saver) [Enter to keep]: ');
+      if (profile === null || signal?.aborted) return;
+      if (!profile) continue;
       try {
-        if (Object.keys(flags).length) {
-          applyConfigFlags(store, flags);
-          stdout.write('Saved.\n');
-        }
+        applyConfigFlags(store, { profile });
+        stdout.write('Saved.\n');
       } catch (error) {
-        stdout.write(`${oneLine(error.message)}\n`);
+        stdout.write(oneLine(error.message) + '\n');
       }
     }
   } finally {
@@ -593,10 +464,7 @@ async function watch(store, flags, io, deps) {
 const HELP = `Usage: codex-orch <watch|config|help> [options]
 
   watch   [--once] [--json] [--interval=<ms>] [--no-quota]
-  config  [--get] [--json] [--model=<id|auto>] [--effort=<${EFFORTS.join('|')}>]
-          [--codex-low=<1-80>] [--codex-crit=<1-50>]
-          [--codex-fallback-model=<id|none>] [--codex-fallback-effort=<effort>]
-          [--agy-low=<1-80>] [--agy-fallback=<${AGY_MODELS.join('|')}>]
+  config  [--get] [--json] [--profile=<balanced|quality|saver>] [--models]
 
 Both commands accept --data-dir=<path> and default to the shared plugin data directory.
 `;
@@ -616,7 +484,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     };
     if (command === 'config') {
       options.get = { type: 'boolean' };
-      for (const flag of Object.keys(CONFIG_FLAGS)) options[flag] = { type: 'string' };
+      options.profile = { type: 'string' };
+      options.models = { type: 'boolean' };
     } else {
       options.once = { type: 'boolean' };
       options.interval = { type: 'string' };
@@ -629,10 +498,16 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     const io = { stdin, stdout, env, interactive, useColor };
     if (command === 'watch') {
       await watch(store, flags, io, deps);
-    } else if (interactive && !flags.get && !Object.keys(CONFIG_FLAGS).some((flag) => flag in flags)) {
+    } else if (interactive && !flags.get && !flags.models && flags.profile === undefined) {
       await editConfig(store, io, { listModels: deps.listModels });
     } else {
-      printConfig(applyConfigFlags(store, flags).config, stdout, flags.json);
+      const { config } = applyConfigFlags(store, flags);
+      let models;
+      if (flags.models) {
+        const { available, defaultModel } = await probeCodexModels({ env, listModels: deps.listModels });
+        models = buildCodexCatalogSummary(available, defaultModel);
+      }
+      printConfig(config, stdout, flags.json, models);
     }
     return 0;
   } catch (error) {

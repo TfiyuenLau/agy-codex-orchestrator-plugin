@@ -18,7 +18,6 @@ import {
 } from '../server.mjs';
 import { RateLimitError } from '../driver/interface.mjs';
 import { upsertAgySubagent } from '../agy-subagents.mjs';
-import { DEFAULT_QUOTA_POLICY } from '../state-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -119,17 +118,17 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
 
     const prefRes = await client.callTool({
       name: 'app_set_preferences',
-      arguments: { selectedModel: 'gpt-6.2-sol', defaultEffort: 'high' },
+      arguments: { routingProfile: 'quality' },
     });
     assert.equal(prefRes.structuredContent?.ok, true);
-    assert.equal(prefRes.structuredContent?.config?.selectedModel, 'gpt-6.2-sol');
-    assert.equal(prefRes.structuredContent?.config?.defaultEffort, 'high');
+    assert.equal(prefRes.structuredContent?.config?.routingProfile, 'quality');
 
     const stateRes = await client.callTool({ name: 'app_get_state', arguments: {} });
     const state = stateRes.structuredContent;
     assert.ok(state, 'Expected structuredContent from app_get_state');
-    assert.equal(state.models.selected, 'gpt-6.2-sol');
-    assert.equal(state.models.effort, 'high');
+    assert.deepEqual(state.routing, { profile: 'quality', profiles: ['balanced', 'quality', 'saver'] });
+    assert.ok(Array.isArray(state.models.available));
+    assert.ok(Object.hasOwn(state.models, 'latestSol'));
     assert.ok('auth' in state && 'driver' in state && 'quota' in state && 'cache' in state);
     assert.ok(Array.isArray(state.activeJobs));
     assert.ok(Array.isArray(state.pendingWorktrees));
@@ -230,6 +229,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
   let client;
   let turnBehavior;
   let usedQuota;
+  let onlyAstra = false;
 
   before(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-mcp-e2e-'));
@@ -273,15 +273,18 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
       listModels: async () => ({
         available: [
           {
-            id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', isDefault: true,
+            id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', isDefault: false,
             defaultReasoningEffort: 'high', supportedEfforts,
           },
+          { id: 'gpt-6.1-sol', supportedEfforts },
+          { id: 'gpt-6.3-astra', isDefault: true, supportedEfforts: supportedEfforts.slice(2) },
+          { id: 'gpt-6.2-astra', supportedEfforts },
           {
             id: 'gpt-6-luna', label: 'GPT-6 Luna', isDefault: false,
-            defaultReasoningEffort: 'medium', supportedEfforts: supportedEfforts.slice(0, 2),
+            defaultReasoningEffort: 'medium', supportedEfforts: supportedEfforts.slice(0, 1),
           },
-        ],
-        defaultModel: 'gpt-6.2-sol',
+        ].filter(({ id }) => !onlyAstra || id.endsWith('-astra')),
+        defaultModel: 'gpt-6.3-astra',
       }),
       getRateLimits: async () => ({
         source: 'official',
@@ -298,7 +301,6 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
       driverManager: mockDriver,
       env: { ...process.env, CODEX_COOLDOWN_SEC: '600', CODEX_TASK_MAX_ROUNDS: '2', CODEX_DISABLE_AGY_USAGE: '1' },
     });
-    bridge.stateStore.updateConfig({ defaultEffort: 'auto' });
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await bridge.server.connect(serverTransport);
@@ -310,6 +312,93 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     await client?.close().catch(() => {});
     await bridge?.dispose().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('enforces read-only codex_review, 1x no_op_refusal nudge, and 429 cooldown + clear_cooldown', async () => {
+    // 1. codex_review forces read-only and the medium effort floor
+    let capturedReviewParams = null;
+    turnBehavior = async (params) => {
+      capturedReviewParams = params;
+      return {
+        threadId: 'thr_rev_1',
+        assistantText: 'No blockers found.',
+        usage: { inputTokens: 500, cachedInputTokens: 200, outputTokens: 50 },
+        rateLimits: null,
+        eventsCount: 2,
+        interrupted: false,
+        driverUsed: 'app-server',
+      };
+    };
+
+    const revRes = await client.callTool({
+      name: 'codex_review',
+      arguments: { cwd: repoDir, targetDiff: '+export const mul = (a, b) => a * b;', criteria: ['Correctness'] },
+    });
+    assert.equal(capturedReviewParams.sandbox, 'read-only');
+    assert.equal(capturedReviewParams.effort, 'medium');
+    assert.equal(revRes.structuredContent.status, 'succeeded');
+
+    // 2. no_op_refusal nudges at most once then fails with ESCALATE_TO_MASTER
+    let noOpCalls = 0;
+    turnBehavior = async () => {
+      noOpCalls += 1;
+      return {
+        threadId: 'thr_noop',
+        assistantText: 'Please clarify what you want.',
+        usage: { inputTokens: 300, cachedInputTokens: 100, outputTokens: 40 },
+        rateLimits: null,
+        eventsCount: 1,
+        interrupted: false,
+        driverUsed: 'app-server',
+      };
+    };
+    const noOpRes = await client.callTool({
+      name: 'codex_run',
+      arguments: {
+        scopeKey: 'noop-test',
+        cwd: repoDir,
+        isolated: true,
+        contract: { objective: 'Edit math.mjs', targetFiles: ['math.mjs'] },
+      },
+    });
+    assert.equal(noOpCalls, 2, 'Expected initial turn + exactly 1 nudge');
+    assert.equal(noOpRes.structuredContent.status, 'no_op_refusal');
+    assert.equal(noOpRes.structuredContent.escalation, 'ESCALATE_TO_MASTER');
+    // Clean up pending worktree from noop test
+    if (noOpRes.structuredContent.worktreePath) {
+      await client.callTool({
+        name: 'codex_manage',
+        arguments: { action: 'discard_worktree', jobId: noOpRes.structuredContent.jobId },
+      });
+    }
+
+    // 3. 429 RateLimitError trips cooldown and blocks next dispatch until clear_cooldown
+    turnBehavior = async () => {
+      throw new RateLimitError('HTTP 429 Too Many Requests');
+    };
+    const rlRes = await client.callTool({
+      name: 'codex_run',
+      arguments: { scopeKey: 'rl-test', cwd: repoDir, contract: { objective: 'Trigger 429' } },
+    });
+    assert.equal(rlRes.structuredContent.status, 'rate_limited');
+    assert.equal(rlRes.structuredContent.escalation, 'ESCALATE_TO_MASTER');
+    assert.equal(rlRes.structuredContent.quotaPressure, 'critical');
+    const status = await client.callTool({ name: 'codex_manage', arguments: { action: 'status' } });
+    assert.equal(status.structuredContent.circuit.status, 'cooldown');
+    assert.ok(status.structuredContent.circuit.cooldownUntil);
+
+    const blockedDisp = await client.callTool({
+      name: 'codex_dispatch',
+      arguments: { scopeKey: 'rl-blocked', cwd: repoDir, contract: { objective: 'Should be blocked' } },
+    });
+    assert.equal(blockedDisp.structuredContent.status, 'rate_limited');
+
+    const clearRes = await client.callTool({
+      name: 'app_control',
+      arguments: { action: 'clear_cooldown' },
+    });
+    assert.equal(clearRes.structuredContent.ok, true);
+    assert.equal(clearRes.structuredContent.circuit.status, 'ready');
   });
 
   it('runs codex_dispatch (isolated worktree) -> codex_collect -> app_get_state -> codex_manage(merge_worktree)', async () => {
@@ -383,7 +472,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.equal(stateBefore.quota.fiveHour.usedPercent, 25);
     assert.equal(stateBefore.quota.fiveHour.remainingPercent, 75);
     assert.equal(stateBefore.quota.weekly.remainingPercent, 90);
-    assert.deepEqual(stateBefore.models.supportedEfforts.map((effort) => effort.id),
+    assert.deepEqual(stateBefore.models.available.find(({ id }) => id === stateBefore.models.defaultModel).supportedEfforts.map(({ id }) => id),
       ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 
     // Merge worktree back into main repo
@@ -395,242 +484,117 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.equal(fs.readFileSync(path.join(repoDir, 'math.mjs'), 'utf8').includes('export const mul'), true);
   });
 
-  it('enforces read-only codex_review, 1x no_op_refusal nudge, and 429 cooldown + clear_cooldown', async () => {
-    // 1. codex_review forces read-only and default high effort
-    let capturedReviewParams = null;
-    turnBehavior = async (params) => {
-      capturedReviewParams = params;
-      return {
-        threadId: 'thr_rev_1',
-        assistantText: 'No blockers found.',
-        usage: { inputTokens: 500, cachedInputTokens: 200, outputTokens: 50 },
-        rateLimits: null,
-        eventsCount: 2,
-        interrupted: false,
-        driverUsed: 'app-server',
-      };
-    };
-
-    const revRes = await client.callTool({
-      name: 'codex_review',
-      arguments: { cwd: repoDir, targetDiff: '+export const mul = (a, b) => a * b;', criteria: ['Correctness'] },
-    });
-    assert.equal(capturedReviewParams.sandbox, 'read-only');
-    assert.equal(capturedReviewParams.effort, 'high');
-    assert.equal(revRes.structuredContent.status, 'succeeded');
-
-    // 2. no_op_refusal nudges at most once then fails with ESCALATE_TO_MASTER
-    let noOpCalls = 0;
-    turnBehavior = async () => {
-      noOpCalls += 1;
-      return {
-        threadId: 'thr_noop',
-        assistantText: 'Please clarify what you want.',
-        usage: { inputTokens: 300, cachedInputTokens: 100, outputTokens: 40 },
-        rateLimits: null,
-        eventsCount: 1,
-        interrupted: false,
-        driverUsed: 'app-server',
-      };
-    };
-    const noOpRes = await client.callTool({
-      name: 'codex_run',
-      arguments: {
-        scopeKey: 'noop-test',
-        cwd: repoDir,
-        isolated: true,
-        contract: { objective: 'Edit math.mjs', targetFiles: ['math.mjs'] },
-      },
-    });
-    assert.equal(noOpCalls, 2, 'Expected initial turn + exactly 1 nudge');
-    assert.equal(noOpRes.structuredContent.status, 'no_op_refusal');
-    assert.equal(noOpRes.structuredContent.escalation, 'ESCALATE_TO_MASTER');
-    // Clean up pending worktree from noop test
-    if (noOpRes.structuredContent.worktreePath) {
-      await client.callTool({
-        name: 'codex_manage',
-        arguments: { action: 'discard_worktree', jobId: noOpRes.structuredContent.jobId },
-      });
-    }
-
-    // 3. 429 RateLimitError trips cooldown and blocks next dispatch until clear_cooldown
-    turnBehavior = async () => {
-      throw new RateLimitError('HTTP 429 Too Many Requests');
-    };
-    const rlRes = await client.callTool({
-      name: 'codex_run',
-      arguments: { scopeKey: 'rl-test', cwd: repoDir, contract: { objective: 'Trigger 429' } },
-    });
-    assert.equal(rlRes.structuredContent.status, 'rate_limited');
-    assert.equal(rlRes.structuredContent.escalation, 'ESCALATE_TO_MASTER');
-    assert.equal(rlRes.structuredContent.quotaPressure, 'critical');
-    const status = await client.callTool({ name: 'codex_manage', arguments: { action: 'status' } });
-    assert.equal(status.structuredContent.quota.pressure, 'critical');
-    assert.match(status.structuredContent.quota.advisory, /cooldown/);
-
-    const blockedDisp = await client.callTool({
-      name: 'codex_dispatch',
-      arguments: { scopeKey: 'rl-blocked', cwd: repoDir, contract: { objective: 'Should be blocked' } },
-    });
-    assert.equal(blockedDisp.structuredContent.status, 'rate_limited');
-
-    const clearRes = await client.callTool({
-      name: 'app_control',
-      arguments: { action: 'clear_cooldown' },
-    });
-    assert.equal(clearRes.structuredContent.ok, true);
-    assert.equal(clearRes.structuredContent.circuit.status, 'ready');
-  });
-
-  it('honors model efforts and pins, and keeps high fallback effort by default under low quota', async () => {
-    let effortUsed;
-    turnBehavior = async ({ effort }) => {
-      effortUsed = effort;
-      return { threadId: 'thr_effort', assistantText: 'Finished.' };
-    };
-    const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).structuredContent;
-    const review = (effort) => call('codex_review', { cwd: repoDir, effort });
-    const setEffort = (defaultEffort) => call('app_set_preferences', { defaultEffort });
-
-    await review(' XHigh ');
-    assert.equal(effortUsed, 'xhigh');
-    await review('unknown_effort');
-    assert.equal(effortUsed, 'high');
-    assert.equal((await setEffort('max')).config.defaultEffort, 'max');
-    await review('ultra');
-    assert.equal(effortUsed, 'max');
-    await setEffort('missing');
-    await review('xhigh');
-    assert.equal(effortUsed, 'high');
-
-    await setEffort('auto');
-    usedQuota = 75;
-    const reviewReceipt = await review();
-    assert.equal(effortUsed, 'high');
-    assert.equal(reviewReceipt.quotaPressure, 'low');
-    assert.match(reviewReceipt.quotaAdvisory, /25\.0%/);
-    const { quota } = await call('codex_manage', { action: 'status' });
-    assert.deepEqual(quota, {
-      source: 'official',
-      fiveHourRemainingPct: 25,
-      weeklyRemainingPct: 90,
-      fiveHourResetsInSec: 3600,
-      weeklyResetsInSec: 86400,
-      pressure: 'low',
-      recommendedMaxEffort: 'high',
-      advisory: reviewReceipt.quotaAdvisory,
-      policy: DEFAULT_QUOTA_POLICY,
-    });
-
-    usedQuota = 90;
-    const job = await call('codex_dispatch', { scopeKey: 'quota-execute', cwd: repoDir });
-    const collected = await call('codex_collect', { jobId: job.jobId });
-    assert.equal(effortUsed, 'high');
-    assert.equal(collected.quotaPressure, 'critical');
-    await review('ultra');
-    assert.equal(effortUsed, 'ultra');
-  });
-
-  it('persists a custom quota policy and routes Auto dispatches to the configured model under low quota', async () => {
-    const policy = {
-      codexLowQuotaPct: 40,
-      codexCriticalQuotaPct: 15,
-      codexFallbackModel: 'gpt-6-luna',
-      codexFallbackEffort: 'low',
-      agyLowQuotaPct: 30,
-      agyFallbackSubagentModel: 'flash_lite',
-    };
+  it('discovers the latest catalog and preserves explicit routing at low quota', async () => {
     const calls = [];
-    turnBehavior = async ({ model, effort, threadId }) => {
-      calls.push({ model, effort, threadId });
-      return { threadId: threadId || `thread_${model}`, assistantText: 'Finished.' };
+    let releaseTurn;
+    const turnGate = new Promise((resolve) => { releaseTurn = resolve; });
+    turnBehavior = async ({ model, effort }) => {
+      calls.push({ model, effort });
+      await turnGate;
+      return { threadId: 'thr_routing', assistantText: 'Review completed.' };
     };
     const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).structuredContent;
-    const dispatch = async (args = {}) => {
-      const { jobId } = await call('codex_dispatch', { scopeKey: 'quota-policy', cwd: repoDir, effort: 'auto', ...args });
-      return call('codex_collect', { jobId });
-    };
-    const prefs = await call('app_set_preferences', { quotaPolicy: policy });
-    assert.deepEqual(prefs.config.quotaPolicy, policy);
-
-    usedQuota = 25;
-    const original = await dispatch();
-    assert.equal(original.threadId, 'thread_gpt-6.2-sol');
-    assert.deepEqual(calls.at(-1), { model: 'gpt-6.2-sol', effort: 'medium', threadId: null });
-
-    usedQuota = 65;
-    const state = await call('app_get_state');
-    assert.equal(state.quota.fiveHour.remainingPercent, 35);
-    assert.deepEqual(state.quota.policy, policy);
-    assert.equal(state.models.selected, 'gpt-6.2-sol');
+    usedQuota = 95;
+    await call('app_set_preferences', { routingProfile: 'saver' });
     const status = await call('codex_manage', { action: 'status' });
-    assert.equal(status.quota.pressure, 'low');
-    assert.deepEqual(status.quota.policy, policy);
-    assert.match(status.quota.advisory, /gpt-6-luna/);
+    assert.deepEqual(status.routing, { profile: 'saver', profiles: ['balanced', 'quality', 'saver'] });
+    assert.equal(status.models.latestSol, 'gpt-6.2-sol');
+    assert.equal(status.models.latestAstra, 'gpt-6.3-astra');
+    assert.equal(status.models.defaultModel, status.models.latestSol);
+    assert.equal(status.models.cliDefaultModel, status.models.latestAstra);
+    assert.ok(status.models.available.find(({ id }) => id === status.models.latestAstra).supportedEfforts.some(({ id }) => id === 'xhigh'));
+    assert.deepEqual(status.agyModels.preferredCliModels, ['gemini-4-hydrogen-high', 'gemini-4-neon-high']);
+    assert.deepEqual(status.agyModels.avoidedFamilies, ['carbon']);
+    assert.deepEqual(status.quota, {
+      source: 'official', fiveHourRemainingPct: 5, weeklyRemainingPct: 90,
+      fiveHourResetsInSec: 3600, weeklyResetsInSec: 86400,
+    });
 
-    const completeTurn = turnBehavior;
-    let releaseTurn;
-    const runningTurn = new Promise((resolve) => { releaseTurn = resolve; });
-    turnBehavior = async (args) => {
-      await runningTurn;
-      return completeTurn(args);
-    };
-    const pending = await call('codex_dispatch', { scopeKey: 'quota-policy', cwd: repoDir, effort: 'auto' });
+    const pending = await call('codex_dispatch', {
+      scopeKey: 'model-routing', cwd: repoDir, effort: 'xhigh', model: status.models.latestAstra,
+      routingReason: ' Multi-round\n   diagnosis ',
+    });
+    const reason = 'Multi-round diagnosis';
     try {
-      const persisted = bridge.stateStore.getActiveJobs().find((row) => row.jobId === pending.jobId);
-      assert.equal(persisted.family, 'codex');
-      assert.equal(persisted.requestedModel, 'gpt-6.2-sol');
-      assert.equal(persisted.resolvedModel, 'gpt-6-luna');
-      assert.equal(persisted.requestedEffort, 'auto');
-      assert.equal(persisted.effort, 'low');
-      assert.equal(persisted.fallbackApplied, true);
-      assert.match(persisted.fallbackReason, /Low Codex quota/);
-      const active = (await call('app_get_state')).activeJobs.find((row) => row.jobId === pending.jobId);
-      assert.equal(active.status, 'running');
-      assert.equal(active.fallbackReason, persisted.fallbackReason);
-      assert.equal(active.fallbackApplied, true);
+      assert.equal(pending.routingReason, reason);
+      const persisted = bridge.stateStore.getActiveJobs().find(({ jobId }) => jobId === pending.jobId);
+      const state = await call('app_get_state');
+      const active = state.activeJobs.find(({ jobId }) => jobId === pending.jobId);
+      for (const job of [persisted, active]) {
+        assert.equal(job.model, status.models.latestAstra);
+        assert.equal(job.effort, 'xhigh');
+        assert.equal(job.routingReason, reason);
+        assert.equal(Object.hasOwn(job, 'fallbackApplied'), false);
+      }
     } finally {
       releaseTurn();
-      turnBehavior = completeTurn;
     }
-    const routed = await call('codex_collect', { jobId: pending.jobId });
-    assert.deepEqual(calls.at(-1), { model: 'gpt-6-luna', effort: 'low', threadId: null });
-    assert.equal(routed.quotaPressure, 'low');
-    assert.match(routed.quotaAdvisory, /gpt-6-luna/);
-    const metric = bridge.stateStore.readMetrics().find((row) => row.jobId === routed.jobId);
-    assert.equal(metric.family, 'codex');
-    assert.equal(metric.requestedModel, 'gpt-6.2-sol');
-    assert.equal(metric.resolvedModel, 'gpt-6-luna');
-    assert.equal(metric.requestedEffort, 'auto');
-    assert.equal(metric.fallbackApplied, true);
-    assert.match(metric.fallbackReason, /Low Codex quota.*model gpt-6\.2-sol → gpt-6-luna.*effort medium → low/);
-    assert.match(fs.readFileSync(routed.reportPath, 'utf8'), /- \*\*Quota Fallback\*\*: Low Codex quota/);
-    const recent = (await call('app_get_state')).recentRuns.find((row) => row.jobId === routed.jobId);
-    assert.equal(recent.family, 'codex');
-    assert.equal(recent.model, 'gpt-6-luna');
-    assert.equal(recent.effort, 'low');
-    assert.equal(recent.requestedModel, metric.requestedModel);
-    assert.equal(recent.resolvedModel, metric.resolvedModel);
-    assert.equal(recent.fallbackApplied, true);
-    assert.equal(recent.fallbackReason, metric.fallbackReason);
+    const receipt = await call('codex_collect', { jobId: pending.jobId });
+    const metric = bridge.stateStore.readMetrics().find(({ jobId }) => jobId === pending.jobId);
+    const state = await call('app_get_state');
+    const recent = state.recentRuns.find(({ jobId }) => jobId === pending.jobId);
+    for (const run of [metric, recent]) {
+      assert.equal(run.routingReason, reason);
+      assert.equal(run.model, status.models.latestAstra);
+      assert.equal(run.effort, 'xhigh');
+      assert.equal(Object.hasOwn(run, 'requestedModel'), false);
+      assert.equal(Object.hasOwn(run, 'fallbackReason'), false);
+    }
+    assert.match(fs.readFileSync(receipt.reportPath, 'utf8'), /- \*\*Routing Reason\*\*: Multi-round diagnosis/);
+    assert.equal(receipt.quotaPressure, undefined);
+    assert.deepEqual(calls[0], { model: status.models.latestAstra, effort: 'xhigh' });
 
-    const effortOnly = await dispatch({ model: 'gpt-6.2-sol' });
-    assert.equal(calls.at(-1).model, 'gpt-6.2-sol');
-    assert.match(bridge.stateStore.readMetrics().find((row) => row.jobId === effortOnly.jobId).fallbackReason,
-      /^Low Codex quota: effort medium → low$/);
+    for (const effort of [undefined, 'auto', 'none', 'low']) {
+      const review = await call('codex_review', { cwd: repoDir, effort, routingReason: '  ' });
+      assert.equal(review.status, 'succeeded');
+      assert.deepEqual(calls.at(-1), { model: status.models.latestSol, effort: 'medium' });
+      assert.equal(bridge.stateStore.readMetrics().find(({ jobId }) => jobId === review.jobId).routingReason, null);
+    }
+    const highOnly = await call('codex_review', { cwd: repoDir, model: status.models.latestAstra });
+    assert.equal(highOnly.status, 'succeeded');
+    assert.deepEqual(calls.at(-1), { model: status.models.latestAstra, effort: 'high' });
+    const lowOnly = await call('codex_review', { cwd: repoDir, model: 'gpt-6-luna', effort: 'low' });
+    assert.equal(lowOnly.status, 'succeeded');
+    assert.deepEqual(calls.at(-1), { model: 'gpt-6-luna', effort: 'medium' });
 
-    const explicit = await dispatch({ model: 'gpt-6.2-sol', effort: 'xhigh' });
-    const explicitMetric = bridge.stateStore.readMetrics().find((row) => row.jobId === explicit.jobId);
-    assert.equal(explicitMetric.fallbackApplied, false);
-    assert.equal(explicitMetric.fallbackReason, null);
-    assert.doesNotMatch(fs.readFileSync(explicit.reportPath, 'utf8'), /Quota Fallback/);
+    const sync = await call('codex_run', {
+      scopeKey: 'sync-routing', cwd: repoDir, model: status.models.latestSol, effort: 'high',
+      routingReason: 'Read-only reconnaissance', objective: 'Inspect routing options',
+    });
+    assert.equal(sync.status, 'succeeded');
+    assert.deepEqual(calls.at(-1), { model: status.models.latestSol, effort: 'high' });
+    assert.match(fs.readFileSync(sync.reportPath, 'utf8'), /Routing Reason.*Read-only reconnaissance/);
 
-    await call('app_set_preferences', { quotaPolicy: { codexFallbackEffort: 'medium' } });
-    usedQuota = 85;
-    const critical = await dispatch();
-    assert.equal(critical.quotaPressure, 'critical');
-    assert.equal(calls.at(-1).model, 'gpt-6.2-sol');
-    assert.equal(calls.at(-1).effort, 'medium');
+    for (const name of ['codex_run', 'codex_dispatch', 'codex_review']) {
+      const invalid = await client.callTool({ name, arguments: {
+        scopeKey: 'invalid-reason', cwd: repoDir, routingReason: 'x'.repeat(121),
+      } });
+      assert.equal(invalid.isError, true);
+    }
+    usedQuota = 25;
+    await call('app_set_preferences', { routingProfile: 'balanced' });
+  });
+
+  it('requires an explicit choice when the CLI advertises Astra and no Sol', async () => {
+    const call = async (name, args) => (await client.callTool({ name, arguments: args })).structuredContent;
+    let turnCount = 0;
+    turnBehavior = async () => {
+      turnCount += 1;
+      return { threadId: 'thr_astra', assistantText: 'Architecture reviewed.' };
+    };
+    try {
+      onlyAstra = true;
+      await call('app_control', { action: 'refresh_models' });
+      const blocked = await call('codex_review', { cwd: repoDir });
+      assert.equal(blocked.status, 'blocked');
+      assert.equal(turnCount, 0);
+      const explicit = await call('codex_review', { cwd: repoDir, model: 'gpt-6.3-astra', effort: 'xhigh' });
+      assert.equal(explicit.status, 'succeeded');
+      assert.equal(turnCount, 1);
+    } finally {
+      onlyAstra = false;
+      await call('app_control', { action: 'refresh_models' });
+    }
   });
 
   it('unifies Superagent, active workers, and recent runs while generating native AGY reports', async () => {
@@ -647,7 +611,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     const liveRecord = upsertAgySubagent(dataDir, conversationId, {
       childConversationId: 'child-monitor-live', logPath: childPath,
       role: '[Flash] Audit setup', cleanRole: 'Audit setup', typeName: 'reviewer',
-      requestedModel: 'flash', objective: 'Check local setup', status: 'running', startedAtMs: now - 1000,
+      requestedModel: 'flash', routingReason: 'Independent audit', objective: 'Check local setup', status: 'running', startedAtMs: now - 1000,
     });
     const planner = {
       type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-tiered-high',
@@ -656,10 +620,10 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     };
     fs.writeFileSync(childPath, `${JSON.stringify(planner)}\n`);
     store.upsertActiveJob({
-      jobId: 'codex-monitor-active', conversationId, scopeKey: 'Fix quota fallback',
+      jobId: 'codex-monitor-active', conversationId, scopeKey: 'Diagnose worker routing',
       startedAt: new Date(now - 5000).toISOString(), status: 'running',
-      family: 'codex', model: 'gpt-6-luna', requestedModel: 'gpt-6.2-sol', resolvedModel: 'gpt-6-luna',
-      effort: 'low', fallbackApplied: true, fallbackReason: 'Low Codex quota',
+      family: 'codex', model: 'gpt-6.2-sol', resolvedModel: 'gpt-6.2-sol',
+      effort: 'medium', routingReason: 'Standard engineering',
     });
     store.upsertActiveJob({
       jobId: 'codex-monitor-uncollected', conversationId, status: 'succeeded', collected: false,
@@ -686,25 +650,22 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
       assert.equal(agy.requestedModel, 'flash');
       assert.equal(agy.resolvedModel, agy.model);
       assert.equal(agy.effort, null);
-      assert.equal(agy.fallbackApplied, false);
-      assert.equal(agy.fallbackReason, null);
+      assert.equal(agy.routingReason, 'Independent audit');
       assert.equal(agy.logUri, pathToFileURL(childPath).href);
       assert.equal(agy.diffUri, null);
       assert.equal(agy.reportUri, null);
       assert.deepEqual(agy.reasoningLines, ['Checking configuration defaults']);
       assert.deepEqual(agy.timeline, ['view_file settings.json']);
       assert.deepEqual(agy.liveUsage, { inputTokens: 100, cachedInputTokens: 50, outputTokens: 8 });
-      assert.equal(codex.model, 'gpt-6-luna');
-      assert.equal(codex.resolvedModel, 'gpt-6-luna');
-      assert.equal(codex.requestedModel, 'gpt-6.2-sol');
-      assert.equal(codex.fallbackApplied, true);
-      assert.equal(codex.fallbackReason, 'Low Codex quota');
+      assert.equal(codex.model, 'gpt-6.2-sol');
+      assert.equal(codex.resolvedModel, 'gpt-6.2-sol');
+      assert.equal(codex.routingReason, 'Standard engineering');
 
       const status = await call('codex_manage', { action: 'status' });
       assert.deepEqual(status.superagent, state.superagent);
       assert.ok(status.activeJobs.some((job) => job.jobId === liveRecord.jobId && job.family === 'agy'));
       assert.ok(status.activeJobs.some((job) => job.jobId === codex.jobId && job.family === 'codex'
-        && job.model === 'gpt-6-luna' && job.effort === 'low' && job.fallbackApplied));
+        && job.model === 'gpt-6.2-sol' && job.effort === 'medium' && job.routingReason === 'Standard engineering'));
 
       fs.appendFileSync(childPath, `${JSON.stringify({
         type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Configuration checked.', created_at: new Date().toISOString(),
@@ -721,13 +682,12 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
       assert.equal(agyRun.resolvedModel, agyRun.model);
       assert.equal(agyRun.effort, null);
       assert.equal(agyRun.hitRate, 0.5);
-      assert.equal(agyRun.fallbackApplied, false);
+      assert.equal(agyRun.routingReason, 'Independent audit');
       assert.equal(agyRun.logUri, agy.logUri);
       assert.equal(legacyRun.family, 'codex');
       assert.equal(legacyRun.jobId, 'codex-history-7');
-      assert.equal(legacyRun.requestedModel, null);
       assert.equal(legacyRun.resolvedModel, null);
-      assert.equal(legacyRun.fallbackApplied, false);
+      assert.equal(legacyRun.routingReason, null);
       assert.equal(completed.recentRuns.at(-1).jobId, 'codex-history-1');
       assert.match(agyRun.reportUri, /\.md$/);
       const report = fs.readFileSync(fileURLToPath(agyRun.reportUri), 'utf8');
@@ -779,23 +739,9 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.ok(domainThreads.some((t) => t.conversationId === 'conv-session-2'));
   });
 
-  it('streams live reasoning, timeline, output preview, and token usage on activeJobs and supports Auto (Codex Default) model', async () => {
+  it('streams live reasoning, timeline, output preview, and token usage on activeJobs', async () => {
     const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).structuredContent;
 
-    // 1. Verify Auto (Codex Default) model selection via selectedModel: null
-    await call('app_set_preferences', { selectedModel: 'gpt-6-luna' });
-    let state = await call('app_get_state');
-    assert.equal(state.models.pinned, 'gpt-6-luna');
-    assert.equal(state.models.selected, 'gpt-6-luna');
-    assert.equal(state.models.defaultModel, 'gpt-6.2-sol');
-
-    await call('app_set_preferences', { selectedModel: null });
-    state = await call('app_get_state');
-    assert.equal(state.models.pinned, null);
-    assert.equal(state.models.defaultModel, 'gpt-6.2-sol');
-    assert.equal(state.models.selected, 'gpt-6.2-sol');
-
-    // 2. Verify live activeJobs telemetry while a job is still running
     let releaseTurn;
     const turnGate = new Promise((resolve) => { releaseTurn = resolve; });
     let eventsEmitted;
@@ -856,26 +802,20 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     releaseTurn();
     await call('codex_collect', { jobId: disp.jobId });
 
-    // 3. Verify codex_manage get_config / set_config global config sync and cancel regression
     const cfgBefore = await call('codex_manage', { action: 'get_config' });
     assert.equal(cfgBefore.ok, true);
-    assert.equal(cfgBefore.config.selectedModel, null);
+    assert.equal(cfgBefore.config.routingProfile, 'balanced');
     assert.equal(cfgBefore.models.defaultModel, 'gpt-6.2-sol');
+    assert.equal(cfgBefore.models.latestAstra, 'gpt-6.3-astra');
+    assert.deepEqual(cfgBefore.agyModels.avoidedFamilies, ['carbon']);
 
-    const cfgSet = await call('codex_manage', {
-      action: 'set_config',
-      selectedModel: 'gpt-6-luna',
-      defaultEffort: 'high',
-      quotaPolicy: { codexLowQuotaPct: 20, agyFallbackSubagentModel: 'pro' },
-    });
+    const cfgSet = await call('codex_manage', { action: 'set_config', routingProfile: 'quality' });
     assert.equal(cfgSet.ok, true);
-    assert.equal(cfgSet.config.selectedModel, 'gpt-6-luna');
-    assert.equal(cfgSet.config.defaultEffort, 'high');
-    assert.equal(cfgSet.config.quotaPolicy.codexLowQuotaPct, 20);
-    assert.equal(cfgSet.config.quotaPolicy.agyFallbackSubagentModel, 'pro');
-
-    const cfgResetAuto = await call('codex_manage', { action: 'set_config', selectedModel: 'auto' });
-    assert.equal(cfgResetAuto.config.selectedModel, null);
+    assert.equal(cfgSet.config.routingProfile, 'quality');
+    assert.deepEqual(cfgSet.routing, { profile: 'quality', profiles: ['balanced', 'quality', 'saver'] });
+    assert.deepEqual((await call('app_get_state')).routing, cfgSet.routing);
+    assert.deepEqual((await call('codex_manage', { action: 'get_config' })).config, cfgSet.config);
+    await call('codex_manage', { action: 'set_config', routingProfile: 'balanced' });
 
     // Verify cancel on a running job succeeds cleanly without ReferenceError
     let releaseCancelTurn;
