@@ -57,7 +57,14 @@ agy-orch gateway threshold 25
 agy-orch gateway serve --public-url https://YOUR-TUNNEL-HOST
 ```
 
-Quote globs so Git expands them against tracked files. Both slash styles work. In Gemini, call `project_context` to get the project ID and scope mode, then call `project_tree` for paths and byte counts. The tree filters secret paths, returns up to 200 entries by default and 500 at most, and accepts a relative path prefix.
+Quote globs so Git expands them against tracked files. Both slash styles work. In Gemini, `project_context` returns `{ projectId, scopeMode, targetFiles, allowedVerifyCommands, git: { branch, headShort, clean } | null, pendingWorktrees, awaitingApprovals }`.
+
+The gateway also exposes four zero-quota read-only inspection tools:
+
+- `project_tree`: lists tracked paths and byte counts (filtering secret paths; 200 entries by default, 500 max; supports a relative `prefix`).
+- `project_search({ projectId, query, regex?, caseSensitive?, prefix?, limit? })`: searches tracked files in registered scope (excluding secrets and binaries), returning relative paths, line/column numbers, match counts, and sanitized single-line previews (`<=120` chars, paths/URLs/credentials redacted).
+- `project_tasks({ projectId?, status?, limit? })`: lists recent tasks and `pending_review` worktrees across Gemini chat sessions so users do not have to memorize task IDs.
+- `project_git_status({ projectId, commitLimit? })`: returns branch, short HEAD, clean/dirty counts, scoped changed relative paths, and recent commit titles (no diff source or absolute paths).
 
 ## Run a task
 
@@ -73,7 +80,9 @@ Before submitting a task, call `quota_status` for the shared routing profile, li
 
 `worker: "auto"` is the default when the caller leaves the worker unspecified. The gateway compares the lower of the five-hour and weekly remaining percentages for each pool. Codex wins ties and is used when telemetry is incomplete and its circuit is available. An eligible AGY pool can handle work when Codex is cooling down. You can also select `codex` or `agy` explicitly.
 
-Gemini receives a task ID after validation. `gateway_task_status` waits up to 15 seconds by default for completion or approval. Set `waitSec` to 0 for immediate status or up to 25 for a longer wait. The same project and task IDs retrieve the saved result from another chat.
+Gemini receives a task ID after validation. `gateway_task_status` waits up to 15 seconds by default for completion or approval. Set `waitSec` to 0 for immediate status or up to 25 for a longer wait. Use the same project and task IDs (or discover them via `project_tasks`) to retrieve saved results from another chat.
+
+Up to 3 tasks run concurrently by default: read tasks and write tasks on disjoint `targetFiles` execute in parallel (for example, Codex and AGY at the same time), while tasks with overlapping `targetFiles` or targeting the same worktree automatically serialize behind the active task.
 
 Unattended AGY work requires both the Gemini five-hour and weekly remaining percentages to exceed the threshold. If either reading is missing or low, run `agy-orch gateway pending` to see the task ID, project, objective, files, account and approval reason. Run `agy-orch gateway approve TASK_ID` to print the details and approve immediately. The gateway rechecks quota before dispatch. An approved task with an exhausted window returns the available reset time. A Codex rate limit leaves the affected task in a rate-limited state. You can ask Gemini to make a new request when ready.
 
@@ -91,7 +100,7 @@ agy-orch gateway merge TASK_ID
 agy-orch gateway discard TASK_ID
 ```
 
-The gateway launches verification without a shell, with a minimal environment, offline settings for common tooling, and a 60-second timeout. Verification runs project code using local tools and dependencies available in the worktree. Gemini receives the exit status and a short result message. A failing test leaves the patch pending for review or revision.
+The gateway launches verification without a shell, with a minimal environment, offline settings for common tooling, and a 60-second timeout. During worker writes, worktrees remain strictly isolated without main-checkout `node_modules` links; during the offline `verifyCommand` phase only, main-repo `node_modules` (including 1-level subpackages) are temporarily mounted and guaranteed unlinked before post-verify integrity checks. On verification failure, `verifyOutputSummary` includes a balanced, sanitized failure tail (`<=1200` chars, absolute paths/URLs/credentials redacted) so Gemini can diagnose and continue via `resumeTaskId` while the patch remains pending.
 
 Use `resumeTaskId` on a new write task to continue from the latest pending task for the worktree. An empty target list reuses the preceding task's targets. Either worker can take the next round. Use the latest task ID for local diff, merge, or discard. A conflicting merge exits unsuccessfully and preserves the worktree for further review.
 
@@ -101,4 +110,4 @@ State defaults to `~/.gemini-codex-gateway`. Use the same `--data-dir` for local
 
 Gateway Codex reviews select a named read-only permission profile rooted at the task's temporary snapshot. The installed Codex CLI must support named filesystem permission profiles (verified against 0.175.0). The app-server confirms the selected profile before the turn starts. The exec fallback starts a fresh ephemeral review with strict configuration checking.
 
-The remote tools return relative paths, status, and short summaries. Review, merge, and discard of worktree patches take place on the local CLI. Use only source files you intend to share with the selected CLI provider. One pairing authorizes a single operator for the configured projects.
+The remote tools return relative paths, status, and short summaries. `approve`, `diff`, `merge`, and `discard` remain strictly local CLI commands for review and patch application. Use only source files you intend to share with the selected CLI provider. One pairing authorizes a single operator for the configured projects.

@@ -30,7 +30,7 @@ export function makeMcpServer(tasks) {
   }, () => result({ message: 'Gemini Gateway is connected.' }));
   if (!tasks) return server;
   server.registerTool('project_context', {
-    description: 'List locally registered projects and their scope mode. Use project_tree to discover tracked paths.',
+    description: 'List project scopes, verification commands, Git state, pending worktrees and local approvals.',
     inputSchema: { projectId: projectId.optional() },
     annotations: readOnly,
   }, (args) => result({ projects: tasks.projects(args?.projectId) }));
@@ -39,6 +39,23 @@ export function makeMcpServer(tasks) {
     inputSchema: { projectId, prefix: z.string().max(240).optional(), limit: z.number().int().min(1).max(500).optional() },
     annotations: readOnly,
   }, ({ projectId, ...options }) => result(tasks.projectTree(projectId, options)));
+  const limit = z.number().int().min(1).max(100).optional();
+  server.registerTool('project_search', {
+    description: 'Search scoped tracked text files locally without model quota. Positions are one-based.',
+    inputSchema: { projectId, query: z.string().min(1), regex: z.boolean().optional(),
+      caseSensitive: z.boolean().optional(), prefix: z.string().max(240).optional(), limit },
+    annotations: readOnly,
+  }, ({ projectId, ...options }) => result(tasks.projectSearch(projectId, options)));
+  server.registerTool('project_tasks', {
+    description: 'List recent tasks locally without model quota. Filter by project or status, including pending_review.',
+    inputSchema: { projectId: projectId.optional(), status: z.string().min(1).optional(), limit },
+    annotations: readOnly,
+  }, (options) => result(tasks.listTasks(options)));
+  server.registerTool('project_git_status', {
+    description: 'Read Git status, scoped changed paths and recent commits locally without model quota.',
+    inputSchema: { projectId, commitLimit: z.number().int().min(1).max(20).optional() },
+    annotations: readOnly,
+  }, ({ projectId, ...options }) => result(tasks.projectGitStatus(projectId, options)));
   server.registerTool('submit_task', {
     description: 'Queue a read-only review or isolated worktree edit. Reuse the request ID only to retry the same request.',
     inputSchema: {

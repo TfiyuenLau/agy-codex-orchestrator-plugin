@@ -15,9 +15,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createStateStore } from '../../packages/core/state-store.mjs';
 import { buildCodexCatalogSummary } from '../../packages/core/model-routing.mjs';
 import { createApp, makeMcpServer } from '../server.mjs';
-import { createStore, readProjectFiles, validateVerifyCommand } from '../store.mjs';
+import { createStore, readProjectFiles, sanitizeGatewayText, validateVerifyCommand } from '../store.mjs';
 import { createTasks, selectAutoWorker } from '../tasks.mjs';
-import { createWorkers, runCodexReview, WorkerError } from '../workers.mjs';
+import { createWorkers, runAllowedVerifyCommand, runCodexReview, WorkerError } from '../workers.mjs';
 import { bridgeEntry } from '../paths.mjs';
 import { acquireLock, startCloudflared } from '../cli.mjs';
 import { createOAuth } from '../oauth.mjs';
@@ -82,6 +82,17 @@ test('exposes routing and validates task routing fields through offline MCP', as
   await mcp.connect(serverTransport);
   await client.connect(clientTransport);
   const call = (name, args = {}) => client.callTool({ name, arguments: args });
+  const quotaSpy = t.mock.method(workers, 'codexQuota');
+  const agySpy = t.mock.method(workers, 'agyQuota');
+  for (const name of ['project_search', 'project_tasks', 'project_git_status']) {
+    assert.equal((await client.listTools()).tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);
+  }
+  assert.equal((await call('project_search', { projectId: 'test', query: 'PRIVATE' })).structuredContent.totalMatches, 1);
+  assert.equal((await call('project_tasks')).structuredContent.total, 0);
+  assert.deepEqual((await call('project_git_status', { projectId: 'test' })).structuredContent.changedPaths, ['source.txt']);
+  assert.equal((await call('project_tasks', { limit: 101 })).isError, true);
+  assert.equal((await call('project_git_status', { projectId: 'test', commitLimit: 0 })).isError, true);
+  assert.equal(quotaSpy.mock.callCount() + agySpy.mock.callCount(), 0);
   const quota = (await call('quota_status')).structuredContent;
   assert.equal(quota.routingProfile, 'quality');
   assert.deepEqual(quota.agy.recommendedModels, ['gemini-4-hydrogen-high', 'gemini-4-neon-high']);
@@ -248,11 +259,16 @@ test('requires OAuth with PKCE and exposes only gateway tools over HTTP', async 
   t.after(() => client.close());
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), [
-    'gateway_ping', 'gateway_task_status', 'project_context', 'project_tree', 'quota_status', 'submit_task', 'task_status',
+    'gateway_ping', 'gateway_task_status', 'project_context', 'project_git_status', 'project_search', 'project_tasks',
+    'project_tree', 'quota_status', 'submit_task', 'task_status',
   ]);
   assert.equal((await client.callTool({ name: 'gateway_ping' })).structuredContent.message, 'Gemini Gateway is connected.');
   const context = await client.callTool({ name: 'project_context', arguments: { projectId: 'test' } });
-  assert.deepEqual(context.structuredContent.projects, [{ projectId: 'test', scopeMode: 'files', targetFiles: ['source.txt'] }]);
+  const [registered] = context.structuredContent.projects;
+  assert.deepEqual(registered, { projectId: 'test', scopeMode: 'files', targetFiles: ['source.txt'],
+    allowedVerifyCommands: store.getProject('test').allowedVerifyCommands,
+    git: { branch: registered.git.branch, headShort: '', clean: false }, pendingWorktrees: [], awaitingApprovals: [] });
+  assert.ok(registered.git.branch);
   const tree = await client.callTool({ name: 'project_tree', arguments: { projectId: 'test', prefix: 'source', limit: 1 } });
   assert.deepEqual(tree.structuredContent.files.map(({ path: name }) => name), ['source.txt']);
   assert.equal(tools.find(({ name }) => name === 'project_tree').annotations.readOnlyHint, true);
@@ -462,6 +478,7 @@ test('write tasks verify offline, resume across workers, and support local revie
       assert.equal(process.env.HTTPS_PROXY, undefined);
       assert.equal(process.env.npm_config_offline, 'true');
       assert.ok(fs.existsSync('.git'));
+      assert.ok(fs.lstatSync('node_modules').isSymbolicLink());
       assert.notEqual(fs.readFileSync('conflict.txt', 'utf8').trim(), 'worker conflict');
     });
   `);
@@ -470,6 +487,7 @@ test('write tasks verify offline, resume across workers, and support local revie
     'commit-tree', git('write-tree'), '-m', 'Test baseline');
   git('update-ref', 'HEAD', baseline);
   store.registerProject('test', repo, []);
+  fs.mkdirSync(path.join(repo, 'node_modules'));
   const initialSecret = process.env.GATEWAY_VERIFY_SECRET;
   process.env.GATEWAY_VERIFY_SECRET = 'local credential';
   t.after(() => {
@@ -497,6 +515,7 @@ test('write tasks verify offline, resume across workers, and support local revie
       assert.equal(args.routingReason, 'Scoped worktree edit');
       assert.deepEqual(args.targetFiles, ['large.txt', 'new file.txt']);
       codexPath = args.cwd;
+      assert.equal(fs.existsSync(path.join(codexPath, 'node_modules')), false);
       assert.notEqual(codexPath, repo);
       fs.appendFileSync(path.join(codexPath, 'large.txt'), 'codex\n');
       fs.writeFileSync(path.join(codexPath, 'new file.txt'), 'created\n');
@@ -506,6 +525,7 @@ test('write tasks verify offline, resume across workers, and support local revie
       async readQuota() { return { gemini: { fiveHourRemainingPct: 80, weeklyRemainingPct: 78 } }; },
       async write({ objective, cwd, targetFiles, model }) {
         agyPaths.push(cwd);
+        assert.equal(fs.existsSync(path.join(cwd, 'node_modules')), false);
         if (objective === 'Resume edits') {
           assert.equal(model, 'gemini-4-neon-high');
           assert.equal(cwd, codexPath);
@@ -836,4 +856,213 @@ test('Quick Tunnel handles chunked output on either stream, missing executables,
     await tunnel.stop();
     if (child.exitCode == null) assert.ok(killed);
   }
+});
+
+test('resumed writes serialize by worktree and inherited files under a custom concurrency limit', async (t) => {
+  const { store, workers } = fixture(t);
+  const id = 'T-0000000000000001';
+  store.putTask({ id, projectId: 'test', status: 'completed', worktreeId: id, worktreePath: 'isolated',
+    worktreeStatus: 'pending_review', targetFiles: ['old.txt'], worktreeTargetFiles: ['old.txt', 'shared.txt'] });
+  const started = [];
+  const finish = {};
+  workers.write = ({ task, setWorktree }) => new Promise((resolve) => {
+    if (task.worktreePath) setWorktree({ worktreePath: task.worktreePath });
+    started.push(task.objective);
+    finish[task.objective] = () => resolve({ summary: 'done' });
+  });
+  const tasks = createTasks({ store, workers, account: 'default', maxConcurrency: 2 });
+  const submit = (name, resumeTaskId) => tasks.submit({ ...input, worker: 'codex', mode: 'write',
+    requestId: name, objective: name, targetFiles: [name + '.txt'], resumeTaskId });
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  submit('first', id);
+  await tick();
+  const second = submit('second', id);
+  submit('shared');
+  submit('other');
+  submit('last');
+  await tick();
+  assert.deepEqual(started, ['first', 'other']);
+  finish.first();
+  await tick();
+  assert.equal(started.at(-1), 'second');
+  finish.other();
+  await tick();
+  assert.equal(started.at(-1), 'last');
+  finish.last();
+  finish.second();
+  await tick();
+  assert.equal(started.at(-1), 'shared');
+  finish.shared();
+  await tasks.drained();
+  assert.equal(tasks.status('test', second.taskId).status, 'completed');
+  assert.equal(submit('second', id).taskId, second.taskId);
+  assert.deepEqual(store.listPendingWorktrees().map((task) => task.id), [second.taskId]);
+});
+
+
+test('verification mounts only missing dependencies and cleans up on success, failure and abort', async (t) => {
+  const { repo, folder } = fixture(t);
+  const cwd = path.join(folder, 'isolated');
+  for (const sub of ['', 'pkg', 'existing']) {
+    fs.mkdirSync(path.join(repo, sub, 'node_modules', '.bin'), { recursive: true });
+    fs.mkdirSync(path.join(cwd, sub), { recursive: true });
+  }
+  fs.mkdirSync(path.join(cwd, 'existing/node_modules'));
+  const project = { allowedVerifyCommands: ['node check.cjs'] };
+  const run = (signal) => runAllowedVerifyCommand(project, 'node check.cjs', cwd, signal, { projectRoot: repo });
+  const check = () => {
+    for (const sub of ['', 'pkg']) assert.equal(fs.lstatSync(path.join(cwd, sub, 'node_modules'), { throwIfNoEntry: false }), undefined);
+    assert.ok(fs.lstatSync(path.join(cwd, 'existing/node_modules')).isDirectory());
+  };
+  const script = path.join(cwd, 'check.cjs');
+  fs.writeFileSync(script, [
+    "const fs = require('fs'), path = require('path'), assert = require('assert');",
+    "for (const sub of ['', 'pkg']) {",
+    "  assert(fs.lstatSync(path.join(sub, 'node_modules')).isSymbolicLink());",
+    "  assert(process.env.PATH.split(path.delimiter).includes(path.resolve(sub, 'node_modules/.bin')));",
+    "}",
+    "assert.equal(process.env.NODE_PATH, path.resolve('node_modules'));",
+  ].join('\n'));
+  const success = await run();
+  assert.ok(success.verifyPassed, success.verifyOutputSummary);
+  check();
+  fs.appendFileSync(script, [
+    "console.log('Assertion failed: expected 42', process.cwd(), process.env.TEMP);",
+    "console.log('noise\\n'.repeat(800));",
+    "console.error('Error: missing module TOKEN=hidden https://private.example', require('fs').realpathSync('node_modules'));",
+    "process.exitCode = 2;",
+  ].join('\n'));
+  const { verifyOutputSummary: summary } = await run();
+  assert.match(summary, /^Verification failed \(exit code 2\)\./);
+  assert.match(summary, /expected 42/);
+  assert.match(summary, /missing module/);
+  assert.doesNotMatch(summary, /hidden|private|gateway-verify-|gemini-gateway-test-/);
+  assert.ok(summary.length <= 1200);
+  check();
+  assert.equal((await run(AbortSignal.abort())).verifyPassed, false);
+  check();
+});
+
+
+test('gateway sanitization removes credentials, links, PEM and local paths', () => {
+  const safe = sanitizeGatewayText([
+    'Bearer hidden sk-hidden ghp_hidden AIzahidden https://hidden.example /home/hidden C:\\hidden\\path',
+    'API_KEY=hidden MY_TOKEN: hidden DB_SECRET="hidden text" PASSWORD=hidden',
+    '-----BEGIN PRIVATE KEY-----\nhidden\n-----END PRIVATE KEY-----',
+    'local hidden folder',
+  ].join('\n'), ['local hidden folder']);
+  assert.doesNotMatch(safe, /hidden/);
+  assert.match(safe, /\[redacted\]/);
+});
+
+test('search counts scoped literal and regex hits, skips unsafe and non-text files and limits previews', (t) => {
+  const { store, repo } = fixture(t);
+  const write = (name, data) => fs.writeFileSync(path.join(repo, name), data);
+  write('source.txt', 'TOKEN=private Foo. foo.\nxx Foo. ' + 'x'.repeat(40000));
+  write('.env', 'Foo.');
+  write('untracked', 'Foo.');
+  write('binary', 'Foo.\0');
+  write('invalid', Buffer.from([70, 111, 111, 46, 255]));
+  write('oversized', 'Foo.' + 'a'.repeat(256 * 1024));
+  write('other', 'Foo.');
+  execFileSync('git', ['-C', repo, 'add', '--', 'binary', 'invalid', 'oversized', 'other']);
+  const result = store.searchProject('test', { query: 'foo.', limit: 1 });
+  assert.equal(result.totalMatches, 3);
+  assert.equal(result.filesMatched, 1);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.matches, [{ path: 'source.txt', line: 1, column: 15, preview: 'TOKEN=[redacted] Foo. foo.' }]);
+  store.registerProject('test', repo);
+  const all = store.searchProject('test', { query: 'F.o\\.', regex: true, caseSensitive: true });
+  assert.equal(all.filesMatched, 2);
+  assert.equal(all.totalMatches, 3);
+  assert.equal(all.matches.at(-1).preview.length, 120);
+  assert.equal(store.searchProject('test', { query: 'foo.', prefix: 'other' }).totalMatches, 1);
+  assert.throws(() => store.searchProject('test', { query: '[', regex: true }), /regular expression/);
+  assert.throws(() => store.searchProject('test', { query: 'x', prefix: '../' }), /prefix/);
+});
+
+test('Git status counts checkout changes but restricts paths and sanitizes history', (t) => {
+  const { store, repo } = fixture(t);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const baseline = git('-c', 'user.name=Gateway Test', '-c', 'user.email=test@local',
+    'commit-tree', git('write-tree'), '-m', 'TOKEN=hidden https://private.example ' + 'x'.repeat(180));
+  git('update-ref', 'HEAD', baseline);
+  const clean = store.getProjectGitStatus('test');
+  assert.equal(clean.clean, true);
+  assert.equal(clean.headShort, baseline.slice(0, 7));
+  assert.equal(clean.recentCommits[0].subject.length, 120);
+  assert.doesNotMatch(clean.recentCommits[0].subject, /private|hidden/);
+  fs.appendFileSync(path.join(repo, 'source.txt'), 'modified');
+  fs.appendFileSync(path.join(repo, '.env'), 'staged');
+  git('add', '--', '.env');
+  fs.writeFileSync(path.join(repo, 'other file'), 'new');
+  const status = store.getProjectGitStatus('test', { commitLimit: 1 });
+  assert.deepEqual([status.clean, status.stagedCount, status.modifiedCount, status.untrackedCount], [false, 1, 1, 1]);
+  assert.deepEqual(status.changedPaths, ['source.txt']);
+  store.registerProject('test', repo);
+  assert.deepEqual(store.getProjectGitStatus('test').changedPaths.sort(), ['other file', 'source.txt']);
+});
+
+test('concurrency defaults to three, bypasses conflicting writes and drains through the last queued job', async (t) => {
+  const { workers, store } = fixture(t);
+  const started = [];
+  const finish = {};
+  const hold = (task) => new Promise((resolve) => {
+    started.push(task.objective);
+    finish[task.objective] = () => resolve(task.mode === 'write' ? { summary: 'ok' } : 'ok');
+  });
+  workers.write = ({ task }) => hold(task);
+  workers.codex = hold;
+  const tasks = createTasks({ store, workers, account: 'default' });
+  const submit = (id, file, mode = 'write') => tasks.submit({ ...input, worker: 'codex', requestId: id,
+    objective: id, targetFiles: [file], mode });
+  submit('a', 'source.txt');
+  const conflict = submit('b', 'source.txt');
+  submit('c', 'c.txt');
+  submit('read', 'source.txt', 'read');
+  submit('read2', 'source.txt', 'read');
+  let drained = false;
+  const done = tasks.drained().then(() => { drained = true; });
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  await tick();
+  assert.deepEqual(started, ['a', 'c', 'read']);
+  finish.c();
+  await tick();
+  assert.equal(started.at(-1), 'read2');
+  assert.equal(tasks.status('test', conflict.taskId).status, 'queued');
+  finish.a();
+  finish.read();
+  finish.read2();
+  await tick();
+  assert.equal(started.at(-1), 'b');
+  assert.equal(drained, false);
+  finish.b();
+  await done;
+  const result = tasks.status('test', conflict.taskId);
+  assert.equal(result.status, 'completed');
+  assert.ok(Date.parse(result.updatedAt) >= Date.parse(result.createdAt));
+});
+
+test('task history and project context omit private fields and honor pending ownership', (t) => {
+  const { store, workers } = fixture(t);
+  const tasks = createTasks({ store, workers, account: 'default' });
+  const row = { projectId: 'test', objective: 'hidden', status: 'completed', worktreePath: 'hidden',
+    worktreeStatus: 'pending_review', targetFiles: ['source.txt'], createdAt: '2025-01-01T00:00:00Z' };
+  const id = 'T-0000000000000001';
+  const next = 'T-0000000000000002';
+  store.putTask({ ...row, id });
+  store.putTask({ ...row, id: next, resumedFromTaskId: id, updatedAt: '2026-02-01T00:00:00Z' });
+  store.putTask({ id: 'T-0000000000000003', projectId: 'test', status: 'awaiting_approval', createdAt: '2025-02-01T00:00:00Z' });
+  const recent = tasks.listTasks({ projectId: 'test', limit: 1 });
+  assert.equal(recent.total, 3);
+  assert.equal(recent.truncated, true);
+  assert.equal(recent.tasks[0].taskId, next);
+  assert.doesNotMatch(JSON.stringify(recent), /hidden/);
+  assert.equal(tasks.listTasks({ status: 'pending_review' }).total, 1);
+  assert.equal(tasks.listTasks({ status: 'completed' }).total, 2);
+  assert.equal(tasks.listTasks({ projectId: 'other' }).total, 0);
+  const [context] = tasks.projects('test');
+  assert.deepEqual(context.pendingWorktrees.map((task) => task.taskId), [next]);
+  assert.equal(context.awaitingApprovals.length, 1);
+  assert.doesNotMatch(JSON.stringify(context), /hidden/);
 });

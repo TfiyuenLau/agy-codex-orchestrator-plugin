@@ -2,6 +2,38 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { Script } from 'node:vm';
+
+const pem = /-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi;
+export function sanitizeGatewayText(text, localPaths = []) {
+  text = String(text).replace(/\x1b\[[0-9;]*m/g, '')
+    .replace(pem, '[redacted]')
+    .replace(/\bBearer\s+[^\s"',;]+/gi, '[redacted]')
+    .replace(/\b(?:sk-|ghp_|AIza)[\w.+/-]+/g, '[redacted]')
+    .replace(/(\b(?:\w+_)?(?:KEY|TOKEN|SECRET|PASSWORD)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1[redacted]')
+    .replace(/\b[a-z][\w+.-]*:\/\/[^\s)>]+/gi, '[link omitted]');
+  for (const location of localPaths.filter(Boolean)) {
+    text = text.replaceAll(location, '[path omitted]').replaceAll(normalizeFile(location), '[path omitted]');
+  }
+  return text.replace(/(?:[A-Z]:[\\/]|\\\\|(?<![\p{L}\p{N}_.@+/-])\/)[^\s)>]+/giu, '[path omitted]');
+}
+
+function boundedLimit(value, max) {
+  if (!Number.isInteger(value) || value < 1) throw new Error('Limit must be a positive integer.');
+  return Math.min(value, max);
+}
+
+// Bound backtracking time for user-supplied patterns. Only fixed code runs in the VM.
+function scan(lines, pattern, hits, remaining) {
+  let count = 0;
+  for (let i = 0; i < lines.length; i++) {
+    for (const match of lines[i].matchAll(pattern)) {
+      if (count++ < remaining) hits.push([i, match.index]);
+    }
+  }
+  return count;
+}
+const searchLines = new Script(`(${scan})(lines, pattern, hits, remaining)`);
 
 export const projectIdPattern = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const taskIdPattern = /^T-[a-f0-9]{16}$/;
@@ -115,7 +147,7 @@ function verifyOpenedPath(fd, file) {
   if (opened !== file) throw new Error('File location has changed.');
 }
 
-function readFile(root, name) {
+function readFile(root, name, byteLimit = maxFileBytes) {
   if (!isProjectPath(name)) {
     throw new Error('Use project-relative paths to source or documentation files.');
   }
@@ -126,7 +158,7 @@ function readFile(root, name) {
   try {
     const opened = fs.fstatSync(fd, { bigint: true });
     if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) throw new Error('File location has changed.');
-    if (opened.size > BigInt(maxFileBytes)) throw new Error(`${name}: ${opened.size} bytes exceeds the ${maxFileBytes}-byte file limit.`);
+    if (opened.size > BigInt(byteLimit)) throw new Error(`${name}: ${opened.size} bytes exceeds the ${byteLimit}-byte file limit.`);
     verifyOpenedPath(fd, file);
     const data = Buffer.alloc(Number(opened.size) + 1);
     let bytes = 0;
@@ -210,7 +242,7 @@ export function createStore(dataDir) {
   const projectFile = (id) => path.join(projectsDir, `${validateId(id, projectIdPattern)}.json`);
   const approvalFile = (id) => path.join(dataDir, 'approvals', `${validateId(id, taskIdPattern)}.json`);
   const accountFile = (id) => path.join(dataDir, 'accounts', `${validateId(id, projectIdPattern)}.json`);
-  const listTasks = () => listFiles(tasksDir)
+  const allTasks = () => listFiles(tasksDir)
     .filter((name) => name.endsWith('.json') && taskIdPattern.test(name.slice(0, -5)))
     .map((name) => readJson(path.join(tasksDir, name))).filter(Boolean);
   return {
@@ -284,6 +316,85 @@ export function createStore(dataDir) {
       }
       return { projectId: id, scopeMode, files, truncated: false };
     },
+    searchProject(id, { query, regex = false, caseSensitive = false, prefix = '', limit = 50 }) {
+      const project = this.getProject(id);
+      const root = projectRoot(project);
+      const scopeMode = projectScopeMode(project);
+      const scope = new Set(project.files);
+      prefix = normalizeFile(prefix);
+      if (prefix && !isProjectPath(prefix.replace(/\/$/, ''))) throw new Error('Use a project-relative prefix.');
+      limit = boundedLimit(limit, 100);
+      if (typeof query !== 'string' || !query.length) throw new Error('A search query is required.');
+      let pattern;
+      try {
+        pattern = new RegExp(regex ? query : query.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu');
+      } catch { throw new Error('Invalid regular expression.'); }
+      const matches = [];
+      let totalMatches = 0;
+      let filesMatched = 0;
+      for (const name of new Set(gitFiles(root))) {
+        if (!name.startsWith(prefix) || !isProjectPath(name) || (scopeMode === 'files' && !scope.has(name))) continue;
+        let source;
+        try {
+          if ((checkTargetLocation(root, name)?.size ?? Infinity) > 256 * 1024) continue;
+          source = readFile(root, name, 256 * 1024).text;
+        } catch { continue; }
+        const lines = source.split(/\r?\n/);
+        const hits = [];
+        const remaining = limit - matches.length;
+        const count = regex
+          ? searchLines.runInNewContext({ lines, pattern, hits, remaining }, { timeout: 500 })
+          : scan(lines, pattern, hits, remaining);
+        if (!count) continue;
+        totalMatches += count;
+        filesMatched++;
+        if (!hits.length) continue;
+        const safeLines = !/-----BEGIN /i.test(source) ? lines : source.replace(pem, (block) => block.replace(/[^\r\n]+/g, '[redacted]')).split(/\r?\n/);
+        let lastIndex, safe;
+        for (const [index, offset] of hits) {
+          if (lastIndex !== index) safe = sanitizeGatewayText(safeLines[index], [root]);
+          lastIndex = index;
+          const start = Math.max(0, Math.min(offset - 40, safe.length - 120));
+          matches.push({ path: name, line: index + 1, column: offset + 1, preview: safe.slice(start, start + 120) });
+        }
+      }
+      return { projectId: id, scopeMode, query, regex, totalMatches, filesMatched, truncated: totalMatches > matches.length, matches };
+    },
+    getProjectGitStatus(id, { commitLimit = 5 } = {}) {
+      const project = this.getProject(id);
+      const root = projectRoot(project);
+      commitLimit = boundedLimit(commitLimit, 20);
+      const git = (...args) => execFileSync('git', ['--no-optional-locks', ...args], {
+        cwd: root, encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 32 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const entries = git('status', '--porcelain=v2', '--branch', '--no-renames', '-z', '-uall').split('\0');
+      const scope = new Set(project.files);
+      const changedPaths = [];
+      let branch = '', headShort = '', modifiedCount = 0, stagedCount = 0, untrackedCount = 0;
+      for (const entry of entries) {
+        if (entry.startsWith('# branch.head ')) branch = entry.slice(14);
+        if (entry.startsWith('# branch.oid ') && !entry.endsWith('(initial)')) headShort = entry.slice(13, 20);
+        if (!entry || entry.startsWith('#')) continue;
+        const untracked = entry.startsWith('? ');
+        const name = untracked ? entry.slice(2) : entry.split(' ').slice(entry.startsWith('u ') ? 10 : 8).join(' ');
+        if (untracked) untrackedCount++;
+        else {
+          if (entry[2] !== '.') stagedCount++;
+          if (entry[3] !== '.') modifiedCount++;
+        }
+        if (changedPaths.length < 50 && isProjectPath(name) && (projectScopeMode(project) === 'repo' || scope.has(name))) {
+          changedPaths.push(name);
+        }
+      }
+      const recentCommits = headShort ? git('log', '--no-show-signature', '--format=%h%x00%cI%x00%s', '-n', String(commitLimit))
+        .trimEnd().split('\n').map((line) => {
+          const [hash, date, subject] = line.split('\0');
+          return { hash, date, subject: sanitizeGatewayText(subject, [root]).slice(0, 120) };
+        }) : [];
+      return { projectId: id, branch, headShort, clean: !(modifiedCount || stagedCount || untrackedCount),
+        modifiedCount, untrackedCount, stagedCount, changedPaths, recentCommits };
+    },
     setAllowedVerifyCommands(id, commands) {
       const project = this.getProject(id);
       if (!project) throw new Error('Unknown project.');
@@ -294,13 +405,22 @@ export function createStore(dataDir) {
     getTask: (id) => readJson(taskFile(id)),
     putTask: (task) => writeJson(taskFile(task.id), task),
     listAwaitingApprovals() {
-      return listTasks().filter((task) => task.status === 'awaiting_approval');
+      return allTasks().filter((task) => task.status === 'awaiting_approval');
     },
     listPendingWorktrees() {
-      const tasks = listTasks();
+      const tasks = allTasks();
       // A continuation owns the worktree once its path has been persisted, including after an interruption.
       const resumed = new Set(tasks.filter((task) => task.worktreePath).map((task) => task.resumedFromTaskId));
       return tasks.filter((task) => task.worktreeStatus === 'pending_review' && !resumed.has(task.id));
+    },
+    listTasks({ projectId, status, limit = 20 } = {}) {
+      limit = boundedLimit(limit, 100);
+      const pending = status === 'pending_review';
+      const rows = (pending ? this.listPendingWorktrees() : allTasks())
+        .filter((task) => (!projectId || task.projectId === projectId) && (pending || !status || task.status === status))
+        .map((task) => ({ task, time: Date.parse(task.updatedAt ?? task.createdAt) || fs.statSync(taskFile(task.id)).mtimeMs }))
+        .sort((a, b) => b.time - a.time);
+      return { tasks: rows.slice(0, limit).map(({ task }) => task), total: rows.length, truncated: rows.length > limit };
     },
     approve(id, account) {
       const task = readJson(taskFile(id));

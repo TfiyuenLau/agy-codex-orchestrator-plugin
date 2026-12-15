@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { isProjectPath, normalizeFile, projectRoot, projectScopeMode, readProjectFiles,
+import { defaultVerifyCommands, sanitizeGatewayText as sanitizeText, isProjectPath, normalizeFile, projectRoot, projectScopeMode, readProjectFiles,
   validateVerifyCommand, validateWriteTargets } from './store.mjs';
 import { bridgeDirectory, coreDirectory } from './paths.mjs';
 import { withWorktreeLock, WorkerError } from './workers.mjs';
@@ -12,7 +12,7 @@ function publicTask(task) {
   const { id, projectId, worker, targetFiles, status, summary, errorCode, resetAt, approvalReason,
     mode = 'read', selectedWorker, filesChanged, insertions, deletions, diffStat, verifyCommand,
     verifyPassed, verifyOutputSummary, worktreeStatus, resumedFromTaskId, model, effort, routingReason } = task;
-  return { taskId: id, projectId, worker, targetFiles, status, effort,
+  return { taskId: id, createdAt: task.createdAt, updatedAt: task.updatedAt, projectId, worker, targetFiles, status, effort,
     model: model === undefined ? undefined : sanitizeText(model),
     routingReason: routingReason === undefined ? undefined : sanitizeText(routingReason),
     summary: summary === undefined ? undefined : sanitizeText(summary), errorCode, resetAt, approvalReason,
@@ -22,14 +22,6 @@ function publicTask(task) {
     verifyCommand: verifyCommand === undefined ? undefined : sanitizeText(verifyCommand),
     verifyPassed, verifyOutputSummary: verifyOutputSummary === undefined ? undefined : sanitizeText(verifyOutputSummary),
     worktreeStatus, resumedFromTaskId };
-}
-
-function sanitizeText(text, localPaths = []) {
-  for (const location of localPaths.filter(Boolean)) {
-    text = text.replaceAll(location, '[path omitted]').replaceAll(normalizeFile(location), '[path omitted]');
-  }
-  return text.replace(/\b(?:https?:\/\/|file:\/\/)[^\s)>`]+/gi, '[link omitted]')
-    .replace(/(?:[A-Z]:[\\/]|\\\\|(?<![\p{L}\p{N}_.@+/-])\/)[^\s)>`]+/giu, '[path omitted]');
 }
 
 function summaryForGemini(summary, files, mode, localPaths) {
@@ -55,20 +47,29 @@ export function selectAutoWorker({ agyQuota, codexQuota, codexCircuit, threshold
   return agyEligible && (cooldown || (hasQuota(codexQuota) && agyHealth > codexHealth)) ? 'agy' : 'codex';
 }
 
-export function createTasks({ store, workers, account, dataDir = store.dataDir,
+export function createTasks({ store, workers, account, dataDir = store.dataDir, maxConcurrency = 3,
   routingStore = createStateStore(resolveCliDataDir()) }) {
   const scheduled = new Set();
   const waiters = new Map();
   const awaitingApproval = new Map(store.listAwaitingApprovals()
     .filter((task) => task.account === account).map((task) => [task.id, task]));
-  let queue = Promise.resolve();
+  if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('Invalid concurrency limit.');
+  const active = new Set();
+  const queue = [];
+  const drains = new Set();
+
+  function save(task) {
+    task.updatedAt = new Date().toISOString();
+    task.createdAt ??= task.updatedAt;
+    store.putTask(task);
+  }
 
   function load(projectId, id) {
     const task = store.getTask(id);
     if (!task || task.projectId !== projectId) return null;
     if ((task.status === 'running' || task.status === 'queued') && !scheduled.has(id)) {
       task.status = 'interrupted';
-      store.putTask(task);
+      save(task);
     }
     return task;
   }
@@ -81,6 +82,14 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
     return previous;
   }
 
+  function resumeSource(projectId, id) {
+    const jobs = [...active, ...queue];
+    const current = jobs.find(({ task }) => task.projectId === projectId && task.mode === 'write'
+      && (task.requestedResumeTaskId === id || task.resumedFromTaskId === id || task.id === id));
+    if (!current) return pendingResume(projectId, id);
+    return jobs.findLast((job) => job.worktree === current.worktree).task;
+  }
+
   function fail(task, error) {
     task.status = error?.code === 'rate_limited' ? 'rate_limited' : 'failed';
     task.errorCode = error instanceof WorkerError ? error.code : 'task_failed';
@@ -91,7 +100,7 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
     if (!previous) return;
     delete previous.worktreeStatus;
     previous.supersededByTaskId = task.id;
-    store.putTask(previous);
+    save(previous);
   }
 
   async function executeWrite(task, project, setWorkerJobId, previous) {
@@ -99,11 +108,11 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
     if (task.verifyCommand !== undefined) validateVerifyCommand(project, task.verifyCommand);
     const root = projectRoot(project);
     const { worktreeId, worktreePath, worktreeBase } = previous ?? {};
-    const worktreeTargetFiles = [...new Set([...(previous?.worktreeTargetFiles ?? []), ...task.targetFiles])];
+    const worktreeTargetFiles = [...new Set([...(previous?.worktreeTargetFiles ?? previous?.targetFiles ?? []), ...task.targetFiles])];
     Object.assign(task, { worktreeId, worktreePath, worktreeBase, worktreeTargetFiles });
     const setWorktree = (worktree) => {
       Object.assign(task, worktree);
-      store.putTask(task);
+      save(task);
     };
     try {
       const { summary, workerError, ...writeResult } = await workers.write({
@@ -126,7 +135,7 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
       taskId: task.id, worker: task.selectedWorker, status: task.status, targetFiles: task.targetFiles,
       verifyCommand: task.verifyCommand, verifyPassed: task.verifyPassed,
     }];
-    store.putTask(task);
+    save(task);
     retire(previous, task);
   }
 
@@ -171,10 +180,10 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
       const project = store.getProject(task.projectId);
       delete task.approvalReason;
       task.status = 'running';
-      store.putTask(task);
+      save(task);
       const setWorkerJobId = (id) => {
         task.workerJobId = id;
-        store.putTask(task);
+        save(task);
       };
       if (task.mode === 'write') {
         if (task.resumedFromTaskId) {
@@ -193,20 +202,51 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
     } catch (error) {
       fail(task, error);
     } finally {
-      if (!persisted) store.putTask(task);
+      if (!persisted) save(task);
       for (const done of waiters.get(task.id) ?? []) done();
     }
   }
 
   function schedule(task) {
     if (scheduled.has(task.id)) return;
+    const previous = task.resumedFromTaskId && store.getTask(task.resumedFromTaskId);
+    const predecessor = [...active, ...queue].find((job) => job.task.id === task.resumedFromTaskId);
+    const files = new Set([...task.targetFiles, ...(previous?.worktreeTargetFiles ?? previous?.targetFiles ?? [])]
+      .map((file) => process.platform === 'win32' ? file.toLowerCase() : file));
+    for (const file of predecessor?.files ?? []) files.add(file);
     task.status = 'queued';
-    store.putTask(task);
+    save(task);
     scheduled.add(task.id);
     awaitingApproval.delete(task.id);
-    queue = queue.then(() => execute(task)).catch((error) => {
-      process.stderr.write(`Task state could not be saved (${error.code || 'unknown'}).\n`);
-    }).finally(() => scheduled.delete(task.id));
+    queue.push({ task, files, root: store.getProject(task.projectId)?.root,
+      worktree: predecessor?.worktree ?? previous?.worktreeId ?? previous?.worktreePath ?? task.id });
+    pump();
+  }
+
+  function conflicts(a, b) {
+    if (a.task.mode !== 'write' || b.task.mode !== 'write') return false;
+    if (a.worktree === b.worktree) return true;
+    return a.root === b.root && [...a.files].some((file) => b.files.has(file));
+  }
+
+  function pump() {
+    while (active.size < maxConcurrency && queue.length) {
+      const index = queue.findIndex((job) => ![...active].some((other) => conflicts(job, other)));
+      if (index < 0) return;
+      const [job] = queue.splice(index, 1);
+      active.add(job);
+      Promise.resolve().then(() => execute(job.task)).catch((error) => {
+        process.stderr.write(`Task state could not be saved (${error.code || 'unknown'}).\n`);
+      }).finally(() => {
+        scheduled.delete(job.task.id);
+        active.delete(job);
+        pump();
+      });
+    }
+    if (!scheduled.size) {
+      for (const resolve of drains) resolve();
+      drains.clear();
+    }
   }
 
   return {
@@ -216,7 +256,8 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
       const existing = load(projectId, id);
       const submittedFiles = [...new Set(targetFiles.map(normalizeFile))];
       const contract = (task) => [task.mode ?? 'read', task.worker, task.objective,
-        task.submittedFiles ?? task.targetFiles, task.verifyCommand, task.resumedFromTaskId, task.model, task.effort, task.routingReason];
+        task.submittedFiles ?? task.targetFiles, task.verifyCommand, task.requestedResumeTaskId ?? task.resumedFromTaskId,
+        task.model, task.effort, task.routingReason];
       const task = { id, projectId, account, mode, worker, objective, submittedFiles,
         resumedFromTaskId: resumeTaskId, verifyCommand, model, effort, routingReason, history: [] };
       if (existing) {
@@ -229,7 +270,11 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
       const project = store.getProject(projectId);
       if (!project) throw new Error('Unknown project.');
       if (mode === 'write') {
-        const previous = resumeTaskId ? pendingResume(projectId, resumeTaskId) : null;
+        const previous = resumeTaskId ? resumeSource(projectId, resumeTaskId) : null;
+        if (previous && previous.id !== resumeTaskId) {
+          task.requestedResumeTaskId = resumeTaskId;
+          task.resumedFromTaskId = previous.id;
+        }
         task.targetFiles = submittedFiles.length ? submittedFiles : previous?.targetFiles ?? [];
         if (!task.targetFiles.length || targetFiles.length > 24 || !objective?.trim()) {
           throw new Error('Write tasks require an objective and 1 to 24 target files.');
@@ -276,9 +321,29 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
     },
     projects(projectId) {
       const projects = projectId ? [store.getProject(projectId)].filter(Boolean) : store.listProjects();
-      return projects.map((project) => ({
-        projectId: project.id, scopeMode: projectScopeMode(project), targetFiles: project.files,
-      }));
+      const pending = store.listPendingWorktrees();
+      const approvals = store.listAwaitingApprovals();
+      return projects.map((project) => {
+        let git = null;
+        try {
+          const { branch, headShort, clean } = store.getProjectGitStatus(project.id, { commitLimit: 1 });
+          git = { branch, headShort, clean };
+        } catch { /* Keep registered projects visible when a checkout is unavailable. */ }
+        const summaries = (rows) => rows.filter((task) => task.projectId === project.id)
+          .map(({ id, targetFiles, status, worker, verifyPassed, approvalReason }) =>
+            ({ taskId: id, targetFiles, status, worker, verifyPassed, approvalReason }));
+        return {
+          projectId: project.id, scopeMode: projectScopeMode(project), targetFiles: project.files,
+          allowedVerifyCommands: project.allowedVerifyCommands ?? [...defaultVerifyCommands], git,
+          pendingWorktrees: summaries(pending), awaitingApprovals: summaries(approvals),
+        };
+      });
+    },
+    projectSearch: (projectId, options) => store.searchProject(projectId, options),
+    projectGitStatus: (projectId, options) => store.getProjectGitStatus(projectId, options),
+    listTasks(options) {
+      const result = store.listTasks(options);
+      return { ...result, tasks: result.tasks.map(publicTask) };
     },
     projectTree: (projectId, options) => store.getProjectTree(projectId, options),
     async quota() {
@@ -302,6 +367,6 @@ export function createTasks({ store, workers, account, dataDir = store.dataDir,
         },
       };
     },
-    drained: () => queue,
+    drained: () => scheduled.size ? new Promise((resolve) => drains.add(resolve)) : Promise.resolve(),
   };
 }

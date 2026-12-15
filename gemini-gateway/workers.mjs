@@ -8,7 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { agyWorkerDirectory, bridgeEntry, coreDirectory, worktreeManagerModule } from './paths.mjs';
 import { acquireLock } from './cli.mjs';
-import { checkTargetLocation, createStore, isProjectPath, projectRoot, taskIdPattern, validateVerifyCommand } from './store.mjs';
+import { checkTargetLocation, createStore, isProjectPath, projectRoot, sanitizeGatewayText, taskIdPattern, validateVerifyCommand } from './store.mjs';
 
 const { resolveAgyCommand } = await import(new URL('agy-usage.mjs', coreDirectory));
 const { AGY_RECOMMENDED_MODELS, enforceMinimumEffort, findLatestCodexFamily, resolveDefaultCodexModel } =
@@ -187,19 +187,54 @@ async function resolveVerifier(name, searchPath) {
   return [];
 }
 
-export async function runAllowedVerifyCommand(project, verifyCommand, cwd, signal) {
+async function verificationDependencies(root, cwd, mounted) {
+  const bins = [];
+  const packages = root ? (await fs.readdir(root, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory() && entry.name !== 'node_modules' && isProjectPath(entry.name))
+    .map((entry) => entry.name) : [];
+  for (const subdir of ['', ...packages]) {
+    const parent = path.join(cwd, subdir);
+    if (subdir && !(await fs.lstat(parent).catch(() => null))?.isDirectory()) continue;
+    const dest = path.join(parent, 'node_modules');
+    const existing = await fs.lstat(dest).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!existing && root) {
+      const source = path.resolve(root, subdir, 'node_modules');
+      if (!(await fs.lstat(source).catch(() => null))?.isDirectory()) continue;
+      await fs.symlink(source, dest, process.platform === 'win32' ? 'junction' : 'dir');
+      mounted.push(dest);
+    }
+    const bin = path.join(dest, '.bin');
+    if ((await fs.stat(bin).catch(() => null))?.isDirectory()) bins.push(bin);
+  }
+  return bins;
+}
+
+function failureExcerpt(output, paths) {
+  const lines = sanitizeGatewayText(output ?? '', paths).split(/\r?\n/)
+    .map((line) => line.trim()).filter(Boolean);
+  const failures = lines.filter((line) => /error|fail|expected|actual|assert|not ok|cannot|exception/i.test(line));
+  const selected = new Set([...failures.slice(0, 2), ...failures.slice(-2), ...lines.slice(-4)]);
+  const width = Math.floor(550 / Math.max(1, selected.size));
+  return [...selected].map((line) => line.slice(0, width)).join('\n');
+}
+
+export async function runAllowedVerifyCommand(project, verifyCommand, cwd, signal, { projectRoot } = {}) {
   const [name, ...args] = validateVerifyCommand(project, verifyCommand);
   const searchPath = (process.env.PATH ?? process.env.Path ?? '').split(path.delimiter).filter(path.isAbsolute);
-  const [program, ...leadingArgs] = await resolveVerifier(name, searchPath);
-  if (!program) return { verifyPassed: false, verifyOutputSummary: 'Verification executable was not found.' };
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'gateway-verify-'));
+  const mounted = [];
   try {
+    searchPath.unshift(...await verificationDependencies(projectRoot, cwd, mounted));
+    const [program, ...leadingArgs] = await resolveVerifier(name, searchPath);
+    if (!program) return { verifyPassed: false, verifyOutputSummary: 'Verification failed (executable not found).' };
     const platformEnv = Object.fromEntries(['SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT']
       .filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
     await exec(program, [...leadingArgs, ...args], {
       cwd, timeout: 60_000, killSignal: 'SIGKILL', windowsHide: true, shell: false, signal, maxBuffer: 1_000_000,
       env: {
-        ...platformEnv, PATH: searchPath.join(path.delimiter),
+        ...platformEnv, PATH: searchPath.join(path.delimiter), NODE_PATH: path.join(cwd, 'node_modules'),
         HOME: temp, USERPROFILE: temp, TEMP: temp, TMP: temp, TMPDIR: temp,
         npm_config_offline: 'true', npm_config_yes: 'false', npm_config_cache: path.join(temp, 'npm-cache'),
         YARN_ENABLE_NETWORK: '0', CARGO_NET_OFFLINE: 'true', GOPROXY: 'off', GOSUMDB: 'off', GOTOOLCHAIN: 'local',
@@ -210,9 +245,18 @@ export async function runAllowedVerifyCommand(project, verifyCommand, cwd, signa
   } catch (error) {
     const detail = Number.isInteger(error.code) ? `exit code ${error.code}`
       : error.killed ? 'time or output limit exceeded' : 'execution did not finish';
-    return { verifyPassed: false, verifyOutputSummary: `Verification failed (${detail}).` };
+    const paths = [cwd, projectRoot, temp];
+    const summary = [`Verification failed (${detail}).`, failureExcerpt(error.stdout, paths), failureExcerpt(error.stderr, paths)];
+    return { verifyPassed: false, verifyOutputSummary: summary.filter(Boolean).join('\n').slice(0, 1200) };
   } finally {
-    await fs.rm(temp, { recursive: true, force: true });
+    const cleanup = await Promise.allSettled([
+      ...mounted.map((link) => fs.unlink(link).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+      })),
+      fs.rm(temp, { recursive: true, force: true }),
+    ]);
+    const failed = cleanup.find((result) => result.status === 'rejected');
+    if (failed) throw failed.reason;
   }
 }
 
@@ -385,7 +429,7 @@ export function createWorkers({ dataDir, agyModel = AGY_RECOMMENDED_MODELS.prefe
       try {
         await checkChanges();
         if (verifyCommand !== undefined && !workerError) {
-          verification = await runAllowedVerifyCommand(project, verifyCommand, cwd, signal);
+          verification = await runAllowedVerifyCommand(project, verifyCommand, cwd, signal, { projectRoot: root });
           await checkChanges();
         }
       } catch (error) {
