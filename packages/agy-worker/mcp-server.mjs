@@ -36,7 +36,7 @@ function result(value, isError = false) {
 export function createAgyMcpServer({ worker }) {
   const { McpServer } = loadDependency('@modelcontextprotocol/sdk/server/mcp.js');
   const { z } = loadDependency('zod');
-  const server = new McpServer({ name: 'agy-worker', version: '1.5.1' });
+  const server = new McpServer({ name: 'agy-worker', version: '1.6.0' });
 
   server.registerTool('agy_quota', {
     description: 'Read the live AGY Gemini and Claude/GPT usage windows.',

@@ -1,6 +1,6 @@
 {
   "name": "codex-orchestrator-bridge",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "Cross-platform Stdio MCP Bridge for the Antigravity codex-orchestrator plugin.",
   "type": "module",
   "private": true,

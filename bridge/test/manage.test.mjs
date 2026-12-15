@@ -12,6 +12,7 @@ import {
   uninstallPlugin,
   getPluginStatus,
   validateWithAgy,
+  collectRuntimeFiles,
   computeLockHash,
   META_FILENAME,
 } from '../../scripts/manage.mjs';
@@ -48,6 +49,27 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
 
   after(() => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it('stages the pnpm files and prefers the lockfile for dependency caching', () => {
+    const root = path.join(tmpRoot, 'pnpm-source');
+    const bridge = path.join(root, 'bridge');
+    fs.mkdirSync(bridge, { recursive: true });
+    const manifest = path.join(bridge, 'package.json');
+    fs.writeFileSync(manifest, '{}');
+    const fallback = computeLockHash(root);
+    fs.writeFileSync(path.join(bridge, 'pnpm-workspace.yaml'), 'packages: []');
+    const lock = path.join(bridge, 'pnpm-lock.yaml');
+    fs.writeFileSync(lock, 'lockfileVersion: "9.0"');
+    assert.deepEqual(collectRuntimeFiles(root), [
+      'bridge/package.json', 'bridge/pnpm-lock.yaml', 'bridge/pnpm-workspace.yaml',
+    ]);
+    const hash = computeLockHash(root);
+    assert.notEqual(hash, fallback);
+    fs.writeFileSync(manifest, '{"private":true}');
+    assert.equal(computeLockHash(root), hash);
+    fs.appendFileSync(lock, '\nimporters: {}');
+    assert.notEqual(computeLockHash(root), hash);
   });
 
   it('install --mode=copy stages only runtime files, installs prod node_modules, writes .install-meta.json, and validates with agy', { skip: skipPackageInstall }, () => {
@@ -181,7 +203,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     assert.ok(result.cliShim.paths.every((shim) => !fs.existsSync(shim)));
   });
 
-  it('fast incremental update syncs modified runtime file, prunes stale files, and skips npm ci when lockHash matches', { skip: skipPackageInstall }, async () => {
+  it('fast incremental update syncs modified runtime file, prunes stale files, and skips pnpm install when lockHash matches', { skip: skipPackageInstall }, async () => {
     // Create a lightweight cloned source repo in tmp so we can mutate a runtime file safely
     const mockSource = path.join(tmpRoot, 'mock-source');
     const targetDir = path.join(tmpRoot, 'update-target', 'codex-orchestrator');
@@ -214,7 +236,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     assert.equal(initial.ok, true);
     assert.equal(initial.depsInstalled, true);
 
-    // Mutate a runtime file in mockSource WITHOUT touching bridge/package-lock.json
+    // Mutate a runtime file in mockSource WITHOUT touching bridge/pnpm-lock.yaml
     const readmeSrc = path.join(mockSource, 'README.md');
     const originalReadme = fs.readFileSync(readmeSrc, 'utf8');
     fs.writeFileSync(readmeSrc, `${originalReadme}\n<!-- incremental-update-marker -->\n`, 'utf8');
@@ -232,7 +254,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     assert.equal(beforeStatus.installed, true);
     assert.equal(beforeStatus.updateAvailable, true);
 
-    // Incremental update must skip npm ci, sync README.md, and prune stale-legacy.mjs
+    // Incremental update must skip pnpm install, sync README.md, and prune stale-legacy.mjs
     const t0 = Date.now();
     const upd = await updatePlugin({
       sourceDir: mockSource,
@@ -246,7 +268,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
 
     assert.equal(upd.ok, true);
     assert.equal(upd.action, 'update');
-    assert.equal(upd.depsSkipped, true, 'Expected npm ci to be skipped when lockHash is unchanged');
+    assert.equal(upd.depsSkipped, true, 'Expected pnpm install to be skipped when lockHash is unchanged');
     assert.equal(upd.depsInstalled, false);
     assert.ok(upd.prunedFiles.includes('bridge/stale-legacy.mjs'), 'Expected stale file to be pruned');
     assert.equal(fs.existsSync(staleFile), false);
@@ -310,7 +332,9 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     assert.equal(fs.existsSync(fakeDataDir), false, '--purge-data must remove simulated data directory');
   });
 
-  it('--mode=dev-link preserves unrelated plugins.json entries and uninstall removes ONLY our entry', () => {
+  it('--mode=dev-link preserves unrelated plugins.json entries and uninstall removes ONLY our entry', {
+    skip: !fs.existsSync(path.join(REPO_ROOT, 'bridge', 'node_modules')) && skipPackageInstall,
+  }, () => {
     const targetDir = path.join(tmpRoot, 'devlink-test', 'codex-orchestrator');
     const pluginsJson = path.join(tmpRoot, 'devlink-test', 'plugins.json');
 

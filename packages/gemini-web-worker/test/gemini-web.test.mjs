@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import { createWebSessionStore, formatSessionTitle, packReadOnlyContext } from '../session-store.mjs';
+import { isWslEnvironment, rankGeminiWebModelOption, resolveBrowserLaunchPlan } from '../browser-driver.mjs';
 import { createGeminiWebMcpServer } from '../server.mjs';
 
 const require = createRequire(new URL('../../../bridge/package.json', import.meta.url));
@@ -129,3 +130,76 @@ for (const status of ['login_required', 'captcha_required', 'failed']) {
     assert.equal(attempts, 1);
   });
 }
+
+test('model ranking prefers the highest unlocked tier', () => {
+  const choices = ['Fast', 'Flash', 'Pro', 'Thinking', 'Gemini 3 Neon High Thinking',
+    'Gemini 4 Neon High Thinking', 'Upgrade to Ultra', 'Ultra (locked)'];
+  const best = labels => labels.slice().sort((a, b) => rankGeminiWebModelOption(b) - rankGeminiWebModelOption(a))[0];
+  assert.equal(best(choices), 'Gemini 4 Neon High Thinking');
+  assert.equal(best([...choices, 'Ultra']), 'Ultra');
+  assert.equal(rankGeminiWebModelOption('Ultra', { disabled: true }), -1);
+  for (const label of ['Upgrade to Ultra', 'Get Ultra', 'Subscribe', 'Unlock Carbon', 'Locked']) {
+    assert.equal(rankGeminiWebModelOption(label), -1);
+  }
+  for (const label of ['Carbon', 'Deep Think', 'Ultra']) assert.ok(rankGeminiWebModelOption(label) >= 300);
+  for (const label of ['Pro', 'Thinking', 'Neon']) assert.ok(rankGeminiWebModelOption(label) >= 200);
+  for (const label of ['Flash', 'Fast', 'Hydrogen']) assert.ok(rankGeminiWebModelOption(label) >= 100);
+  assert.equal(rankGeminiWebModelOption('Experimental'), 10);
+});
+
+test('MCP defaults to grounding and persists the actual model and search preference', async t => {
+  const dir = temp(t);
+  const selectedModel = 'Gemini 4 Neon High Thinking';
+  const calls = [];
+  const call = await connect(t, dir, { runPrompt: async input => {
+    calls.push(input);
+    return { status: 'succeeded', response: 'Review', selectedModel, url };
+  } });
+  const hint = 'Use live web search / Google Search grounding when up-to-date facts, docs, or versions are needed, and cite sources.';
+  for (const settings of [{}, { webSearch: false }, { webSearch: true }]) {
+    const enabled = settings.webSearch !== false;
+    const job = await call('dispatch', { ...args, ...settings, waitSec: 1 });
+    assert.equal(calls.at(-1).webSearch, enabled);
+    assert.equal(calls.at(-1).prompt, args.objective + (enabled ? '\n\n' + hint : ''));
+    const state = createWebSessionStore(dir).readJobState(job.jobId);
+    for (const value of [job, state, await call('collect', { jobId: job.jobId })]) {
+      assert.equal(value.selectedModel, selectedModel);
+      assert.equal(value.webSearch, enabled);
+    }
+  }
+});
+
+const profileDir = '/mnt/c/profile';
+const wsl = { platform: 'linux', procVersion: 'Linux Microsoft', profileDir, env: {} };
+
+test('WSL detection checks the platform, environment and kernel', () => {
+  assert.equal(isWslEnvironment(wsl), true);
+  assert.equal(isWslEnvironment({ ...wsl, platform: 'win32' }), false);
+  assert.equal(isWslEnvironment({ ...wsl, procVersion: 'Linux' }), false);
+  for (const key of ['WSL_DISTRO_NAME', 'WSL_INTEROP']) {
+    assert.equal(isWslEnvironment({ ...wsl, procVersion: '', env: { [key]: 'yes' } }), true);
+  }
+});
+
+test('WSLg prefers a native browser with a display', () => {
+  assert.deepEqual(resolveBrowserLaunchPlan({ ...wsl, env: { WAYLAND_DISPLAY: 'wayland-0' }, existsSync: () => true }),
+    { mode: 'persistent', executablePath: '/usr/bin/google-chrome', profileDir, wsl: true });
+});
+
+test('WSL without a display uses Windows Chrome and converts its profile path', () => {
+  const executablePath = '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe';
+  const windowsProfileDir = 'C:\\profile';
+  const plan = resolveBrowserLaunchPlan({ ...wsl, existsSync: file => file === executablePath,
+    wslPathToWin: dir => { assert.equal(dir, profileDir); return windowsProfileDir; } });
+  assert.deepEqual(plan, { mode: 'wsl-win-cdp', executablePath, windowsProfileDir, profileDir, wsl: true });
+});
+
+test('explicit CDP attachment bypasses discovery and missing browsers give WSL guidance', () => {
+  const cdpUrl = 'http://127.0.0.1:9222';
+  assert.deepEqual(resolveBrowserLaunchPlan({ ...wsl, env: { GEMINI_WEB_CDP_URL: cdpUrl }, existsSync: assert.fail }),
+    { mode: 'cdp-attach', cdpUrl });
+  const plan = resolveBrowserLaunchPlan({ ...wsl, existsSync: () => false });
+  assert.equal(plan.mode, 'unavailable');
+  assert.equal(plan.wsl, true);
+  assert.match(plan.reason, /GEMINI_WEB_CDP_URL/);
+});

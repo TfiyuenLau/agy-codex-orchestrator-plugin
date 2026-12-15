@@ -36,7 +36,7 @@ const FALLBACK_UI_HTML = `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Codex Console</title></head>
 <body style="font-family:var(--font-sans,system-ui,sans-serif);background:var(--color-background-primary,#fff);color:var(--color-text-primary,#1d1f21);padding:12px;">
-  <p>Codex Console UI bundle not found. Run <code>npm run build:ui</code> inside <code>bridge/</code>.</p>
+  <p>Codex Console UI bundle not found. Run <code>pnpm run build:ui</code> inside <code>bridge/</code>.</p>
 </body>
 </html>`;
 
@@ -468,7 +468,7 @@ export function getPluginLifecycleMetadata({ pluginRoot = null, env = process.en
   const meta = readJsonFileQuiet(path.join(resolvedRoot, '.install-meta.json'));
 
   const name = String(meta?.name || manifest.name || 'codex-orchestrator');
-  const version = String(manifest.version || meta?.version || '1.5.1');
+  const version = String(manifest.version || meta?.version || '1.6.0');
   const installedAt =
     typeof meta?.installedAt === 'string' && meta.installedAt.trim() ? meta.installedAt : null;
 
@@ -565,7 +565,7 @@ export function createCodexBridgeServer({
   const mcpServer = new McpServer(
     {
       name: 'codex-bridge',
-      version: '1.5.1',
+      version: '1.6.0',
     },
     {
       capabilities: {

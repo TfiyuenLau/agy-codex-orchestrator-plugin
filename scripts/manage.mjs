@@ -209,7 +209,8 @@ export function collectRuntimeFiles(sourceDir = REPO_ROOT) {
       if (
         entry.name.endsWith('.mjs') ||
         entry.name === 'package.json' ||
-        entry.name === 'package-lock.json'
+        entry.name === 'pnpm-lock.yaml' ||
+        entry.name === 'pnpm-workspace.yaml'
       ) {
         files.add(`bridge/${entry.name}`);
       }
@@ -242,7 +243,7 @@ export function collectRuntimeFiles(sourceDir = REPO_ROOT) {
 
 export function computeLockHash(sourceDir = REPO_ROOT) {
   const root = path.resolve(sourceDir);
-  const lockPath = path.join(root, 'bridge', 'package-lock.json');
+  const lockPath = path.join(root, 'bridge', 'pnpm-lock.yaml');
   const fallbackPath = path.join(root, 'bridge', 'package.json');
   const filePath = fs.existsSync(lockPath) ? lockPath : fallbackPath;
   if (!fs.existsSync(filePath)) return null;
@@ -295,20 +296,13 @@ export function isUiBuildNeeded(sourceDir = REPO_ROOT) {
   return { needed: false, reason: 'up-to-date' };
 }
 
-function resolveNpmInvocation() {
+function resolvePnpmInvocation() {
   if (isWindows) {
-    const nodeDir = path.dirname(process.execPath);
-    const npmCli = path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
-    if (fs.existsSync(npmCli)) {
-      return { command: process.execPath, baseArgs: [npmCli] };
-    }
-    const envNpm = process.env.npm_execpath;
-    if (envNpm && fs.existsSync(envNpm)) {
-      return { command: process.execPath, baseArgs: [envNpm] };
-    }
-    return { command: 'cmd.exe', baseArgs: ['/d', '/s', '/c', 'npm'] };
+    const command = resolveBinaryOnPath(['pnpm.cmd', 'pnpm.exe']);
+    if (command) return { command, baseArgs: [] };
+    return { command: 'cmd.exe', baseArgs: ['/d', '/s', '/c', 'pnpm'] };
   }
-  return { command: 'npm', baseArgs: [] };
+  return { command: 'pnpm', baseArgs: [] };
 }
 
 function runCommandSync(command, args, { cwd, env = process.env, timeoutMs = 180000 } = {}) {
@@ -332,8 +326,8 @@ function runCommandSync(command, args, { cwd, env = process.env, timeoutMs = 180
   };
 }
 
-function runNpmSync(args, opts = {}) {
-  const { command, baseArgs } = resolveNpmInvocation();
+function runPnpmSync(args, opts = {}) {
+  const { command, baseArgs } = resolvePnpmInvocation();
   return runCommandSync(command, [...baseArgs, ...args], opts);
 }
 
@@ -355,11 +349,11 @@ export function ensureUiBuilt(sourceDir = REPO_ROOT, { skipBuild = false, forceB
   // Ensure esbuild / dev dependencies are present in source bridge/ before building
   const sourceNodeModules = path.join(root, 'bridge', 'node_modules');
   if (!fs.existsSync(sourceNodeModules)) {
-    const npmRes = runNpmSync(['install', '--no-audit', '--no-fund'], {
+    const pnpmRes = runPnpmSync(['install'], {
       cwd: path.join(root, 'bridge'),
     });
-    if (npmRes.exitCode !== 0) {
-      throw new Error(`Failed to install bridge devDependencies for UI build: ${npmRes.stderr || npmRes.stdout}`);
+    if (pnpmRes.exitCode !== 0) {
+      throw new Error(`Failed to install bridge devDependencies for UI build: ${pnpmRes.stderr || pnpmRes.stdout}`);
     }
   }
 
@@ -371,39 +365,30 @@ export function ensureUiBuilt(sourceDir = REPO_ROOT, { skipBuild = false, forceB
 }
 
 function installBridgeDeps(bridgeDir, { omitDev = true } = {}) {
-  const hasLock = fs.existsSync(path.join(bridgeDir, 'package-lock.json'));
-  const args = hasLock
-    ? ['ci', ...(omitDev ? ['--omit=dev'] : []), '--no-audit', '--no-fund']
-    : ['install', ...(omitDev ? ['--omit=dev'] : []), '--no-audit', '--no-fund'];
+  const hasLock = fs.existsSync(path.join(bridgeDir, 'pnpm-lock.yaml'));
+  const args = ['install', ...(omitDev ? ['--prod'] : [])];
+  if (hasLock) args.push('--frozen-lockfile');
 
-  const res = runNpmSync(args, { cwd: bridgeDir });
+  const res = runPnpmSync(args, { cwd: bridgeDir });
   if (res.exitCode !== 0) {
     throw new Error(
-      `npm ${args[0]} failed in ${bridgeDir} (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+      `pnpm ${args[0]} failed in ${bridgeDir} (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
     );
   }
-  return { command: `npm ${args.join(' ')}`, exitCode: res.exitCode };
+  return { command: `pnpm ${args.join(' ')}`, exitCode: res.exitCode };
 }
 
 function resolveGlobalBinDir(explicitBinDir = null) {
   if (explicitBinDir) return path.resolve(explicitBinDir);
-  if (isWindows) {
-    const res = runNpmSync(['prefix', '-g']);
-    const prefix = res.exitCode === 0 ? res.stdout.trim() : '';
-    if (prefix && fs.existsSync(prefix)) {
-      const nestedBin = path.join(prefix, 'bin');
-      if (fs.existsSync(nestedBin)) return nestedBin;
-      return prefix;
-    }
-    const appDataNpm = path.join(os.homedir(), 'AppData', 'Roaming', 'npm');
-    if (fs.existsSync(appDataNpm)) return appDataNpm;
-    return null;
-  }
-  const localBin = path.join(os.homedir(), '.local', 'bin');
-  if (fs.existsSync(localBin)) return localBin;
-  const res = runNpmSync(['prefix', '-g']);
-  const prefix = res.exitCode === 0 ? res.stdout.trim() : '';
-  return prefix ? path.join(prefix, 'bin') : null;
+  const res = runPnpmSync(['bin', '-g']);
+  const bin = res.exitCode === 0 ? res.stdout.trim() : '';
+  if (bin) return bin;
+  if (process.env.PNPM_HOME) return process.env.PNPM_HOME;
+  const home = os.homedir();
+  const candidates = isWindows
+    ? [path.join(home, 'AppData', 'Local', 'pnpm'), path.join(home, 'AppData', 'Roaming', 'npm')]
+    : [path.join(home, '.local', 'bin')];
+  return candidates.find(dir => fs.existsSync(dir)) ?? null;
 }
 
 function syncGlobalCliShim(cliScriptPath, { enabled = true, binDir = null } = {}) {
@@ -827,7 +812,7 @@ export async function installPlugin(options = {}) {
   }
   pruneDir(targetDir);
 
-  // Smart dependency caching using SHA-256 of bridge/package-lock.json
+  // Smart dependency caching using SHA-256 of bridge/pnpm-lock.yaml
   const lockHash = computeLockHash(sourceDir);
   const targetBridgeDir = path.join(targetDir, 'bridge');
   const targetNodeModules = path.join(targetBridgeDir, 'node_modules');
@@ -1067,13 +1052,13 @@ export async function runDoctor(options = {}) {
     detail: `v${process.versions.node}`,
   });
 
-  // 2. npm availability
-  const npmVer = runNpmSync(['--version'], { timeoutMs: 10000 });
+  // 2. pnpm availability
+  const pnpmVer = runPnpmSync(['--version'], { timeoutMs: 10000 });
   checks.push({
-    id: 'npm',
-    label: 'npm CLI',
-    status: npmVer.exitCode === 0 ? 'pass' : 'fail',
-    detail: npmVer.exitCode === 0 ? `v${npmVer.stdout.trim()}` : 'not found on PATH',
+    id: 'pnpm',
+    label: 'pnpm CLI',
+    status: pnpmVer.exitCode === 0 ? 'pass' : 'fail',
+    detail: pnpmVer.exitCode === 0 ? `v${pnpmVer.stdout.trim()}` : 'not found on PATH',
   });
 
   // 3. git availability
@@ -1104,7 +1089,7 @@ export async function runDoctor(options = {}) {
       id: 'codex-cli',
       label: 'Official @openai/codex CLI',
       status: 'warn',
-      detail: 'not found on PATH (install with: npm i -g @openai/codex)',
+      detail: 'not found on PATH (install with: pnpm add -g @openai/codex)',
     });
   }
 
@@ -1135,7 +1120,7 @@ export async function runDoctor(options = {}) {
       id: 'mount',
       label: 'Plugin installation mount',
       status: 'warn',
-      detail: 'Not installed yet (run: npm run plugin:install)',
+      detail: 'Not installed yet (run: pnpm run plugin:install)',
     });
   }
 
@@ -1362,7 +1347,7 @@ function printInstallHuman(res) {
     `  UI bundle:   ${res.uiBuild.built ? 'rebuilt' : res.uiBuild.reason}\n`,
   );
   process.stdout.write(
-    `  Bridge deps: ${res.depsSkipped ? 'cached (skipped npm ci)' : 'installed'}\n`,
+    `  Bridge deps: ${res.depsSkipped ? 'cached (skipped pnpm install)' : 'installed'}\n`,
   );
 
   if (res.agyValidation?.available) {

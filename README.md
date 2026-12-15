@@ -8,7 +8,7 @@
 
 以 **单模型 Superagent 主控** 统一编排 **AGY 原生子代理（Gemini 模型族）**、**Gemini Web 逆向只读子代理（`gemini-web` MCP）** 与 **Codex 离线子代理（OpenAI Codex CLI）** 的异构单跳协同插件。
 
-[![Version](https://img.shields.io/badge/version-1.5.1-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.6.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#安装与生命周期管理)
 [![Tests](https://img.shields.io/badge/tests-103%20passing-16a34a?style=flat-square)](#开发构建与测试验证)
@@ -47,7 +47,7 @@
 | :--- | :--- | :--- | :--- |
 | **Superagent（主控）** | 用户在 AGY 中自主选择的**任意单模型**（如 Gemini Neon、Claude Opus 等） | 需求澄清、架构规划、写集互斥拆单、自主模型路由决策、热点配置维护、Diff 终审与确定性合入 | AGY 当前所选模型额度 |
 | **AGY 原生 Subagents** | 原生 `invoke_subagent` / `define_subagent`（主力 `flash` / Hydrogen；高阶优先 `Neon`，避免 `Carbon`） | 跨目录只读调研（`repo-researcher`）、前端 UI/CSS/交互实现、通用工程与需要联网或 AGY 原生工具的任务 | Gemini AI Pro 额度 |
-| **Gemini Web Subagents** | `packages/gemini-web-worker`（`gemini-web` MCP，基于 `playwright-core` 复用 Chrome/Edge 持久化配置驱动 `gemini.google.com`） | **严格只读**的深度思考、跨网页/长上下文调研与第二意见架构/安全审阅（不离开 AGY；登录/CAPTCHA 自动暂停交由用户手动处理） | Gemini Web 网页端额度 |
+| **Gemini Web Subagents** | `packages/gemini-web-worker`（`gemini-web` MCP，基于 `playwright-core` 驱动 `gemini.google.com`；支持 WSLg 原生浏览器与 WSL→Windows 宿主 CDP 自动桥接） | **严格只读**的深度思考、默认实时联网搜索（`webSearch: true`）与第二意见架构/安全审阅；自动选用用户最高可用已解锁模型（`selectedModel`）；登录/CAPTCHA 自动暂停交由用户手动处理 | Gemini Web 网页端额度 |
 | **Codex 离线 Subagents** | 官方 `@openai/codex` CLI（日常主力最新 `Astra` `medium`，极端难题 `Astra` `high`/`xhigh`，次级省额最新 `Sol` `medium`；`Terra`/`Luna` 退出常规路由） | 多文件后端逻辑、算法与解析器、跨文件重构、离线单测自愈、高强度只读交叉终审（`codex_review`） | ChatGPT Plus 额度 |
 
 - **平时 0 干扰、0 常驻 Token**：仓库不安装全局 `rules/AGENTS.md`。普通对话、原生 Orchestrator 或活跃 `/swarm` 会话均享受 **0 规则开销** 与物理拦截保护。
@@ -110,10 +110,11 @@
 | 依赖项 | 最低要求 | 说明 |
 | :--- | :--- | :--- |
 | **Node.js** | `>= 20.0.0` | 运行纯 ESM 零端口 Stdio MCP Bridge 与生命周期管理器 |
+| **pnpm** | 已安装（`corepack enable pnpm`） | 管理 `bridge/pnpm-lock.yaml` 依赖与仓库构建/测试脚本 |
 | **Git** | `>= 2.30` | 驱动 `git stash create` 无副作用快照与 `git worktree` + `git apply --3way` 合入（非 Git 目录自动回退为文件快照比对） |
 | **官方 Codex CLI** | `@openai/codex` | 安装命令：`npm i -g @openai/codex`（已实机验证兼容 `0.174.0`） |
 | **Antigravity** | 支持 Plugin / Hooks / MCP Apps | 在单模型对话中使用 `/agy-orch`（兼容 `/codex`）；可选本机 `agy` CLI 以启用只读 `agy usage` 实时 AGY 额度展示 |
-| **Chrome / Edge（可选）** | 本机已安装 Chromium 浏览器 | 仅在启用反向 `gemini-web` MCP（`playwright-core` 持久化配置直连 `gemini.google.com`）时需要 |
+| **Chrome / Edge（可选）** | 本机或 WSL 宿主机已安装 Chromium 浏览器 | 仅在启用反向 `gemini-web` MCP 时需要；支持 WSLg 原生 Linux Chrome/Chromium/Edge，或在无 WSLg 时自动经 `wslpath -w` + CDP 桥接 Windows 宿主 `chrome.exe`/`msedge.exe`（可用 `GEMINI_WEB_CHROME_PATH` / `GEMINI_WEB_CDP_URL` 覆盖） |
 
 ---
 
@@ -124,7 +125,7 @@
 ```bash
 git clone https://github.com/TfiyuenLau/agy-codex-orchestrator-plugin.git
 cd agy-codex-orchestrator-plugin
-npm run plugin
+pnpm run plugin
 ```
 
 也可直接运行平台封装脚本：
@@ -135,13 +136,14 @@ npm run plugin
 
 ### 2. 直达命令行（CLI / CI 友好）
 
-默认安装会注册 `agy-orch` 和兼容别名 `codex-orch`。也可在仓库根目录用 `npm run agy-orch -- <命令>`。
+默认安装会注册 `agy-orch` 和兼容别名 `codex-orch`。也可在仓库根目录用 `pnpm run agy-orch -- <命令>`。
 
 ```bash
 agy-orch config --get --json
 agy-orch config --profile balanced
 agy-orch watch --once --no-quota
 agy-orch wait <jobId>
+agy-orch web status
 agy-orch web login
 agy-orch web sessions
 agy-orch web mcp
@@ -151,18 +153,18 @@ agy-orch agy-mcp
 
 `config` 读取 `$PLUGIN_DATA/config.json`，支持通过 `--profile balanced|quality|saver` 或交互菜单切换自主路由偏好。`watch` 实时显示 IDE 与 `agy-cli` 任务状态及双池额度（支持 `--json`）。两条命令均支持 `--data-dir`。
 
-`wait <jobId>` 提供事件驱动的子代理完成阻塞等待，供主控在 `codex_dispatch` / `gemini_web_dispatch` 后通过 `run_command(WaitMsBeforeAsync=5000, NotificationTimeoutSeconds=180)` 挂起，做到 **0 轮询回合**即时唤醒。`web` 子命令集（`login` / `sessions` / `mcp`）管理反向 Gemini Web 浏览器持久化登录、会话列表与 Stdio MCP 入口。`plugin` 提供安装、更新、卸载、状态和体检。`agy-mcp` 为 Codex CLI 等 MCP 宿主启动 Stdio 服务。
+`wait <jobId>` 提供事件驱动的子代理完成阻塞等待，供主控在 `codex_dispatch` / `gemini_web_dispatch` 后通过 `run_command(WaitMsBeforeAsync=5000, NotificationTimeoutSeconds=180)` 挂起，做到 **0 轮询回合**即时唤醒。`web` 子命令集（`status` / `login` / `sessions` / `mcp`）诊断浏览器与 WSL/CDP 环境并管理反向 Gemini Web 持久化登录、会话列表与 Stdio MCP 入口。`plugin` 提供安装、更新、卸载、状态和体检。`agy-mcp` 为 Codex CLI 等 MCP 宿主启动 Stdio 服务。
 
 | 命令 | 等价调用 | 功能说明 |
 | :--- | :--- | :--- |
-| `npm run plugin` | `node scripts/manage.mjs` | 打开交互式终端管理菜单 |
-| `npm run plugin:install` | `node scripts/manage.mjs install` | 按需构建 UI，拷贝纯净运行时文件至 `~/.gemini/config/plugins/codex-orchestrator/`，安装生产依赖，执行 `agy plugin validate --strict` 并自动热刷新 AGY MCP |
-| `npm run plugin:update` | `node scripts/manage.mjs update` | **秒级增量热更新**：仅同步变更文件、清理过期残留、`bridge/ui/src/` 变更时自动重编 UI、`package-lock.json` 未变时跳过 `npm ci`，并自动触发 `RefreshMcpServers` |
-| `npm run plugin:status` | `node scripts/manage.mjs status` | 查看当前挂载模式（`copy` / `dev-link`）、版本、路径及源仓库是否存在未同步变更（支持 `--json`） |
-| `npm run plugin:doctor` | `node scripts/manage.mjs doctor` | 全链路体检：Node / npm / Git / Codex CLI 登录态 / 运行时完整性 / 零 `rules/AGENTS.md` 红线 / `agy plugin validate --strict` |
-| `npm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | 安全卸载挂载；**默认保留** `$PLUGIN_DATA` 历史配置、线程与日志（如需彻底清理请追加 `--purge-data`） |
-| `npm run plugin:config` | `node bridge/cli.mjs config` | 读取或修改共享插件配置 |
-| `npm run plugin:watch` | `node bridge/cli.mjs watch` | 查看 IDE 和 `agy-cli` 任务 |
+| `pnpm run plugin` | `node scripts/manage.mjs` | 打开交互式终端管理菜单 |
+| `pnpm run plugin:install` | `node scripts/manage.mjs install` | 按需构建 UI，拷贝纯净运行时文件至 `~/.gemini/config/plugins/codex-orchestrator/`，通过 `pnpm install` 安装生产依赖，执行 `agy plugin validate --strict` 并自动热刷新 AGY MCP |
+| `pnpm run plugin:update` | `node scripts/manage.mjs update` | **秒级增量热更新**：仅同步变更文件、清理过期残留、`bridge/ui/src/` 变更时自动重编 UI、`bridge/pnpm-lock.yaml` 未变时跳过 `pnpm install`，并自动触发 `RefreshMcpServers` |
+| `pnpm run plugin:status` | `node scripts/manage.mjs status` | 查看当前挂载模式（`copy` / `dev-link`）、版本、路径及源仓库是否存在未同步变更（支持 `--json`） |
+| `pnpm run plugin:doctor` | `node scripts/manage.mjs doctor` | 全链路体检：Node / pnpm / Git / Codex CLI 登录态 / 运行时完整性 / 零 `rules/AGENTS.md` 红线 / `agy plugin validate --strict` |
+| `pnpm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | 安全卸载挂载；**默认保留** `$PLUGIN_DATA` 历史配置、线程与日志（如需彻底清理请追加 `--purge-data`） |
+| `pnpm run plugin:config` | `node bridge/cli.mjs config` | 读取或修改共享插件配置 |
+| `pnpm run plugin:watch` | `node bridge/cli.mjs watch` | 查看 IDE 和 `agy-cli` 任务 |
 
 ### 3. 两种挂载模式对比
 
@@ -197,7 +199,7 @@ agy-orch agy-mcp
 | :--- | :--- | :--- |
 | 需求澄清、规划、单文件 `< 40 LOC` 小改、热点配置、装包与 Git 提交 | **Superagent 主控直办** | 主工作区直接处理 |
 | 跨目录只读代码库梳理、调用链/接口摸底 | **AGY 原生调研子代理**（`repo-researcher`，Hydrogen `flash` / `flash_lite`） | `inherit` 只读契约，响应式唤醒 |
-| 深度只读思考、长上下文/跨领域调研或第二意见审阅（消耗 Gemini Web 额度） | **Gemini Web 子代理**（`gemini_web_dispatch`，`gemini-web` MCP） | 浏览器持久化配置只读运行，`[AGY #001] <requirementTitle>` 按 `scopeKey` 复用 |
+| 深度只读思考、长上下文/跨领域调研或第二意见审阅（消耗 Gemini Web 额度） | **Gemini Web 子代理**（`gemini_web_dispatch`，`gemini-web` MCP；自动选最高可用模型 `selectedModel`，默认 `webSearch: true`） | 浏览器持久化配置只读运行（支持 WSLg / Windows CDP 桥接），`[AGY #001] <requirementTitle>` 按 `scopeKey` 复用 |
 | 前端 UI / CSS / 交互组件、通用工程及需联网或浏览器交互任务 | **AGY 原生写子代理**（`define_subagent`，主力 `flash`，高阶优先 `Neon`，避免 `Carbon`） | 写集互斥，主工作区即时预览或 `share`/`branch` 隔离 |
 | 多文件后端逻辑、算法、跨文件重构、离线单测自愈 | **Codex 离线子代理**（日常主力最新 `Astra` `medium`，或省额时最新 `Sol` `medium`；`effort >= medium`，附 `routingReason`） | 隔离 `git worktree` + `git apply --3way` 先审后合 |
 | 极端难题（多轮未解顽固 Bug、顶层架构辩论、最高风险安全审阅） | **Codex 离线子代理 / 只读审阅**（最新 `Astra` 升档 `high`/`xhigh`，额度受限时降用最新 `Sol` `high`/`xhigh`） | `read-only` 沙箱（1~2 轮）或隔离 `git worktree` |
@@ -213,10 +215,12 @@ agy-orch agy-mcp
 
 通过 `packages/gemini-web-worker`（在 `mcp_config.json` 中注册为 `gemini-web`），AGY 主控无需离开当前会话即可将**只读**深度思考、调研与独立审阅任务派发至 `gemini.google.com`，直接消耗 **Gemini Web 网页端额度**：
 
-- **持久化浏览器复用与人工接管**：底层基于 `playwright-core` 复用本机已安装的 Chrome / Edge 持久化配置目录；首次使用通过 `gemini_web_login` 或 `agy-orch web login` 登录，若运行过程中遇到登录过期或 CAPTCHA 验证码会自动暂停并等待用户手动完成。
+- **自动选用最高可用已解锁模型（`selectedModel`）**：每次运行自动探测并切换至当前账号可解锁的最高阶 Gemini Web 模型（例如 Pro 用户自动选用 `Gemini 4 Neon High Thinking` / `Pro`，自动跳过需要升级锁定的档位），并通过 `selectedModel` 字段上报实际选型结果。
+- **默认开启实时联网搜索（`webSearch: true`）**：`gemini_web_dispatch` 默认启用实时 Google Search 联网检索（`webSearch: true`），可直接结合最新网页信息与文档给出依据；仅在需要纯封闭提示词推理时显式传入 `webSearch: false`。
+- **完整 WSL / 跨平台浏览器支持与人工接管**：底层基于 `playwright-core` 复用持久化浏览器配置目录。在 WSLg 中可直接使用原生 Linux Chrome / Chromium / Edge；即使未安装 WSLg 或 Linux Chrome，也会通过 `wslpath -w` + CDP 自动桥接至 Windows 宿主的 `chrome.exe` / `msedge.exe`。支持通过 `GEMINI_WEB_CHROME_PATH`（指定浏览器路径）与 `GEMINI_WEB_CDP_URL`（复用既定 CDP 端点）覆盖默认探测。首次使用通过 `gemini_web_login` 或 `agy-orch web login` 登录，若遇到登录过期或 CAPTCHA 验证码会自动暂停等待用户手动完成。
 - **规范化会话命名与复用**：Web 会话自动命名为 **`[AGY #001] <requirementTitle>`**，并按 `scopeKey` 自动匹配复用上下文，避免零散开新窗。
-- **MCP 工具集**：`gemini_web_login`（登录与状态初始化）、`gemini_web_dispatch`（异步派发只读任务）、`gemini_web_collect`（超时降级/结果回收，`waitSec` 默认 45 秒、上限 90 秒）、`gemini_web_sessions`（列出与检索已托管的 `[AGY #...]` 会话）。
-- **CLI 命令**：`agy-orch web login`、`agy-orch web sessions`、`agy-orch web mcp`。
+- **MCP 工具集**：`gemini_web_login`（登录与状态初始化）、`gemini_web_dispatch`（异步派发只读任务，默认 `webSearch: true`）、`gemini_web_collect`（超时降级/结果回收，`waitSec` 默认 45 秒、上限 90 秒）、`gemini_web_sessions`（列出与检索已托管的 `[AGY #...]` 会话）。
+- **CLI 命令**：`agy-orch web status`、`agy-orch web login`、`agy-orch web sessions`、`agy-orch web mcp`。
 
 ---
 
@@ -286,9 +290,10 @@ flowchart TB
 在仓库根目录执行：
 
 ```bash
-npm run build:ui        # 使用 esbuild 重建单文件 bridge/ui/dist/console.html (<200KB)
-npm test                # 运行 bridge 测试套件（103 项，含统一 CLI 与 AGY Worker）
-npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --strict
+pnpm run build:ui        # 使用 esbuild 重建单文件 bridge/ui/dist/console.html (<200KB)
+pnpm test                # 运行 bridge 测试套件（103 项，含统一 CLI 与 AGY Worker）
+pnpm run test:web        # 运行 Gemini Web Worker 专项测试套件
+pnpm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --strict
 ```
 
 ### 自动化测试套件（`bridge/test/` · 103 项）
@@ -300,7 +305,7 @@ npm run plugin:doctor   # 运行全链路环境体检与 agy plugin validate --s
 | [`driver.test.mjs`](bridge/test/driver.test.mjs) | `app-server` NDJSON 握手 / 多轮 token 增量 / `rate_limits` / 中断 / 429 透传、`exec --json` 备驱动回退、`DriverManager` 自动降级，以及本机 `codex app-server` 只读真实握手冒烟 |
 | [`hooks.test.mjs`](bridge/test/hooks.test.mjs) | 真实子进程测试全部 5 个 Hook：正常对话毫秒级空返、原生 Orchestrator 与活跃 `/swarm` 排斥、已收尾历史 `/swarm` 与正文提及防误判、前导多斜杠串联（`/grill-me /agy-orch`、`/plan /agy-orch-off` 及兼容别名 `/codex`、`/codex-off`）、同轮去重、子代理 `codex_*` 物理拦截与 `Stop` 防漏提醒 |
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | 真实 Stdio JSON-RPC 客户端联调：Stdout 纯净度、10 个工具与 `codex-orchestrator` `aux_pane` 元数据、`ui://codex/console.html` 资源读取、低额度默认高思考与自定义降级路由、按 `conversationId` 线程隔离及完整派活-回收-合入闭环 |
-| [`manage.test.mjs`](bridge/test/manage.test.mjs) | `scripts/manage.mjs` 全流程实测：纯净拷贝挂载、跳过重复 `npm ci` 的秒级增量更新、过期残留清理、保留数据与 `--purge-data` 卸载、无损 `dev-link` 与 `agy plugin validate --strict` 零告警验证 |
+| [`manage.test.mjs`](bridge/test/manage.test.mjs) | `scripts/manage.mjs` 全流程实测：纯净拷贝挂载、跳过重复 `pnpm install`（校验 `bridge/pnpm-lock.yaml` 哈希）的秒级增量更新、过期残留清理、保留数据与 `--purge-data` 卸载、无损 `dev-link` 与 `agy plugin validate --strict` 零告警验证 |
 | [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | 单文件 UI 包体积（`<200KB`）、严格 `default-src 'none'` CSP、零 Emoji、零 `sidecar://`、零浏览器存储、SEP-1865 变量回退、`#routing-profile-group` / `#model-catalog-strip` / `.job-routing-reason` / `app_set_preferences` 运行时测试、`assets/logo.svg`、`skills/agy-orch` / `agy-orch-off` / `agy-orch-config` 元数据校验、零 `rules/AGENTS.md` 与零 `console.log` 审计 |
 | [`agy-subagents.test.mjs`](bridge/test/agy-subagents.test.mjs) | 动态模型名称格式化、角色前缀标注、转录遥测解析、可读子代理报告生成与幂等指标同步 |
 | [`agy-worker.test.mjs`](bridge/test/agy-worker.test.mjs) | `packages/core` 与 `bridge/*` 兼容层导出一致性、`packages/agy-worker` 双池额度读取与沙箱 `stream-json` 评审，以及 `agy_quota` / `agy_review` Stdio MCP 服务 |
@@ -333,7 +338,7 @@ codex-orchestrator/
     ├── core/                          # 共享平台、原子状态与额度逻辑
     ├── agy-worker/                    # AGY 执行器与 Stdio MCP 服务 (agy-mcp)
     ├── gemini-web-worker/             # 反向 Gemini Web 只读子代理 MCP 服务 (gemini-web · playwright-core)
-    └── cli/                           # agy-orch / codex-orch 统一 CLI（config / watch / wait / web / plugin / agy-mcp）
+    └── cli/                           # agy-orch / codex-orch 统一 CLI（config / watch / wait / web [status|login|sessions|mcp] / plugin / agy-mcp）
 ```
 
 ---
@@ -349,6 +354,6 @@ codex-orchestrator/
 - **在曾跑过 `/swarm` 的对话里还能启用 `/agy-orch` 吗？**
   可以。`session-gate.mjs` 会读取 `.system_generated/swarm/members.json` 与 `board.jsonl` 的真实状态：只要历史 Swarm 已全部结束（任务 Worker 已终止或 Coordinator 已宣告 `[done]`），即可直接解锁 `/agy-orch`（或兼容别名 `/codex`）；仅当存在真实运行中或未收尾的 Swarm 时才会拦截保护。
 - **修改源码后如何快速热更新？**
-  在仓库根目录执行 `npm run plugin:update` 即可在秒级完成增量同步并自动刷新 AGY MCP Server；若不在 AGY 终端内执行，同步后在 Antigravity 的 **MCP Servers** 中重启一次 `codex-orchestrator_bridge` 即可生效。
+  在仓库根目录执行 `pnpm run plugin:update` 即可在秒级完成增量同步并自动刷新 AGY MCP Server；若不在 AGY 终端内执行，同步后在 Antigravity 的 **MCP Servers** 中重启一次 `codex-orchestrator_bridge` 即可生效。
 - **为什么卸载默认保留 `$PLUGIN_DATA`？**
-  `$PLUGIN_DATA` 保存了路由偏好（`config.json`）、历史运行产物（`runs/*.log` / `.diff` / `.md`）以及统计指标（`metrics.jsonl`）。默认保留便于重装或版本升级；如需彻底清空，请执行 `npm run plugin:uninstall -- --purge-data`。
+  `$PLUGIN_DATA` 保存了路由偏好（`config.json`）、历史运行产物（`runs/*.log` / `.diff` / `.md`）以及统计指标（`metrics.jsonl`）。默认保留便于重装或版本升级；如需彻底清空，请执行 `pnpm run plugin:uninstall -- --purge-data`。

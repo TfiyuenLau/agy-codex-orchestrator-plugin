@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import path from 'node:path';
+import { isWslEnvironment, resolveBrowserLaunchPlan } from './browser-driver.mjs';
 import { parseArgs } from 'node:util';
 import { createWebSessionStore } from './session-store.mjs';
 import { defaultDriver, resolveDataDir, startStdio } from './server.mjs';
@@ -10,9 +12,15 @@ const { values, positionals } = parseArgs({
 const dataDir = resolveDataDir(values['data-dir']);
 const command = positionals[0];
 if (values.help || !command) {
-  console.log('Usage: gemini-web-worker login|sessions|mcp [--data-dir <path>] [--json (sessions)]');
+  console.log('Usage: gemini-web-worker login|status|sessions|mcp [--data-dir <path>] [--json (sessions/status)]');
 } else if (command === 'mcp') {
   await startStdio(dataDir);
+} else if (command === 'status') {
+  const profileDir = path.join(dataDir, 'gemini-web', 'profile');
+  const launchPlan = resolveBrowserLaunchPlan({ profileDir });
+  const status = { platform: process.platform, wsl: isWslEnvironment(), profileDir, launchPlan };
+  if (values.json) console.log(JSON.stringify(status, null, 2));
+  else console.log(status);
 } else if (command === 'login') {
   const login = await defaultDriver(dataDir).login();
   console.log(JSON.stringify(login));

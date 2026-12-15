@@ -1,7 +1,8 @@
 {
   "name": "agy-codex-orchestrator-plugin",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "private": true,
+  "packageManager": "pnpm@12.15.0",
   "type": "module",
   "description": "Standalone /agy-orch dual-core and heterogeneous orchestration plugin for Antigravity.",
   "bin": {
@@ -23,6 +24,7 @@
     "plugin:watch": "node bridge/cli.mjs watch",
     "plugin:config": "node bridge/cli.mjs config",
     "build:ui": "node bridge/ui/build.mjs",
-    "test": "npm --prefix bridge test"
+    "test": "pnpm --dir bridge test",
+    "test:web": "node --test packages/gemini-web-worker/test/gemini-web.test.mjs"
   }
 }

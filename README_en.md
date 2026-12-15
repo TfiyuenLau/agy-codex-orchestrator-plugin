@@ -8,7 +8,7 @@
 
 Coordinate a single **Antigravity Superagent** with **native AGY subagents (Gemini family)**, **reverse Gemini Web subagents (`gemini-web` MCP)**, and **offline Codex CLI workers (OpenAI Codex family)** — quota-aware, event-driven, conversation-isolated, zero always-on rules, zero HTTP ports.
 
-[![Version](https://img.shields.io/badge/version-1.5.1-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.6.0-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#installation--lifecycle-management)
 [![Tests](https://img.shields.io/badge/tests-103%20passing-16a34a?style=flat-square)](#development-build--testing)
@@ -47,7 +47,7 @@ If you subscribe to both **Gemini AI Pro (Antigravity)** and **ChatGPT Plus (`@o
 | :--- | :--- | :--- | :--- |
 | **Superagent (Master)** | **Any single model** you choose in Antigravity's model picker (e.g., Gemini Neon, Claude Opus) | Clarification, architecture planning, disjoint write-set splitting, autonomous model routing, hotspot config files, diff review, and deterministic merging | Active AGY Master model quota |
 | **AGY Native Subagents** | Built-in `invoke_subagent` / `define_subagent` (workhorse `flash` / Hydrogen; prefer `Neon` for high-tier, avoid `Carbon`) | Multi-directory read-only codebase research (`repo-researcher`), frontend UI/CSS/interactive components, general engineering, and browser/network/AGY native tasks | Gemini AI Pro quota |
-| **Gemini Web Subagents** | `packages/gemini-web-worker` (`gemini-web` MCP driving `gemini.google.com` via `playwright-core` with persistent Chrome/Edge profile) | **Strictly read-only** deep-thinking, web/long-context research, and independent architecture/security review without leaving AGY (pauses on login/CAPTCHA for manual user action) | Gemini Web quota |
+| **Gemini Web Subagents** | `packages/gemini-web-worker` (`gemini-web` MCP driving `gemini.google.com` via `playwright-core`; supports native WSLg browsers and automatic WSL-to-Windows host CDP bridging) | **Strictly read-only** deep-thinking, live web research (`webSearch: true` by default), and independent architecture/security review; auto-selects highest unlocked tier (`selectedModel`); pauses on login/CAPTCHA for manual user action | Gemini Web quota |
 | **Codex Offline Subagents** | Official `@openai/codex` CLI (everyday workhorse latest `Astra` at `medium`, extreme tasks `Astra` at `high`/`xhigh`, secondary/quota-saving latest `Sol` at `medium`; `Terra`/`Luna` excluded) | Multi-file backend logic, algorithms, parsers, cross-file refactors, offline unit-test healing, and high-effort read-only cross-reviews (`codex_review`) | ChatGPT Plus quota |
 
 - **Zero Idle Token Overhead**: Ships **no global `rules/AGENTS.md`**. Regular chats, native Orchestrator, and active `/swarm` sessions pay **0 rule tokens** and stay physically isolated by lifecycle hooks.
@@ -110,10 +110,11 @@ Open Antigravity's right side-pane **`+` / Plugins -> `codex-orchestrator`** to 
 | Requirement | Version / Details | Notes |
 | :--- | :--- | :--- |
 | **Node.js** | `>= 20.0.0` | Runs the pure-ESM, zero-port Stdio MCP bridge and lifecycle manager |
+| **pnpm** | Installed (`corepack enable pnpm`) | Manages workspace dependencies via `bridge/pnpm-lock.yaml` and root build/test scripts |
 | **Git** | `>= 2.30` | Powers `git stash create` snapshots and `git worktree` + `git apply --3way` merges (non-git directories fall back to file-hash snapshots automatically) |
 | **Official Codex CLI** | `@openai/codex` | Install via `npm i -g @openai/codex` (verified on `0.174.0`) |
 | **Antigravity** | Plugin / Hooks / MCP App support | Start `/agy-orch` (or `/codex` alias) in a single-model conversation; local `agy` CLI enables live read-only `agy usage` AGY quota bars |
-| **Chrome / Edge (Optional)** | Installed Chromium browser | Required only when using the reverse `gemini-web` MCP (`playwright-core` persistent profile driving `gemini.google.com`) |
+| **Chrome / Edge (Optional)** | Installed Chromium browser (local or Windows host) | Required only when using the reverse `gemini-web` MCP; supports native Linux Chrome/Chromium/Edge in WSLg or automatic `wslpath -w` + CDP bridging to Windows-host `chrome.exe`/`msedge.exe` without WSLg (`GEMINI_WEB_CHROME_PATH` / `GEMINI_WEB_CDP_URL` supported) |
 
 ---
 
@@ -124,7 +125,7 @@ Open Antigravity's right side-pane **`+` / Plugins -> `codex-orchestrator`** to 
 ```bash
 git clone https://github.com/TfiyuenLau/agy-codex-orchestrator-plugin.git
 cd agy-codex-orchestrator-plugin
-npm run plugin
+pnpm run plugin
 ```
 
 Platform convenience wrappers are also included:
@@ -135,13 +136,14 @@ The interactive menu inspects your local environment (Node, Git, Codex CLI auth,
 
 ### 2. Direct CLI Commands
 
-The default install registers `agy-orch` and its compatibility alias `codex-orch`. From the repo root you can also run `npm run agy-orch -- <command>`.
+The default install registers `agy-orch` and its compatibility alias `codex-orch`. From the repo root you can also run `pnpm run agy-orch -- <command>`.
 
 ```bash
 agy-orch config --get --json
 agy-orch config --profile balanced
 agy-orch watch --once --no-quota
 agy-orch wait <jobId>
+agy-orch web status
 agy-orch web login
 agy-orch web sessions
 agy-orch web mcp
@@ -151,18 +153,18 @@ agy-orch agy-mcp
 
 `config` reads `$PLUGIN_DATA/config.json`, switching the autonomous `routingProfile` via `--profile balanced|quality|saver` or the interactive menu. `watch` monitors IDE and `agy-cli` activity alongside dual-pool quotas (supports `--json`). Both commands accept `--data-dir`.
 
-`wait <jobId>` provides event-driven completion blocking so the Master can run `agy-orch wait <jobId>` via `run_command(WaitMsBeforeAsync=5000, NotificationTimeoutSeconds=180)` right after `codex_dispatch` or `gemini_web_dispatch` with **0 polling turns**. `web` (`login` | `sessions` | `mcp`) manages persistent `gemini.google.com` browser login, session inspection, and the `gemini-web` Stdio MCP server. `plugin` handles install, update, uninstall, status, and doctor. `agy-mcp` starts the AGY worker Stdio server for Codex CLI or another MCP host.
+`wait <jobId>` provides event-driven completion blocking so the Master can run `agy-orch wait <jobId>` via `run_command(WaitMsBeforeAsync=5000, NotificationTimeoutSeconds=180)` right after `codex_dispatch` or `gemini_web_dispatch` with **0 polling turns**. `web` (`status` | `login` | `sessions` | `mcp`) inspects browser/WSL/CDP readiness and manages persistent `gemini.google.com` login, session inspection, and the `gemini-web` Stdio MCP server. `plugin` handles install, update, uninstall, status, and doctor. `agy-mcp` starts the AGY worker Stdio server for Codex CLI or another MCP host.
 
 | Command | Equivalent | What It Does |
 | :--- | :--- | :--- |
-| `npm run plugin` | `node scripts/manage.mjs` | Opens the interactive TUI lifecycle menu |
-| `npm run plugin:install` | `node scripts/manage.mjs install` | Rebuilds UI if stale, stages clean runtime files to `~/.gemini/config/plugins/codex-orchestrator/`, installs production dependencies, validates via `agy plugin validate --strict`, and refreshes the live AGY MCP server |
-| `npm run plugin:update` | `node scripts/manage.mjs update` | **Fast incremental sync**: copies only modified runtime files, prunes stale files, rebuilds UI when `bridge/ui/src/` changed, skips `npm ci` when `bridge/package-lock.json` hash matches, and refreshes AGY MCP |
-| `npm run plugin:status` | `node scripts/manage.mjs status` | Prints mount mode (`copy` / `dev-link`), version, paths, and whether the source repo has unsynced edits (`--json` supported) |
-| `npm run plugin:doctor` | `node scripts/manage.mjs doctor` | Checks Node / npm / Git / Codex CLI auth / runtime files / zero `rules/AGENTS.md` invariant / `agy plugin validate --strict` |
-| `npm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | Removes the plugin mount while **preserving** `$PLUGIN_DATA` (configs, threads, logs, metrics) by default; pass `--purge-data` to delete plugin data too |
-| `npm run plugin:config` | `node bridge/cli.mjs config` | Reads or updates shared plugin config |
-| `npm run plugin:watch` | `node bridge/cli.mjs watch` | Monitors IDE and `agy-cli` jobs |
+| `pnpm run plugin` | `node scripts/manage.mjs` | Opens the interactive TUI lifecycle menu |
+| `pnpm run plugin:install` | `node scripts/manage.mjs install` | Rebuilds UI if stale, stages clean runtime files to `~/.gemini/config/plugins/codex-orchestrator/`, installs production dependencies via `pnpm install`, validates via `agy plugin validate --strict`, and refreshes the live AGY MCP server |
+| `pnpm run plugin:update` | `node scripts/manage.mjs update` | **Fast incremental sync**: copies only modified runtime files, prunes stale files, rebuilds UI when `bridge/ui/src/` changed, skips `pnpm install` when `bridge/pnpm-lock.yaml` hash matches, and refreshes AGY MCP |
+| `pnpm run plugin:status` | `node scripts/manage.mjs status` | Prints mount mode (`copy` / `dev-link`), version, paths, and whether the source repo has unsynced edits (`--json` supported) |
+| `pnpm run plugin:doctor` | `node scripts/manage.mjs doctor` | Checks Node / pnpm / Git / Codex CLI auth / runtime files / zero `rules/AGENTS.md` invariant / `agy plugin validate --strict` |
+| `pnpm run plugin:uninstall` | `node scripts/manage.mjs uninstall` | Removes the plugin mount while **preserving** `$PLUGIN_DATA` (configs, threads, logs, metrics) by default; pass `--purge-data` to delete plugin data too |
+| `pnpm run plugin:config` | `node bridge/cli.mjs config` | Reads or updates shared plugin config |
+| `pnpm run plugin:watch` | `node bridge/cli.mjs watch` | Monitors IDE and `agy-cli` jobs |
 
 ### 3. Mount Modes: Copy vs. Dev-Link
 
@@ -198,7 +200,7 @@ agy-orch agy-mcp
 | :--- | :--- | :--- |
 | Clarification, planning, single-file `< 40 LOC` edits, hotspot configs, package installs, git commits | **Superagent Master (Direct)** | Main workspace directly |
 | Multi-directory read-only codebase exploration & call-graph tracing | **AGY Native Researcher** (`repo-researcher`, Hydrogen `flash` / `flash_lite`) | `inherit` read-only contract, reactive wakeup |
-| Read-only deep thinking, web/long-context research, or second-opinion review (Gemini Web quota) | **Gemini Web Subagent** (`gemini_web_dispatch` via `gemini-web` MCP) | Read-only persistent browser profile, `[AGY #001] <requirementTitle>` reused per `scopeKey` |
+| Read-only deep thinking, web/long-context research, or second-opinion review (Gemini Web quota) | **Gemini Web Subagent** (`gemini_web_dispatch` via `gemini-web` MCP; auto-picks highest unlocked tier via `selectedModel`, default `webSearch: true`) | Read-only persistent browser profile (WSLg or Windows-host CDP bridge), `[AGY #001] <requirementTitle>` reused per `scopeKey` |
 | Frontend UI, CSS/theming, interactive components, general engineering & browser/network tasks | **AGY Native Writer** (`define_subagent`, primary `flash`, prefer `Neon` for high-tier, avoid `Carbon`) | Disjoint `targetFiles`, live preview or `share`/`branch` isolation |
 | Multi-file backend logic, algorithms, refactors, offline test healing | **Codex Offline Worker** (latest `Astra` at `medium` default, or latest `Sol` at `medium` when saving quota; `effort >= medium`, with `routingReason`) | Isolated `git worktree` + `git apply --3way` after Master review |
 | Extreme tasks (multi-round unfixed bugs, critical architecture debates, highest-risk security reviews) | **Codex Worker / Read-Only Review** (latest `Astra` escalated to `high`/`xhigh`; fallback to `Sol` at `high`/`xhigh` if quota constrained) | `read-only` sandbox (1–2 rounds) or isolated `git worktree` |
@@ -214,10 +216,12 @@ agy-orch agy-mcp
 
 Powered by `packages/gemini-web-worker` (registered as `gemini-web` in `mcp_config.json`), the reverse Gemini Web subagent lets the AGY Superagent dispatch **strictly read-only** deep-thinking, research, and cross-review tasks directly to `gemini.google.com` without leaving Antigravity—consuming **Gemini Web quota**:
 
-- **Persistent Browser Profile & Manual Checkpoint**: Uses `playwright-core` reusing your installed Chrome/Edge with a persistent profile directory. Authenticate once via `gemini_web_login` or `agy-orch web login`; if a login wall or CAPTCHA appears, the worker pauses cleanly for manual user action.
+- **Automatic Highest-Tier Unlocked Model Selection (`selectedModel`)**: Automatically detects and switches to the user's highest-tier available unlocked Gemini Web model (e.g., `Gemini 4 Neon High Thinking` / `Pro` for Pro users, skipping upgrade-locked tiers), reporting the active selection via `selectedModel`.
+- **Default Live Web Search (`webSearch: true`)**: `gemini_web_dispatch` enables live web search / Google Search grounding by default (`webSearch: true`) so responses stay grounded in current web sources; pass `webSearch: false` explicitly when pure offline prompt reasoning is desired.
+- **Full WSL & Cross-Platform Browser Support + Manual Checkpoint**: Uses `playwright-core` with a persistent browser profile. Works in WSLg with native Linux Chrome/Chromium/Edge, or automatically bridges to Windows-host `chrome.exe`/`msedge.exe` via `wslpath -w` + CDP even without WSLg or Linux Chrome. Supports `GEMINI_WEB_CHROME_PATH` and `GEMINI_WEB_CDP_URL` overrides. Authenticate once via `gemini_web_login` or `agy-orch web login`; if a login wall or CAPTCHA appears, the worker pauses cleanly for manual user action.
 - **Auto-Named Session Reuse**: Conversations on `gemini.google.com` are auto-named **`[AGY #001] <requirementTitle>`** and reused per `scopeKey`.
-- **MCP Tools**: `gemini_web_login`, `gemini_web_dispatch`, `gemini_web_collect` (default `waitSec=45`, max `90`s), `gemini_web_sessions`.
-- **CLI Commands**: `agy-orch web login`, `agy-orch web sessions`, `agy-orch web mcp`.
+- **MCP Tools**: `gemini_web_login`, `gemini_web_dispatch` (default `webSearch: true`), `gemini_web_collect` (default `waitSec=45`, max `90`s), `gemini_web_sessions`.
+- **CLI Commands**: `agy-orch web status`, `agy-orch web login`, `agy-orch web sessions`, `agy-orch web mcp`.
 
 ---
 
@@ -287,9 +291,10 @@ flowchart TB
 Run from the repository root:
 
 ```bash
-npm run build:ui        # Rebuild single-file bridge/ui/dist/console.html (<200KB) via esbuild
-npm test                # Run bridge tests (103 tests, including unified CLI & AGY worker)
-npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
+pnpm run build:ui        # Rebuild single-file bridge/ui/dist/console.html (<200KB) via esbuild
+pnpm test                # Run bridge tests (103 tests, including unified CLI & AGY worker)
+pnpm run test:web        # Run Gemini Web worker test suite
+pnpm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 ```
 
 ### Automated Test Suites (`bridge/test/` — 103 tests)
@@ -301,7 +306,7 @@ npm run plugin:doctor   # Run strict plugin validation & environment diagnostics
 | [`driver.test.mjs`](bridge/test/driver.test.mjs) | Mocked `AppServerDriver` NDJSON flows (`model/list`, multi-turn token deltas, `rate_limits`, live activity, `turn/interrupt`, 429 propagation), `ExecJsonDriver` fallback, `DriverManager` downgrade, and live read-only `codex app-server` handshake smoke check |
 | [`hooks.test.mjs`](bridge/test/hooks.test.mjs) | Subprocess tests for all 5 lifecycle hooks: fast-path `{}` exit, Orchestrator & active `/swarm` exclusion, concluded-swarm & prose-mention resilience, leading multi-slash chains (`/grill-me /agy-orch`, `/plan /agy-orch-off`, plus `/codex` & `/codex-off` aliases), same-turn deduplication, cross-`conversationId` subagent denial, and `Stop` active-job gating |
 | [`mcp-server.test.mjs`](bridge/test/mcp-server.test.mjs) | Real Stdio JSON-RPC client verification: stdout purity, exact 10 registered tools (`codex-orchestrator` `aux_pane` entrypoint + 4 `visibility: ["app"]` tools), `ui://codex/console.html` serving, default high-effort fallback & custom quota routing, per-`conversationId` thread isolation, and full dispatch/collect/merge flows |
-| [`manage.test.mjs`](bridge/test/manage.test.mjs) | Lifecycle manager tests: clean runtime `copy` staging, fast incremental `update` skipping `npm ci` on matching lock hash, stale file pruning, safe `uninstall` (preserve vs `--purge-data`), non-destructive `dev-link` `plugins.json`, and `agy plugin validate --strict` (0 findings) |
+| [`manage.test.mjs`](bridge/test/manage.test.mjs) | Lifecycle manager tests: clean runtime `copy` staging, fast incremental `update` skipping `pnpm install` on matching `bridge/pnpm-lock.yaml` hash, stale file pruning, safe `uninstall` (preserve vs `--purge-data`), non-destructive `dev-link` `plugins.json`, and `agy plugin validate --strict` (0 findings) |
 | [`ui-and-plugin.test.mjs`](bridge/test/ui-and-plugin.test.mjs) | Single-file UI bundle size (`<200KB`), `default-src 'none'` CSP check, zero emojis, zero `sidecar://`, zero browser storage, SEP-1865 tokens, `#routing-profile-group` / `#model-catalog-strip` / `.job-routing-reason` / `app_set_preferences` runtime checks, `assets/logo.svg`, `skills/agy-orch` / `agy-orch-off` / `agy-orch-config` frontmatter validation, absence of `rules/AGENTS.md`, and zero `console.log` invariant |
 | [`agy-subagents.test.mjs`](bridge/test/agy-subagents.test.mjs) | Dynamic model name formatting, role prefix tagging, transcript telemetry parsing, readable subagent reports, and idempotent metric syncing |
 | [`agy-worker.test.mjs`](bridge/test/agy-worker.test.mjs) | `packages/core` shim export parity with `bridge/*`, `packages/agy-worker` dual-window quota reading and sandboxed `stream-json` review, plus `agy_quota` / `agy_review` Stdio MCP server |
@@ -334,7 +339,7 @@ codex-orchestrator/
     ├── core/                          # Shared platform, atomic state & quota code
     ├── agy-worker/                    # AGY worker & Stdio MCP server (agy-mcp)
     ├── gemini-web-worker/             # Reverse Gemini Web read-only subagent MCP server (gemini-web · playwright-core)
-    └── cli/                           # Unified agy-orch / codex-orch CLI (config / watch / wait / web / plugin / agy-mcp)
+    └── cli/                           # Unified agy-orch / codex-orch CLI (config / watch / wait / web [status|login|sessions|mcp] / plugin / agy-mcp)
 ```
 
 ---
@@ -350,6 +355,6 @@ codex-orchestrator/
 - **Can I activate `/agy-orch` in a conversation that previously ran `/swarm`?**
   Yes. `session-gate.mjs` checks authoritative `.system_generated/swarm/members.json` and `board.jsonl` state: once all task workers are terminated or the coordinator has posted `[done]`, `/agy-orch` (or backward-compatible alias `/codex`) unlocks cleanly while reminding the model not to call swarm tools. Active/working swarms remain blocked.
 - **How do I sync edits after modifying or pulling the repository?**
-  Run `npm run plugin:update` for a fast incremental sync and automatic AGY MCP refresh (or restart `codex-orchestrator_bridge` in Antigravity's MCP Servers settings if running outside an AGY terminal).
+  Run `pnpm run plugin:update` for a fast incremental sync and automatic AGY MCP refresh (or restart `codex-orchestrator_bridge` in Antigravity's MCP Servers settings if running outside an AGY terminal).
 - **Why does `uninstall` preserve `$PLUGIN_DATA` by default?**
   `$PLUGIN_DATA` stores your routing profile preference (`config.json`), run artifacts (`runs/*.log` / `.diff` / `.md`), and metrics (`metrics.jsonl`). Keeping it preserves history across reinstalls and upgrades; pass `--purge-data` when you want a complete wipe.
