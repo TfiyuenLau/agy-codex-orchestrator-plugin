@@ -60,7 +60,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
   });
 
   it('maintains pure JSON-RPC stdout and exposes exact 5 model tools + codex_ui_open + 4 app_* tools', async () => {
-    assert.equal(client.getServerVersion()?.version, '1.6.0');
+    assert.equal(client.getServerVersion()?.version, '1.6.1');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 

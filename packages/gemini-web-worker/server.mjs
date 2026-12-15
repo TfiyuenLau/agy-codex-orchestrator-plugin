@@ -51,7 +51,7 @@ function receipt(job) {
 export function createGeminiWebMcpServer({ dataDir, driver = defaultDriver(dataDir), maxWaitSec = 90 }) {
   const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
   const { z } = require('zod');
-  const server = new McpServer({ name: 'gemini-web-worker', version: '1.6.0' });
+  const server = new McpServer({ name: 'gemini-web-worker', version: '1.6.1' });
   const store = createWebSessionStore(dataDir);
   const field = z.string().trim().min(1);
   const waitSec = z.number().min(0).max(90).optional();

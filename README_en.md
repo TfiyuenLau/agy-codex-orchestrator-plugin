@@ -8,7 +8,7 @@
 
 Coordinate a single **Antigravity Superagent** with **native AGY subagents (Gemini family)**, **reverse Gemini Web subagents (`gemini-web` MCP)**, and **offline Codex CLI workers (OpenAI Codex family)** — quota-aware, event-driven, conversation-isolated, zero always-on rules, zero HTTP ports.
 
-[![Version](https://img.shields.io/badge/version-1.6.0-111827?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.6.1-111827?style=flat-square)](plugin.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square)](bridge/package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20WSL%20%7C%20Linux%20%7C%20macOS-2563eb?style=flat-square)](#installation--lifecycle-management)
 [![Tests](https://img.shields.io/badge/tests-103%20passing-16a34a?style=flat-square)](#development-build--testing)

@@ -302,6 +302,16 @@ function resolvePnpmInvocation() {
     if (command) return { command, baseArgs: [] };
     return { command: 'cmd.exe', baseArgs: ['/d', '/s', '/c', 'pnpm'] };
   }
+  const home = os.homedir();
+  const candidates = [
+    process.env.PNPM_HOME ? path.join(process.env.PNPM_HOME, 'bin', 'pnpm') : null,
+    process.env.PNPM_HOME ? path.join(process.env.PNPM_HOME, 'pnpm') : null,
+    path.join(home, '.local', 'share', 'pnpm', 'bin', 'pnpm'),
+    path.join(home, '.local', 'share', 'pnpm', 'pnpm'),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return { command: candidate, baseArgs: [] };
+  }
   return { command: 'pnpm', baseArgs: [] };
 }
 
@@ -347,8 +357,8 @@ export function ensureUiBuilt(sourceDir = REPO_ROOT, { skipBuild = false, forceB
   }
 
   // Ensure esbuild / dev dependencies are present in source bridge/ before building
-  const sourceNodeModules = path.join(root, 'bridge', 'node_modules');
-  if (!fs.existsSync(sourceNodeModules)) {
+  const sourceEsbuild = path.join(root, 'bridge', 'node_modules', 'esbuild');
+  if (!fs.existsSync(sourceEsbuild)) {
     const pnpmRes = runPnpmSync(['install'], {
       cwd: path.join(root, 'bridge'),
     });

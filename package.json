@@ -1,8 +1,7 @@
 {
   "name": "agy-codex-orchestrator-plugin",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "private": true,
-  "packageManager": "pnpm@12.15.0",
   "type": "module",
   "description": "Standalone /agy-orch dual-core and heterogeneous orchestration plugin for Antigravity.",
   "bin": {
