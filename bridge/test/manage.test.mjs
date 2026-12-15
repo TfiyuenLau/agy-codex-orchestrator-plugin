@@ -85,7 +85,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
       'bridge/hooks/session-gate.mjs',
       'bridge/ui/dist/console.html',
       'packages/cli/index.mjs',
-      'gemini-gateway/store.mjs',
+      'packages/gemini-web-worker/cli.mjs',
       META_FILENAME,
     ]) {
       assert.equal(
@@ -96,7 +96,7 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     }
 
     // Excluded dev/non-runtime files MUST NOT be copied
-    for (const excluded of ['docs', 'scripts', 'bridge/test', 'bridge/ui/src', 'gemini-gateway/cli.mjs']) {
+    for (const excluded of ['docs', 'scripts', 'bridge/test', 'bridge/ui/src']) {
       assert.equal(
         fs.existsSync(path.join(targetDir, ...excluded.split('/'))),
         false,
@@ -142,7 +142,6 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
     const binDir = path.join(tmpRoot, 'test-bin');
     const pluginsJsonPath = path.join(tmpRoot, 'shim-plugins.json');
     const dataDir = path.join(tmpRoot, 'shim-data');
-    const gatewayDir = path.join(tmpRoot, 'shim-gateway');
     const options = { sourceDir: REPO_ROOT, targetDir, binDir, pluginsJsonPath, dataDirs: [dataDir], noRefresh: true };
     fs.mkdirSync(path.join(targetDir, 'bridge', 'node_modules'), { recursive: true });
     fs.writeFileSync(path.join(targetDir, META_FILENAME), JSON.stringify({ lockHash: computeLockHash(REPO_ROOT) }));
@@ -167,16 +166,15 @@ describe('scripts/manage.mjs (plugin lifecycle manager)', () => {
 
     const entry = path.join(targetDir, 'packages', 'cli', 'index.mjs');
     const run = (...args) => spawnSync(process.execPath, [entry, ...args], { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
-    const config = run('config', '--get', '--json', '--data-dir', dataDir, '--gateway-data-dir', gatewayDir);
+    const config = run('config', '--get', '--json', '--data-dir', dataDir);
     assert.equal(config.status, 0, config.stderr);
-    assert.equal(JSON.parse(config.stdout).gateway.approvalThreshold, 25);
+    assert.equal(JSON.parse(config.stdout).plugin.routingProfile, 'balanced');
     const plugin = run('plugin', 'status', '--json', `--target=${targetDir}`, `--plugins-json=${pluginsJsonPath}`);
     assert.equal(plugin.status, 0, plugin.stderr);
     assert.equal(JSON.parse(plugin.stdout).installed, true);
-    const gateway = run('gateway', '--help');
-    assert.equal(gateway.status, 1);
-    assert.match(gateway.stderr, /dist\/gemini-gateway/);
-    assert.ok(gateway.stderr.includes(REPO_ROOT));
+    const web = run('web', '--help');
+    assert.equal(web.status, 0, web.stderr);
+    assert.match(web.stdout, /Usage: gemini-web-worker/);
 
     const removed = await uninstallPlugin(options);
     assert.deepEqual(removed.cliShim.paths, result.cliShim.paths);

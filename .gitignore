@@ -17,4 +17,3 @@ worktrees/
 
 # Local benchmark sandbox
 sandbox-bench/
-/dist/gemini-gateway/

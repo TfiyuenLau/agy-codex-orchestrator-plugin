@@ -11,26 +11,17 @@ import { createStateStore } from '../core/state-store.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const isWindows = process.platform === 'win32';
 const dot = ' \u00b7 ';
-const watchHeading = `codex-orchestrator${dot}CLI Monitor\n`;
 const configOptions = {
   get: { type: 'boolean' },
   profile: { type: 'string' },
-  'agy-account': { type: 'string' },
-  'gateway-threshold': { type: 'string' },
-};
-const watchOptions = {
-  once: { type: 'boolean' },
-  interval: { type: 'string' },
-  'no-quota': { type: 'boolean' },
 };
 
 const help = `Usage: agy-orch <command> [options]
 
-  config   View or edit Codex, AGY, and Gateway settings
-  watch    Monitor IDE jobs and Gemini Gateway approvals
+  config   View or edit Codex and AGY settings
+  watch    Monitor IDE jobs
   wait     Wait for a job to finish (see wait --help)
   web      Run Gemini Web worker commands (see web --help)
-  gateway  Run Gemini Gateway commands (see gateway --help)
   plugin   Manage the plugin (install, update, uninstall, status, doctor)
   agy-mcp  Start the AGY worker MCP server over Stdio
 
@@ -41,12 +32,9 @@ const configHelp = `Usage: agy-orch config [options]
   --get [--json]                   Show the saved settings
   --data-dir <path>                Override the shared plugin data directory
   --profile <balanced|quality|saver>  Set the Superagent routing profile
-  --gateway-data-dir <path>        Default: ~/.gemini-codex-gateway
-  --agy-account <name>             Default: default
-  --gateway-threshold <0-100>      Set the account's AGY approval threshold
 `;
 const watchHelp = `Usage: agy-orch watch [--once] [--json] [--interval <ms>] [--no-quota]
-                     [--data-dir <path>] [--gateway-data-dir <path>]
+                     [--data-dir <path>]
 `;
 
 const waitHelp = `Usage: agy-orch wait <jobId> [--timeout <sec>] [--interval <ms>] [--data-dir <path>] [--json]
@@ -74,91 +62,16 @@ function isFile(file) {
   return fs.statSync(file, { throwIfNoEntry: false })?.isFile();
 }
 
-async function openGatewayStore(dir, env) {
-  const home = (isWindows ? env.USERPROFILE || env.HOME : env.HOME || env.USERPROFILE) || os.homedir();
-  const dataDir = path.resolve(dir ?? path.join(home, '.gemini-codex-gateway'));
-  const { createStore, projectIdPattern, taskIdPattern } = await import('../../gemini-gateway/store.mjs');
-  const store = createStore(dataDir);
-  return {
-    dataDir, store, projectIdPattern,
-    readActivity() {
-      const projectCount = store.listProjects().filter(Boolean).length;
-      const pending = store.listAwaitingApprovals();
-      const worktrees = store.listPendingWorktrees();
-      return {
-        projectCount,
-        pendingApprovalCount: pending.length,
-        pendingTaskIds: pending.map((task) => task.id).filter((id) => taskIdPattern.test(id)).sort(),
-        pendingWorktreeCount: worktrees.length,
-        pendingWorktreeTaskIds: worktrees.map((task) => task.id).sort(),
-      };
-    },
-  };
-}
-
-function showConfig(plugin, gateway, stdout, json) {
-  if (json) {
-    stdout.write(`${JSON.stringify({ plugin, gateway }, null, 2)}\n`);
-    return;
-  }
-  const gatewaySummary = [
-    oneLine(gateway.dataDir),
-    `AGY account: ${gateway.agyAccount}`,
-    `Approval threshold: ${gateway.approvalThreshold}%`,
-    `Projects: ${gateway.projectCount}`,
-    `Pending AGY approvals: ${gateway.pendingApprovalCount}`,
-  ].join(dot);
-  stdout.write(`Routing: ${oneLine(plugin.routingProfile)}\nGateway: ${gatewaySummary}\n`);
-}
-
-function config(flags, gateway, io) {
-  const { get, json, 'data-dir': dataDir, 'agy-account': agyAccount = 'default', 'gateway-threshold': threshold, ...pluginFlags } = flags;
-  if (!gateway.projectIdPattern.test(agyAccount)) throw new Error('Invalid AGY account label.');
-  if (threshold !== undefined && (!/^\d{1,3}$/.test(threshold) || Number(threshold) > 100)) {
-    throw new Error('--gateway-threshold expects an integer from 0 to 100.');
-  }
-  if (io.stdin.isTTY && io.stdout.isTTY && !get && !json && threshold === undefined && !Object.keys(pluginFlags).length) {
+function config(flags, io) {
+  const { get, json, 'data-dir': dataDir, profile } = flags;
+  if (io.stdin.isTTY && io.stdout.isTTY && !get && !json && profile === undefined) {
     return bridgeMain(['config', ...(dataDir === undefined ? [] : [`--data-dir=${dataDir}`])], io);
   }
 
-  const { projectCount, pendingApprovalCount } = gateway.readActivity();
-  const approvalThreshold = threshold === undefined ? gateway.store.getThreshold(agyAccount) : Number(threshold);
   const pluginStore = createStateStore(resolveCliDataDir(dataDir, io.env));
-  const { config: plugin } = applyConfigFlags(pluginStore, pluginFlags);
-  if (threshold !== undefined) gateway.store.setThreshold(agyAccount, approvalThreshold);
-  showConfig(plugin, { dataDir: gateway.dataDir, agyAccount, approvalThreshold, projectCount, pendingApprovalCount }, io.stdout, json);
+  const { config: plugin } = applyConfigFlags(pluginStore, { profile });
+  io.stdout.write(json ? `${JSON.stringify({ plugin }, null, 2)}\n` : `Routing: ${oneLine(plugin.routingProfile)}\n`);
   return 0;
-}
-
-function watch(flags, gateway, io) {
-  const args = Object.entries(flags).map(([key, value]) => value === true ? `--${key}` : `--${key}=${value}`);
-  const write = (chunk, ...options) => {
-    // Bridge watch writes one complete snapshot at a time, separate from menu prompts.
-    if (typeof chunk !== 'string' || (!flags.json && !stripVTControlCharacters(chunk).startsWith(watchHeading))) {
-      return io.stdout.write(chunk, ...options);
-    }
-    const activity = gateway.readActivity();
-    if (!activity.projectCount && !activity.pendingApprovalCount && !activity.pendingWorktreeCount) {
-      return io.stdout.write(chunk, ...options);
-    }
-    if (flags.json) {
-      const snapshot = JSON.parse(chunk);
-      snapshot.gateway = { dataDir: gateway.dataDir, ...activity };
-      return io.stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`, ...options);
-    }
-    const ids = activity.pendingTaskIds.length ? `  Task IDs: ${activity.pendingTaskIds.join(', ')}\n` : '';
-    const worktreeIds = activity.pendingWorktreeTaskIds.length
-      ? `  Worktree task IDs: ${activity.pendingWorktreeTaskIds.join(', ')}\n` : '';
-    return io.stdout.write(`${chunk}\nGATEWAY\n  Projects: ${activity.projectCount}${dot}Pending AGY approvals: ${activity.pendingApprovalCount}${dot}Pending worktrees: ${activity.pendingWorktreeCount}\n${ids}${worktreeIds}`, ...options);
-  };
-  const stdout = new Proxy(io.stdout, {
-    get(target, key) {
-      if (key === 'write') return write;
-      const value = Reflect.get(target, key);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-  return bridgeMain(['watch', ...args], { ...io, stdout });
 }
 
 async function waitForJob(args, { env, stdout }) {
@@ -265,14 +178,13 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         stdout.write(command === 'config' ? configHelp : watchHelp);
         return 0;
       }
-      const { values: { 'gateway-data-dir': gatewayDir, ...flags } } = parseArgs({ args, options: {
+      if (command === 'watch') return await bridgeMain(argv, streams);
+      const { values: flags } = parseArgs({ args, options: {
         'data-dir': { type: 'string' },
-        'gateway-data-dir': { type: 'string' },
         json: { type: 'boolean' },
-        ...(command === 'config' ? configOptions : watchOptions),
+        ...configOptions,
       } });
-      const gateway = await openGatewayStore(gatewayDir, env);
-      return await (command === 'config' ? config(flags, gateway, streams) : watch(flags, gateway, streams));
+      return await config(flags, streams);
     }
     if (command === 'wait') {
       if (wantsHelp) {
@@ -284,15 +196,6 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     if (command === 'web') {
       const entry = path.join(root, 'packages', 'gemini-web-worker', 'cli.mjs');
       if (!isFile(entry)) throw new Error('Gemini Web worker CLI is unavailable here. Expected packages/gemini-web-worker/cli.mjs.');
-      return await runEntry(entry, args, streams);
-    }
-    if (command === 'gateway') {
-      const entry = path.join(root, 'gemini-gateway', 'cli.mjs');
-      if (!isFile(entry)) {
-        const sourceDir = installSourceDir();
-        const source = sourceDir ? `the source checkout at ${sourceDir}` : 'a source checkout';
-        throw new Error(`Gemini Gateway CLI is unavailable here. Run "node gemini-gateway/cli.mjs" from ${source}, or "node cli.mjs" from the standalone dist/gemini-gateway directory.`);
-      }
       return await runEntry(entry, args, streams);
     }
     if (command === 'plugin') {

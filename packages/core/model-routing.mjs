@@ -1,5 +1,5 @@
 /**
- * Dynamic, future-proof model routing helpers shared by bridge, CLI, and gemini-gateway.
+ * Dynamic, future-proof model routing helpers shared by bridge and CLI.
  * Pure Node ESM with zero external dependencies and zero hardcoded model version lists.
  */
 

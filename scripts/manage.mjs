@@ -237,11 +237,6 @@ export function collectRuntimeFiles(sourceDir = REPO_ROOT) {
     }
   }
 
-  // The unified CLI reads Gateway state even when the Gateway server is installed separately.
-  if (fs.existsSync(path.join(root, 'gemini-gateway', 'store.mjs'))) {
-    files.add('gemini-gateway/store.mjs');
-  }
-
   return [...files].sort();
 }
 

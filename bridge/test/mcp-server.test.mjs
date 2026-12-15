@@ -60,7 +60,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
   });
 
   it('maintains pure JSON-RPC stdout and exposes exact 5 model tools + codex_ui_open + 4 app_* tools', async () => {
-    assert.equal(client.getServerVersion()?.version, '1.5.0');
+    assert.equal(client.getServerVersion()?.version, '1.5.1');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
@@ -846,7 +846,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
 });
 
 it('cancels by conversation during dispatch setup and distinguishes an interrupt request from termination', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-bridge-cancel-'));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-cancel-'));
   const gate = () => {
     let release;
     const promise = new Promise((resolve) => { release = resolve; });

@@ -139,7 +139,7 @@ test('AGY MCP returns quota and review results and caps aggregate UTF-8 file tex
   await server.connect(serverTransport);
   await client.connect(clientTransport);
 
-  assert.deepEqual(client.getServerVersion(), { name: 'agy-worker', version: '1.5.0' });
+  assert.deepEqual(client.getServerVersion(), { name: 'agy-worker', version: '1.5.1' });
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), ['agy_quota', 'agy_review']);
   assert.ok(tools.every(({ annotations }) => annotations.readOnlyHint));

@@ -9,21 +9,18 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { createStore, writeJson } from '../../gemini-gateway/store.mjs';
 import { main } from '../../packages/cli/index.mjs';
 import { createStateStore } from '../state-store.mjs';
 
 const cli = fileURLToPath(new URL('../../packages/cli/index.mjs', import.meta.url));
 const bridgeCli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
-const pendingId = 'T-0000000000000001';
 
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orch-test-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const pluginDir = path.join(home, 'plugin data');
-  const gatewayDir = path.join(home, '.gemini-codex-gateway');
   const env = { ...process.env, HOME: home, USERPROFILE: home, PLUGIN_DATA: pluginDir, CODEX_TEST_OFFLINE: '1' };
-  return { pluginDir, gatewayDir, env };
+  return { pluginDir, env };
 }
 
 function run(args, env = process.env, entry = cli) {
@@ -34,49 +31,34 @@ test('unified help lists all subcommands and the alias', () => {
   for (const args of [[], ['--help'], ['-h']]) {
     const result = run(args);
     assert.equal(result.status, 0, result.stderr);
-    for (const command of ['config', 'watch', 'wait', 'web', 'gateway', 'plugin', 'agy-mcp']) {
+    for (const command of ['config', 'watch', 'wait', 'web', 'plugin', 'agy-mcp']) {
       assert.match(result.stdout, new RegExp(`^  ${command}\\s`, 'm'));
     }
     assert.match(result.stdout, /codex-orch is an alias/);
   }
 });
 
-test('config reads legacy plugin JSON alongside gateway settings and updates the selected account', (t) => {
-  const { env, pluginDir, gatewayDir } = fixture(t);
+test('config reads plugin settings and persists the routing profile', (t) => {
+  const { env, pluginDir } = fixture(t);
   const initial = run(['config', '--get', '--json'], env);
   assert.equal(initial.status, 0, initial.stderr);
   const legacy = run(['config', '--get', '--json'], env, bridgeCli);
   assert.equal(legacy.status, 0, legacy.stderr);
-  assert.deepEqual(JSON.parse(initial.stdout), {
-    plugin: JSON.parse(legacy.stdout),
-    gateway: { dataDir: gatewayDir, agyAccount: 'default', approvalThreshold: 25, projectCount: 0, pendingApprovalCount: 0 },
-  });
+  assert.deepEqual(JSON.parse(initial.stdout), { plugin: JSON.parse(legacy.stdout) });
   assert.equal(fs.existsSync(pluginDir), false);
-  assert.equal(fs.existsSync(gatewayDir), false);
 
-  const custom = `${gatewayDir} work`;
-  const updated = run([
-    'config', '--json', '--gateway-data-dir', custom, '--gateway-threshold', '30', '--agy-account', 'work',
-    '--profile', 'quality',
-  ], env);
+  const updated = run(['config', '--json', '--profile', 'quality'], env);
   assert.equal(updated.status, 0, updated.stderr);
   const result = JSON.parse(updated.stdout);
   assert.deepEqual(result.plugin, createStateStore(pluginDir).getConfig());
   assert.equal(result.plugin.routingProfile, 'quality');
-  assert.deepEqual(result.gateway, {
-    dataDir: custom, agyAccount: 'work', approvalThreshold: 30, projectCount: 0, pendingApprovalCount: 0,
-  });
-  assert.equal(createStore(custom).getThreshold('work'), 30);
-  assert.equal(createStore(custom).getThreshold('default'), 25);
-  assert.equal(fs.existsSync(gatewayDir), false);
-
-  const text = run(['config', '--get', '--gateway-data-dir', custom, '--agy-account', 'work'], env);
+  const text = run(['config', '--get'], env);
   assert.equal(text.status, 0, text.stderr);
-  assert.match(text.stdout, /^Routing: quality\nGateway:.*AGY account: work.*30%/);
+  assert.equal(text.stdout, 'Routing: quality\n');
 
-  const rejected = run(['config', '--profile', 'saver', '--gateway-threshold', '101'], env);
+  const rejected = run(['config', '--profile', 'invalid'], env);
   assert.equal(rejected.status, 1);
-  assert.match(rejected.stderr, /--gateway-threshold expects/);
+  assert.match(rejected.stderr, /--profile expects/);
   assert.deepEqual(createStateStore(pluginDir).getConfig(), result.plugin);
 });
 
@@ -96,46 +78,21 @@ test('interactive config delegates to the bridge menu', async (t) => {
   assert.equal(createStateStore(pluginDir).getConfig().routingProfile, 'saver');
 });
 
-test('watch appends gateway activity to a bridge snapshot when present', (t) => {
-  const { env, pluginDir, gatewayDir } = fixture(t);
+test('watch --once reports active bridge jobs in text and JSON', (t) => {
+  const { env, pluginDir } = fixture(t);
   createStateStore(pluginDir).upsertActiveJob({ jobId: 'ide-job', status: 'running' });
   const args = ['watch', '--once', '--no-quota'];
-  const empty = run(args, env);
-  assert.equal(empty.status, 0, empty.stderr);
-  assert.doesNotMatch(empty.stdout, /GATEWAY/);
+  const snapshot = run(args, env);
+  assert.equal(snapshot.status, 0, snapshot.stderr);
+  assert.match(snapshot.stdout, /\[CODEX\] ide-job/);
 
-  const custom = `${gatewayDir} work`;
-  writeJson(path.join(custom, 'projects', 'demo.json'), { id: 'demo' });
-  const projectsOnly = run([...args, '--gateway-data-dir', custom], env);
-  assert.equal(projectsOnly.status, 0, projectsOnly.stderr);
-  assert.match(projectsOnly.stdout, /Projects: 1 \u00b7 Pending AGY approvals: 0 \u00b7 Pending worktrees: 0/);
-  assert.doesNotMatch(projectsOnly.stdout, /Task IDs/);
-
-  const store = createStore(custom);
-  store.putTask({ id: pendingId, status: 'awaiting_approval', account: 'work' });
-  const worktreeId = 'T-0000000000000002';
-  store.putTask({ id: worktreeId, status: 'completed', account: 'work', worktreeStatus: 'pending_review' });
-  const populated = run([...args, `--gateway-data-dir=${custom}`], env);
-  assert.equal(populated.status, 0, populated.stderr);
-  assert.match(populated.stdout, /\[CODEX\] ide-job/);
-  assert.match(populated.stdout, new RegExp(`GATEWAY\\n  Projects: 1 \u00b7 Pending AGY approvals: 1 \u00b7 Pending worktrees: 1\\n  Task IDs: ${pendingId}\\n  Worktree task IDs: ${worktreeId}\\n`));
-
-  const json = run([...args, '--json', '--gateway-data-dir', custom], env);
+  const json = run([...args, '--json'], env);
   assert.equal(json.status, 0, json.stderr);
-  assert.deepEqual(JSON.parse(json.stdout).gateway, {
-    dataDir: custom, projectCount: 1, pendingApprovalCount: 1, pendingTaskIds: [pendingId],
-    pendingWorktreeCount: 1, pendingWorktreeTaskIds: [worktreeId],
-  });
-
-  const config = run(['config', '--get', '--json', '--gateway-data-dir', custom], env);
-  assert.equal(config.status, 0, config.stderr);
-  assert.deepEqual(JSON.parse(config.stdout).gateway, {
-    dataDir: custom, agyAccount: 'default', approvalThreshold: 25, projectCount: 1, pendingApprovalCount: 1,
-  });
+  assert.deepEqual(JSON.parse(json.stdout).activeJobs.map(job => job.jobId), ['ide-job']);
 });
 
-test('interactive watch refreshes Gateway approvals and preserves the bridge terminal controls', { timeout: 5000 }, async (t) => {
-  const { env, gatewayDir } = fixture(t);
+test('interactive watch refreshes jobs and preserves terminal controls', { timeout: 5000 }, async (t) => {
+  const { env, pluginDir } = fixture(t);
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -145,29 +102,15 @@ test('interactive watch refreshes Gateway approvals and preserves the bridge ter
 
   const [first] = await once(stdout, 'data', { signal: t.signal });
   assert.match(first.toString(), /^\x1b\[H\x1b\[2J/);
-  assert.doesNotMatch(first.toString(), /GATEWAY/);
+  assert.doesNotMatch(first.toString(), /ide-job/);
 
-  createStore(gatewayDir).putTask({ id: pendingId, status: 'awaiting_approval', account: 'default' });
+  createStateStore(pluginDir).upsertActiveJob({ jobId: 'ide-job', status: 'running' });
   const [refreshed] = await once(stdout, 'data', { signal: t.signal });
   assert.match(refreshed.toString(), /\[q\] Quit/);
-  assert.match(refreshed.toString(), /GATEWAY\n  Projects: 0 \u00b7 Pending AGY approvals: 1/);
+  assert.match(refreshed.toString(), /ide-job/);
 
   stdin.write('q');
   assert.equal(await result, 0, stderr.read()?.toString());
-});
-
-test('gateway delegates help, arguments, and exit status to its CLI', (t) => {
-  const { env, gatewayDir } = fixture(t);
-  const help = run(['gateway', '--help'], env);
-  assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /Usage: gemini-gateway/);
-
-  const threshold = run(['gateway', 'threshold', '30', '--data-dir', gatewayDir, '--agy-account', 'work'], env);
-  assert.equal(threshold.status, 0, threshold.stderr);
-  assert.equal(createStore(gatewayDir).getThreshold('work'), 30);
-  const invalid = run(['gateway', 'unknown', '--data-dir', gatewayDir], env);
-  assert.equal(invalid.status, 1);
-  assert.match(invalid.stderr, /Unknown command or invalid arguments/);
 });
 
 test('agy-mcp delegates the Stdio session to the AGY worker', async (t) => {

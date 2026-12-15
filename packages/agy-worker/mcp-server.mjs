@@ -7,7 +7,6 @@ import { createAgyWorker, WorkerError } from './driver.mjs';
 const resolvers = [
   createRequire(import.meta.url),
   createRequire(new URL('../../bridge/package.json', import.meta.url)),
-  createRequire(new URL('../../gemini-gateway/package.json', import.meta.url)),
 ];
 const maxTotalFileBytes = 64_000;
 const readOnly = { readOnlyHint: true, openWorldHint: true };
@@ -37,7 +36,7 @@ function result(value, isError = false) {
 export function createAgyMcpServer({ worker }) {
   const { McpServer } = loadDependency('@modelcontextprotocol/sdk/server/mcp.js');
   const { z } = loadDependency('zod');
-  const server = new McpServer({ name: 'agy-worker', version: '1.5.0' });
+  const server = new McpServer({ name: 'agy-worker', version: '1.5.1' });
 
   server.registerTool('agy_quota', {
     description: 'Read the live AGY Gemini and Claude/GPT usage windows.',

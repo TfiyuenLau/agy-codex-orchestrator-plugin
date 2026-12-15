@@ -14,7 +14,7 @@ const ToggleAuxPaneResultSchema = z.object({
 }).passthrough();
 
 const app = new App(
-  { name: 'codex-orchestrator-console', version: '1.5.0' },
+  { name: 'codex-orchestrator-console', version: '1.5.1' },
   {},
 );
 
@@ -1182,7 +1182,7 @@ function renderPluginFooter(state) {
   }
 
   el.pluginFooter.hidden = false;
-  const version = plugin.version ? `v${plugin.version}` : 'v1.5.0';
+  const version = plugin.version ? `v${plugin.version}` : 'v1.5.1';
   const mode = plugin.mode || 'repo';
   const hasUpdate = Boolean(plugin.updateAvailable);
 
