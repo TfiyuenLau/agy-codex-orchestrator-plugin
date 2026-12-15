@@ -275,7 +275,7 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
         profiles: ['balanced', 'quality', 'saver'],
       },
       models: {
-        defaultModel: 'gpt-6.2-sol',
+        defaultModel: 'gpt-6.3-astra',
         latestSol: 'gpt-6.2-sol',
         latestAstra: 'gpt-6.3-astra',
         available: [
@@ -468,8 +468,8 @@ describe('UI bundle audit (bridge/ui/dist/console.html)', () => {
     // Verify read-only live model catalog strip
     const catalogStrip = byId.get('model-catalog-strip');
     assert.equal(catalogStrip.children.length, 3);
-    assert.equal(catalogStrip.children[0].textContent, 'Sol 6.2');
-    assert.equal(catalogStrip.children[1].textContent, 'Astra 6.3');
+    assert.equal(catalogStrip.children[0].textContent, 'Astra 6.3');
+    assert.equal(catalogStrip.children[1].textContent, 'Sol 6.2');
     assert.equal(catalogStrip.children[2].textContent, '+3');
     assert.match(catalogStrip.children[2].title, /gpt-6\.1-terra/);
 
@@ -535,12 +535,17 @@ describe('Plugin manifests, skills, subagents, and architecture invariants', () 
 
     const mcpConfig = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'mcp_config.json'), 'utf8'));
     const srv = mcpConfig.mcpServers?.bridge;
+    assert.deepEqual(Object.keys(mcpConfig.mcpServers).sort(), ['bridge', 'web']);
+    const web = mcpConfig.mcpServers.web;
+    assert.equal(web.command, 'node');
+    assert.ok(web.args.includes('${PLUGIN_ROOT}/packages/gemini-web-worker/server.mjs'));
+    assert.ok(web.args.includes('--data-dir=${PLUGIN_DATA}'));
     assert.ok(srv, 'mcp_config.json must define mcpServers.bridge');
     assert.equal(srv.command, 'node');
     assert.ok(srv.args.includes('${PLUGIN_ROOT}/bridge/server.mjs'));
     assert.ok(srv.args.some((a) => a.includes('${PLUGIN_DATA}')));
     assert.equal(srv.env.CODEX_NETWORK_ACCESS, 'false');
-    assert.equal(srv.env.CODEX_MAX_WAIT_SEC, '45');
+    assert.equal(srv.env.CODEX_MAX_WAIT_SEC, '90');
     assert.equal(srv.env.CODEX_RECEIPT_MAX_CHARS, '3500');
     assert.equal(srv.env.CODEX_THREAD_MAX_TURNS, '6');
     assert.equal(srv.env.CODEX_TASK_MAX_ROUNDS, '2');
@@ -572,31 +577,31 @@ describe('Plugin manifests, skills, subagents, and architecture invariants', () 
     }
   });
 
-  it('validates skills/codex/SKILL.md, skills/codex-off/SKILL.md, and static Gemini agents/*.md frontmatter & constraints', () => {
-    const skillPath = path.join(REPO_ROOT, 'skills', 'codex', 'SKILL.md');
-    assert.equal(fs.existsSync(skillPath), true, 'skills/codex/SKILL.md must exist');
+  it('validates skills/agy-orch/SKILL.md, skills/agy-orch-off/SKILL.md, and static Gemini agents/*.md frontmatter & constraints', () => {
+    const skillPath = path.join(REPO_ROOT, 'skills', 'agy-orch', 'SKILL.md');
+    assert.equal(fs.existsSync(skillPath), true, 'skills/agy-orch/SKILL.md must exist');
     const skillText = fs.readFileSync(skillPath, 'utf8');
     const skillFm = parseYamlFrontmatter(skillText);
-    assert.ok(skillFm, 'skills/codex/SKILL.md must have YAML frontmatter');
-    assert.match(skillFm, /^name:\s*codex\b/m);
+    assert.ok(skillFm, 'skills/agy-orch/SKILL.md must have YAML frontmatter');
+    assert.match(skillFm, /^name:\s*(?:agy-orch|codex)\b/m);
     assert.match(skillFm, /^description:/m);
     assert.ok(skillText.includes('update_focus') && skillText.includes('update_steps'));
     assert.ok(skillText.includes('replanIf'));
 
-    const offSkillPath = path.join(REPO_ROOT, 'skills', 'codex-off', 'SKILL.md');
-    assert.equal(fs.existsSync(offSkillPath), true, 'skills/codex-off/SKILL.md must exist');
+    const offSkillPath = path.join(REPO_ROOT, 'skills', 'agy-orch-off', 'SKILL.md');
+    assert.equal(fs.existsSync(offSkillPath), true, 'skills/agy-orch-off/SKILL.md must exist');
     const offSkillText = fs.readFileSync(offSkillPath, 'utf8');
     const offSkillFm = parseYamlFrontmatter(offSkillText);
-    assert.ok(offSkillFm, 'skills/codex-off/SKILL.md must have YAML frontmatter');
-    assert.match(offSkillFm, /^name:\s*codex-off\b/m);
+    assert.ok(offSkillFm, 'skills/agy-orch-off/SKILL.md must have YAML frontmatter');
+    assert.match(offSkillFm, /^name:\s*(?:agy-orch|codex)-off\b/m);
     assert.match(offSkillFm, /^description:/m);
 
-    const cfgSkillPath = path.join(REPO_ROOT, 'skills', 'codex-config', 'SKILL.md');
-    assert.equal(fs.existsSync(cfgSkillPath), true, 'skills/codex-config/SKILL.md must exist');
+    const cfgSkillPath = path.join(REPO_ROOT, 'skills', 'agy-orch-config', 'SKILL.md');
+    assert.equal(fs.existsSync(cfgSkillPath), true, 'skills/agy-orch-config/SKILL.md must exist');
     const cfgSkillText = fs.readFileSync(cfgSkillPath, 'utf8');
     const cfgSkillFm = parseYamlFrontmatter(cfgSkillText);
-    assert.ok(cfgSkillFm, 'skills/codex-config/SKILL.md must have YAML frontmatter');
-    assert.match(cfgSkillFm, /^name:\s*codex-config\b/m);
+    assert.ok(cfgSkillFm, 'skills/agy-orch-config/SKILL.md must have YAML frontmatter');
+    assert.match(cfgSkillFm, /^name:\s*(?:agy-orch|codex)-config\b/m);
     assert.match(cfgSkillFm, /^description:/m);
 
     for (const agentFile of ['repo-researcher.md', 'frontend-ui.md']) {

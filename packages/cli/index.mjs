@@ -28,6 +28,8 @@ const help = `Usage: agy-orch <command> [options]
 
   config   View or edit Codex, AGY, and Gateway settings
   watch    Monitor IDE jobs and Gemini Gateway approvals
+  wait     Wait for a job to finish (see wait --help)
+  web      Run Gemini Web worker commands (see web --help)
   gateway  Run Gemini Gateway commands (see gateway --help)
   plugin   Manage the plugin (install, update, uninstall, status, doctor)
   agy-mcp  Start the AGY worker MCP server over Stdio
@@ -46,6 +48,14 @@ const configHelp = `Usage: agy-orch config [options]
 const watchHelp = `Usage: agy-orch watch [--once] [--json] [--interval <ms>] [--no-quota]
                      [--data-dir <path>] [--gateway-data-dir <path>]
 `;
+
+const waitHelp = `Usage: agy-orch wait <jobId> [--timeout <sec>] [--interval <ms>] [--data-dir <path>] [--json]
+Wait up to 180 seconds by default, polling every 500 ms as a fallback.
+Exit 0 on any terminal status or 124 with current progress on timeout.
+`;
+const terminalStatuses = new Set([
+  'succeeded', 'failed', 'rate_limited', 'blocked', 'canceled', 'login_required', 'captcha_required',
+]);
 
 function oneLine(value) {
   return stripVTControlCharacters(String(value ?? '')).replace(/[\p{Cc}\s]+/gu, ' ').trim();
@@ -151,6 +161,65 @@ function watch(flags, gateway, io) {
   return bridgeMain(['watch', ...args], { ...io, stdout });
 }
 
+async function waitForJob(args, { env, stdout }) {
+  const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
+    timeout: { type: 'string', default: '180' },
+    interval: { type: 'string', default: '500' },
+    'data-dir': { type: 'string' },
+    json: { type: 'boolean' },
+  } });
+  const [jobId] = positionals;
+  if (positionals.length !== 1 || !jobId.trim()) throw new Error(waitHelp);
+  const timeout = Number(values.timeout) * 1000;
+  const interval = Number(values.interval);
+  if (!values.timeout.trim() || !Number.isFinite(timeout) || timeout < 0 || timeout > 2147483647) {
+    throw new Error('--timeout expects a nonnegative duration in seconds up to 2147483.');
+  }
+  if (!Number.isInteger(interval) || interval < 1 || interval > 2147483647) {
+    throw new Error('--interval expects 1 to 2147483647 milliseconds.');
+  }
+
+  const store = createStateStore(resolveCliDataDir(values['data-dir'], env));
+  const filename = path.basename(store.getJobStatePath(jobId));
+  const started = Date.now();
+  let state;
+  await new Promise((resolve) => {
+    let watcher;
+    function check(expired = false) {
+      state = store.readJobState(jobId) ?? state;
+      if (!expired && !terminalStatuses.has(state?.status)) return;
+      watcher?.close();
+      clearInterval(poll);
+      clearTimeout(deadline);
+      resolve();
+    }
+    const poll = setInterval(check, interval);
+    const deadline = setTimeout(() => check(true), timeout);
+    // Watch the directory before reading so atomic replacements cannot race setup.
+    try {
+      watcher = fs.watch(store.getJobsDir(), (_, name) => {
+        if (!name || name === filename) check();
+      });
+      watcher.on('error', () => watcher.close());
+    } catch {
+      // Polling remains available on filesystems without watch support.
+    }
+    check(timeout === 0);
+  });
+
+  const status = state?.status ?? 'unknown';
+  const done = terminalStatuses.has(status);
+  const elapsedSec = Math.max(0, Math.floor((Date.now() - (state?.startedAtMs ?? started)) / 1000));
+  const result = done
+    ? { jobId, status, receipt: state.receipt ?? null }
+    : { jobId, status, phase: state?.phase ?? null, liveActivity: state?.liveActivity ?? null, elapsedSec };
+  const detail = done
+    ? state.receipt?.summary ?? state.summary ?? (typeof state.receipt === 'string' ? state.receipt : '')
+    : [result.phase, result.liveActivity, `${elapsedSec}s elapsed`].filter(Boolean).join(dot);
+  stdout.write(values.json ? JSON.stringify(result) + '\n' : [jobId, status, detail].map(oneLine).filter(Boolean).join(dot) + '\n');
+  return done ? 0 : 124;
+}
+
 function runEntry(entry, args, { env, stdin, stdout, stderr }) {
   const stdio = [
     stdin === process.stdin ? 'inherit' : 'pipe',
@@ -204,6 +273,18 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       } });
       const gateway = await openGatewayStore(gatewayDir, env);
       return await (command === 'config' ? config(flags, gateway, streams) : watch(flags, gateway, streams));
+    }
+    if (command === 'wait') {
+      if (wantsHelp) {
+        stdout.write(waitHelp);
+        return 0;
+      }
+      return await waitForJob(args, streams);
+    }
+    if (command === 'web') {
+      const entry = path.join(root, 'packages', 'gemini-web-worker', 'cli.mjs');
+      if (!isFile(entry)) throw new Error('Gemini Web worker CLI is unavailable here. Expected packages/gemini-web-worker/cli.mjs.');
+      return await runEntry(entry, args, streams);
     }
     if (command === 'gateway') {
       const entry = path.join(root, 'gemini-gateway', 'cli.mjs');

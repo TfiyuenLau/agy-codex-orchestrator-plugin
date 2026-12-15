@@ -86,15 +86,16 @@ export function findLatestCodexFamily(available, family) {
 }
 
 /**
- * Resolves the safe default Codex model when a caller omits `model`.
- * Always prefers the latest `Sol` model over CLI defaults like `Astra` to avoid
- * accidental high-burn consumption on routine work.
+ * Prefers the latest Astra, then the latest Sol when a caller omits `model`.
+ * Falls back to the CLI default, then the first available model.
  *
  * @param {Array<{ id: string }>} available
  * @param {string | null | undefined} [cliDefaultModel]
  * @returns {string | null}
  */
 export function resolveDefaultCodexModel(available = [], cliDefaultModel = null) {
+  const latestAstra = findLatestCodexFamily(available, 'astra');
+  if (latestAstra?.id) return latestAstra.id;
   const latestSol = findLatestCodexFamily(available, 'sol');
   if (latestSol?.id) return latestSol.id;
   if (typeof cliDefaultModel === 'string' && cliDefaultModel.trim()) return cliDefaultModel.trim();

@@ -11,7 +11,7 @@ import { acquireLock } from './cli.mjs';
 import { checkTargetLocation, createStore, isProjectPath, projectRoot, sanitizeGatewayText, taskIdPattern, validateVerifyCommand } from './store.mjs';
 
 const { resolveAgyCommand } = await import(new URL('agy-usage.mjs', coreDirectory));
-const { AGY_RECOMMENDED_MODELS, enforceMinimumEffort, findLatestCodexFamily, resolveDefaultCodexModel } =
+const { AGY_RECOMMENDED_MODELS, enforceMinimumEffort, resolveDefaultCodexModel } =
   await import(new URL('model-routing.mjs', coreDirectory));
 const { createStateStore } = await import(new URL('state-store.mjs', coreDirectory));
 const { createWorktreeManager } = await import(worktreeManagerModule);
@@ -32,8 +32,7 @@ async function runCodexJob(task, tool, args, { setWorkerJobId, codexCall, codexQ
     const status = await codexQuota?.(jobSignal).catch(() => null);
     const catalog = status?.models;
     const discovered = resolveDefaultCodexModel(catalog?.available, catalog?.cliDefaultModel ?? catalog?.defaultModel);
-    // Leave an Astra default implicit so the bridge can reject it or discover Sol itself.
-    if (discovered && !findLatestCodexFamily([{ id: discovered }], 'astra')) model = discovered;
+    if (discovered) model = discovered;
   }
   jobSignal.throwIfAborted();
   let runningJobId;

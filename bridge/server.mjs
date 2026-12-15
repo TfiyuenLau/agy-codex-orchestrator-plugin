@@ -20,7 +20,7 @@ import { sortActiveJobs } from './hooks/common.mjs';
 import { isWindows, normalizePathForCompare, spawnSafe, toFileUri } from './platform.mjs';
 import {
   AGY_RECOMMENDED_MODELS, EFFORT_ORDER, MIN_SUBAGENT_EFFORT, ROUTING_PROFILES,
-  buildCodexCatalogSummary, enforceMinimumEffort, findLatestCodexFamily, resolveDefaultCodexModel,
+  buildCodexCatalogSummary, enforceMinimumEffort, resolveDefaultCodexModel,
 } from '../packages/core/model-routing.mjs';
 import { createStateStore } from './state-store.mjs';
 import { buildExecutionReceipt, buildReadableRunReport, createLogOffloader, formatHeartbeat } from './summarizer.mjs';
@@ -468,7 +468,7 @@ export function getPluginLifecycleMetadata({ pluginRoot = null, env = process.en
   const meta = readJsonFileQuiet(path.join(resolvedRoot, '.install-meta.json'));
 
   const name = String(meta?.name || manifest.name || 'codex-orchestrator');
-  const version = String(manifest.version || meta?.version || '1.4.0');
+  const version = String(manifest.version || meta?.version || '1.5.0');
   const installedAt =
     typeof meta?.installedAt === 'string' && meta.installedAt.trim() ? meta.installedAt : null;
 
@@ -540,7 +540,7 @@ export function createCodexBridgeServer({
   worktreeManager: injectedWorktreeManager = null,
   env = process.env,
 } = {}) {
-  const MAX_WAIT_SEC = parseIntEnv(env, 'CODEX_MAX_WAIT_SEC', 45, { min: 1, max: 45 });
+  const MAX_WAIT_SEC = parseIntEnv(env, 'CODEX_MAX_WAIT_SEC', 90, { min: 1, max: 90 });
   const RECEIPT_MAX_CHARS = parseIntEnv(env, 'CODEX_RECEIPT_MAX_CHARS', 3500, { min: 512, max: 10000 });
   const THREAD_MAX_TURNS = parseIntEnv(env, 'CODEX_THREAD_MAX_TURNS', 6, { min: 1, max: 50 });
   const TASK_MAX_ROUNDS = parseIntEnv(env, 'CODEX_TASK_MAX_ROUNDS', 2, { min: 1, max: 10 });
@@ -565,7 +565,7 @@ export function createCodexBridgeServer({
   const mcpServer = new McpServer(
     {
       name: 'codex-bridge',
-      version: '1.4.0',
+      version: '1.5.0',
     },
     {
       capabilities: {
@@ -673,7 +673,27 @@ export function createCodexBridgeServer({
     };
   }
 
+  function persistJobSnapshot(job) {
+    try {
+      stateStore.writeJobState(job.jobId, {
+        jobId: job.jobId,
+        family: 'codex',
+        scopeKey: job.scopeKey,
+        status: job.status,
+        phase: job.phase,
+        liveActivity: job.liveActivity,
+        startedAtMs: job.startedAtMs,
+        updatedAtMs: Date.now(),
+        finishedAtMs: job.finishedAt,
+        receipt: job.receipt,
+      });
+    } catch (err) {
+      process.stderr.write(`[codex-bridge] writeJobState error: ${err?.message || err}\n`);
+    }
+  }
+
   function persistJobState(job) {
+    persistJobSnapshot(job);
     try {
       stateStore.upsertActiveJob(toPersistedActiveJob(job));
     } catch (err) {
@@ -870,16 +890,6 @@ export function createCodexBridgeServer({
     const conversationId = String(args.conversationId || 'default').trim();
     const contract = normalizeContractInput(args);
     const effectiveModel = args.model || resolveDefaultCodexModel(modelsInfo.available, modelsInfo.defaultModel);
-    // A CLI default can still point to Astra when the live catalog contains no Sol.
-    if (!args.model && findLatestCodexFamily([{ id: effectiveModel }], 'astra')) {
-      return {
-        rejected: true,
-        payload: {
-          status: 'blocked',
-          summary: 'Select a Codex model explicitly. The catalog has no Sol and the CLI default is Astra.',
-        },
-      };
-    }
     const supportedEfforts = modelsInfo.available.find((model) => model.id === effectiveModel)?.supportedEfforts;
     const effort = enforceMinimumEffort(args.effort, supportedEfforts);
     const effectiveEffort = EFFORT_ORDER.indexOf(effort) >= EFFORT_ORDER.indexOf(MIN_SUBAGENT_EFFORT)
@@ -1380,6 +1390,7 @@ export function createCodexBridgeServer({
 
       // Persist updated job (kept while uncollected or pending worktree review)
       if (job.collected && job.worktreeStatus !== 'pending_review') {
+        persistJobSnapshot(job);
         stateStore.removeActiveJob(job.conversationId, job.jobId);
       } else {
         persistJobState(job);
@@ -1466,7 +1477,7 @@ export function createCodexBridgeServer({
 
   const routingInputSchema = {
     effort: effortSchema.describe('Requested reasoning effort. The minimum is medium.'),
-    model: z.string().optional().describe('Requested Codex model. Defaults to the latest discovered Sol.'),
+    model: z.string().optional().describe('Requested Codex model. Defaults to the latest discovered Astra (fallback Sol).'),
     routingReason: z.string().max(120).optional(),
   };
 
@@ -1486,16 +1497,16 @@ export function createCodexBridgeServer({
     round: z.number().int().min(1).optional().describe('Task round number (2-round stop-loss).'),
   };
 
-  // 1. codex_run (sync up to <=45s, auto-promotes to async heartbeat)
+  // 1. codex_run (sync up to <=90s, auto-promotes to async heartbeat)
   mcpServer.registerTool(
     'codex_run',
     {
       title: 'Run Codex Worker',
       description:
-        'Execute an offline Codex task and wait up to 45s. If still running at the deadline, auto-promotes to async and returns a compact heartbeat with jobId for codex_collect.',
+        'Execute an offline Codex task and wait up to 90s. If still running at the deadline, auto-promotes to async and returns a compact heartbeat with jobId for codex_collect.',
       inputSchema: {
         ...dispatchInputSchema,
-        waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (capped at 45).'),
+        waitSec: z.number().min(0).max(90).optional().describe('Max wait seconds (default 45, max 90).'),
       },
     },
     async (args) => {
@@ -1504,7 +1515,7 @@ export function createCodexBridgeServer({
         return makeToolResult(started.payload);
       }
       const { job } = started;
-      const waitSec = args.waitSec ?? MAX_WAIT_SEC;
+      const waitSec = args.waitSec ?? 45;
       const finished = await waitForJob(job, waitSec);
       if (!finished) {
         return buildHeartbeatResult(job);
@@ -1541,16 +1552,16 @@ export function createCodexBridgeServer({
     },
   );
 
-  // 3. codex_collect (bounded wait <=45s; returns heartbeat or <=3500-char Receipt)
+  // 3. codex_collect (bounded wait <=90s; returns heartbeat or <=3500-char Receipt)
   mcpServer.registerTool(
     'codex_collect',
     {
       title: 'Collect Codex Result',
       description:
-        'Wait up to 45s (default 45s) for a dispatched Codex job. Returns a <=240-char heartbeat if still running, or the <=3500-char Unified Execution Receipt once finished.',
+        'Wait up to 90s (default 45s) for a dispatched Codex job. Returns a <=240-char heartbeat if still running, or the <=3500-char Unified Execution Receipt once finished.',
       inputSchema: {
         jobId: z.string().min(1).describe('Job ID returned by codex_dispatch or codex_run.'),
-        waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (default 45, max 45).'),
+        waitSec: z.number().min(0).max(90).optional().describe('Max wait seconds (default 45, max 90).'),
       },
     },
     async (args) => {
@@ -1575,7 +1586,7 @@ export function createCodexBridgeServer({
         );
       }
 
-      const waitSec = args.waitSec ?? Math.min(45, MAX_WAIT_SEC);
+      const waitSec = args.waitSec ?? 45;
       const finished = await waitForJob(job, waitSec);
       if (!finished) {
         return buildHeartbeatResult(job);
@@ -1601,7 +1612,7 @@ export function createCodexBridgeServer({
         criteria: z.union([z.string(), z.array(z.string())]).optional().describe('Review criteria.'),
         interfaceContract: z.string().optional().describe('Expected contract to verify against.'),
         ...routingInputSchema,
-        waitSec: z.number().min(0).max(45).optional().describe('Max wait seconds (capped at 45).'),
+        waitSec: z.number().min(0).max(90).optional().describe('Max wait seconds (default 45, max 90).'),
       },
     },
     async (args) => {
@@ -1618,7 +1629,7 @@ export function createCodexBridgeServer({
         return makeToolResult(started.payload);
       }
       const { job } = started;
-      const waitSec = args.waitSec ?? MAX_WAIT_SEC;
+      const waitSec = args.waitSec ?? 45;
       const finished = await waitForJob(job, waitSec);
       if (!finished) {
         return buildHeartbeatResult(job);

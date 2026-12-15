@@ -133,13 +133,13 @@ async function main() {
     return;
   }
 
-  // UI & App-only tools are ALWAYS allowed regardless of /codex session lock
+  // UI & App-only tools are ALWAYS allowed regardless of /agy-orch session lock
   if (category === 'ui') {
     writeOutput({ decision: 'allow' });
     return;
   }
 
-  // Allow read-only status & global config actions via /codex-config even when /codex execution lock is off
+  // Allow read-only status & global config actions via /agy-orch-config even when /agy-orch execution lock is off
   if (
     category === 'model' &&
     toolName === 'codex_manage' &&
@@ -161,8 +161,8 @@ async function main() {
       writeOutput({
         decision: 'deny',
         reason:
-          `Tool '${toolName}' is blocked because /codex mode is not active for conversation '${conversationId || 'unknown'}'. ` +
-          'Invoke /codex in a single-model master session to unlock (subagents are not permitted to invoke codex_*).',
+          `Tool '${toolName}' is blocked because /agy-orch mode is not active for conversation '${conversationId || 'unknown'}'. ` +
+          'Invoke /agy-orch (alias /codex) in a single-model master session to unlock (subagents are not permitted to invoke codex_*).',
       });
       return;
     }

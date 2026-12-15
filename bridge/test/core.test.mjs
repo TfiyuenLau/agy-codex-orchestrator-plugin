@@ -189,7 +189,7 @@ describe('state-store.mjs', () => {
     assert.equal(findLatestCodexFamily(available, 'astra'), available[4]);
     assert.deepEqual(buildCodexCatalogSummary(available, cliDefaultModel), {
       available, latestSol: 'gpt-6.10-sol', latestAstra: cliDefaultModel,
-      defaultModel: 'gpt-6.10-sol', cliDefaultModel,
+      defaultModel: 'gpt-6.9.2-astra', cliDefaultModel,
     });
     assert.deepEqual(buildCodexCatalogSummary(), {
       available: [], latestSol: null, latestAstra: null, defaultModel: null, cliDefaultModel: null,

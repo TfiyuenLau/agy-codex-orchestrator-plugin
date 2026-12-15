@@ -34,7 +34,7 @@ test('unified help lists all subcommands and the alias', () => {
   for (const args of [[], ['--help'], ['-h']]) {
     const result = run(args);
     assert.equal(result.status, 0, result.stderr);
-    for (const command of ['config', 'watch', 'gateway', 'plugin', 'agy-mcp']) {
+    for (const command of ['config', 'watch', 'wait', 'web', 'gateway', 'plugin', 'agy-mcp']) {
       assert.match(result.stdout, new RegExp(`^  ${command}\\s`, 'm'));
     }
     assert.match(result.stdout, /codex-orch is an alias/);

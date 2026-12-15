@@ -264,7 +264,7 @@ test('config TTY edits the routing profile and shows the catalog read-only', asy
   assert.equal(await main(['config', '--json', '--models'], { ...json, listModels }), 0, json.errors());
   const { models, ...settings } = JSON.parse(json.output());
   assert.deepEqual(settings, config);
-  assert.equal(models.defaultModel, 'gpt-6.10-sol');
+  assert.equal(models.defaultModel, 'gpt-6.10-astra');
   assert.deepEqual(createStateStore(dir).getConfig(), config);
 });
 

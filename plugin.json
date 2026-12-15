@@ -1,12 +1,12 @@
 {
   "name": "codex-orchestrator",
   "displayName": "codex-orchestrator",
-  "version": "1.4.0",
-  "description": "Standalone /codex orchestration mode coordinating heterogeneous offline Codex CLI and native Gemini subagents from a single AGY master session.",
+  "version": "1.5.0",
+  "description": "Standalone /agy-orch orchestration mode coordinating heterogeneous offline Codex CLI, native Gemini subagents, and Gemini Web subagents from a single AGY master session.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/codex Implement a multi-file backend feature with offline unit tests",
-    "/codex Refactor a core module in an isolated git worktree and run verification",
-    "/codex Run a parallel backend (Codex) and frontend UI (Gemini) implementation"
+    "/agy-orch Implement a multi-file backend feature with offline unit tests",
+    "/agy-orch Refactor a core module in an isolated git worktree and run verification",
+    "/agy-orch Run a parallel backend (Codex) and frontend UI (Gemini) implementation"
   ]
 }

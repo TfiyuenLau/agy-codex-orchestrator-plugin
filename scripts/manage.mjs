@@ -227,7 +227,7 @@ export function collectRuntimeFiles(sourceDir = REPO_ROOT) {
     }
   }
 
-  for (const dir of ['packages/core', 'packages/agy-worker', 'packages/cli']) {
+  for (const dir of ['packages/core', 'packages/agy-worker', 'packages/gemini-web-worker', 'packages/cli']) {
     const packageDir = path.join(root, dir);
     if (!fs.existsSync(packageDir)) continue;
     for (const entry of fs.readdirSync(packageDir, { withFileTypes: true })) {
@@ -1152,7 +1152,8 @@ export async function runDoctor(options = {}) {
     'plugin.json',
     'mcp_config.json',
     'hooks.json',
-    'skills/codex/SKILL.md',
+    'skills/agy-orch/SKILL.md',
+    'packages/gemini-web-worker/server.mjs',
     'bridge/server.mjs',
     'bridge/ui/dist/console.html',
   ];

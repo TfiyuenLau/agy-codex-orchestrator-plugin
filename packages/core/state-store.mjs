@@ -97,6 +97,7 @@ function readJsonSafe(filePath, fallback = null) {
 export function createStateStore(dataDir) {
   const rootDir = resolveDataDir(dataDir);
   const sessionsDir = path.join(rootDir, 'sessions');
+  const jobsDir = path.join(rootDir, 'jobs');
   const activeJobsDir = path.join(rootDir, 'active-jobs');
   const runsDir = path.join(rootDir, 'runs');
   const worktreesDir = path.join(rootDir, 'worktrees');
@@ -109,6 +110,7 @@ export function createStateStore(dataDir) {
   function ensureDirs() {
     fs.mkdirSync(rootDir, { recursive: true });
     fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.mkdirSync(jobsDir, { recursive: true });
     fs.mkdirSync(activeJobsDir, { recursive: true });
     fs.mkdirSync(runsDir, { recursive: true });
     fs.mkdirSync(worktreesDir, { recursive: true });
@@ -168,6 +170,24 @@ export function createStateStore(dataDir) {
     };
     writeAtomicJson(getSessionPath(conversationId), next);
     return next;
+  }
+
+  function getJobsDir() {
+    fs.mkdirSync(jobsDir, { recursive: true });
+    return jobsDir;
+  }
+
+  function getJobStatePath(jobId) {
+    return path.join(jobsDir, `${sanitizeId(jobId)}.json`);
+  }
+
+  function writeJobState(jobId, payload) {
+    writeAtomicJson(getJobStatePath(jobId), payload);
+  }
+
+  function readJobState(jobId) {
+    const state = readJsonSafe(getJobStatePath(jobId));
+    return state && typeof state === 'object' && !Array.isArray(state) ? state : null;
   }
 
   // --- Active Jobs (per conversationId isolation; omitted aggregates all) ---
@@ -524,6 +544,10 @@ export function createStateStore(dataDir) {
     getSession,
     setSession,
     getActiveJobs,
+    getJobsDir,
+    getJobStatePath,
+    writeJobState,
+    readJobState,
     upsertActiveJob,
     removeActiveJob,
     getThreads,

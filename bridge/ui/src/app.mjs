@@ -14,7 +14,7 @@ const ToggleAuxPaneResultSchema = z.object({
 }).passthrough();
 
 const app = new App(
-  { name: 'codex-orchestrator-console', version: '1.4.0' },
+  { name: 'codex-orchestrator-console', version: '1.5.0' },
   {},
 );
 
@@ -474,16 +474,16 @@ function renderModelCatalogStrip(models) {
     return;
   }
 
-  if (latestSol) {
-    const label = formatCatalogFamilyLabel(latestSol, 'Sol') || latestSol;
-    el.modelCatalogStrip.appendChild(
-      mk('span', 'catalog-pill catalog-pill-primary', label, `Latest Sol: ${latestSol}`),
-    );
-  }
   if (latestAstra) {
     const label = formatCatalogFamilyLabel(latestAstra, 'Astra') || latestAstra;
     el.modelCatalogStrip.appendChild(
-      mk('span', 'catalog-pill catalog-pill-secondary', label, `Latest Astra (extreme tasks only): ${latestAstra}`),
+      mk('span', 'catalog-pill catalog-pill-primary', label, `Latest Astra (default Codex workhorse): ${latestAstra}`),
+    );
+  }
+  if (latestSol) {
+    const label = formatCatalogFamilyLabel(latestSol, 'Sol') || latestSol;
+    el.modelCatalogStrip.appendChild(
+      mk('span', 'catalog-pill catalog-pill-secondary', label, `Latest Sol (saver Codex workhorse): ${latestSol}`),
     );
   }
   if (!latestSol && !latestAstra && defaultModel) {
@@ -1182,7 +1182,7 @@ function renderPluginFooter(state) {
   }
 
   el.pluginFooter.hidden = false;
-  const version = plugin.version ? `v${plugin.version}` : 'v1.4.0';
+  const version = plugin.version ? `v${plugin.version}` : 'v1.5.0';
   const mode = plugin.mode || 'repo';
   const hasUpdate = Boolean(plugin.updateAvailable);
 

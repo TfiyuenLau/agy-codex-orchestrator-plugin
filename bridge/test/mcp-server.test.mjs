@@ -60,7 +60,7 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
   });
 
   it('maintains pure JSON-RPC stdout and exposes exact 5 model tools + codex_ui_open + 4 app_* tools', async () => {
-    assert.equal(client.getServerVersion()?.version, '1.4.0');
+    assert.equal(client.getServerVersion()?.version, '1.5.0');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
@@ -78,6 +78,9 @@ describe('MCP Server real Stdio transport & protocol audit', () => {
     ]);
 
     const byName = new Map(tools.map((t) => [t.name, t]));
+    for (const name of ['codex_collect', 'codex_run', 'codex_review']) {
+      assert.equal(byName.get(name).inputSchema.properties.waitSec.maximum, 90);
+    }
 
     // Verify codex_ui_open aux_pane entrypoint & ui://codex/console.html binding
     const uiOpen = byName.get('codex_ui_open');
@@ -277,8 +280,8 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
             defaultReasoningEffort: 'high', supportedEfforts,
           },
           { id: 'gpt-6.1-sol', supportedEfforts },
-          { id: 'gpt-6.3-astra', isDefault: true, supportedEfforts: supportedEfforts.slice(2) },
-          { id: 'gpt-6.2-astra', supportedEfforts },
+          { id: 'gpt-6.3-astra', isDefault: true, supportedEfforts },
+          { id: 'gpt-6.2-astra', supportedEfforts: supportedEfforts.slice(2) },
           {
             id: 'gpt-6-luna', label: 'GPT-6 Luna', isDefault: false,
             defaultReasoningEffort: 'medium', supportedEfforts: supportedEfforts.slice(0, 1),
@@ -443,7 +446,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.equal(activeJob?.reportUri, disp.structuredContent.reportUri);
     assert.equal(activeJob?.objective, 'Add mul(a, b) export');
     assert.deepEqual(activeJob?.targetFiles, ['math.mjs']);
-    assert.equal(activeJob?.model, 'gpt-6.2-sol');
+    assert.equal(activeJob?.model, 'gpt-6.3-astra');
 
     const coll = await client.callTool({
       name: 'codex_collect',
@@ -451,6 +454,11 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     });
     const receipt = coll.structuredContent;
     assert.equal(receipt.status, 'succeeded');
+    const snapshot = bridge.stateStore.readJobState(jobId);
+    assert.equal(snapshot.status, 'succeeded');
+    assert.equal(snapshot.family, 'codex');
+    assert.ok(snapshot.finishedAtMs >= snapshot.startedAtMs);
+    assert.deepEqual(snapshot.receipt, receipt);
     assert.ok(receipt.filesChanged.includes('math.mjs'));
     assert.equal(receipt.verification.passed, true);
     assert.ok(JSON.stringify(receipt).length <= 3500);
@@ -500,7 +508,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.deepEqual(status.routing, { profile: 'saver', profiles: ['balanced', 'quality', 'saver'] });
     assert.equal(status.models.latestSol, 'gpt-6.2-sol');
     assert.equal(status.models.latestAstra, 'gpt-6.3-astra');
-    assert.equal(status.models.defaultModel, status.models.latestSol);
+    assert.equal(status.models.defaultModel, status.models.latestAstra);
     assert.equal(status.models.cliDefaultModel, status.models.latestAstra);
     assert.ok(status.models.available.find(({ id }) => id === status.models.latestAstra).supportedEfforts.some(({ id }) => id === 'xhigh'));
     assert.deepEqual(status.agyModels.preferredCliModels, ['gemini-4-hydrogen-high', 'gemini-4-neon-high']);
@@ -547,12 +555,12 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     for (const effort of [undefined, 'auto', 'none', 'low']) {
       const review = await call('codex_review', { cwd: repoDir, effort, routingReason: '  ' });
       assert.equal(review.status, 'succeeded');
-      assert.deepEqual(calls.at(-1), { model: status.models.latestSol, effort: 'medium' });
+      assert.deepEqual(calls.at(-1), { model: status.models.latestAstra, effort: 'medium' });
       assert.equal(bridge.stateStore.readMetrics().find(({ jobId }) => jobId === review.jobId).routingReason, null);
     }
-    const highOnly = await call('codex_review', { cwd: repoDir, model: status.models.latestAstra });
+    const highOnly = await call('codex_review', { cwd: repoDir, model: 'gpt-6.2-astra' });
     assert.equal(highOnly.status, 'succeeded');
-    assert.deepEqual(calls.at(-1), { model: status.models.latestAstra, effort: 'high' });
+    assert.deepEqual(calls.at(-1), { model: 'gpt-6.2-astra', effort: 'high' });
     const lowOnly = await call('codex_review', { cwd: repoDir, model: 'gpt-6-luna', effort: 'low' });
     assert.equal(lowOnly.status, 'succeeded');
     assert.deepEqual(calls.at(-1), { model: 'gpt-6-luna', effort: 'medium' });
@@ -575,22 +583,22 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     await call('app_set_preferences', { routingProfile: 'balanced' });
   });
 
-  it('requires an explicit choice when the CLI advertises Astra and no Sol', async () => {
+  it('defaults to the latest Astra at medium effort when only Astra is available', async () => {
     const call = async (name, args) => (await client.callTool({ name, arguments: args })).structuredContent;
-    let turnCount = 0;
-    turnBehavior = async () => {
-      turnCount += 1;
+    const calls = [];
+    turnBehavior = async ({ model, effort }) => {
+      calls.push({ model, effort });
       return { threadId: 'thr_astra', assistantText: 'Architecture reviewed.' };
     };
     try {
       onlyAstra = true;
       await call('app_control', { action: 'refresh_models' });
-      const blocked = await call('codex_review', { cwd: repoDir });
-      assert.equal(blocked.status, 'blocked');
-      assert.equal(turnCount, 0);
+      const review = await call('codex_review', { cwd: repoDir });
+      assert.equal(review.status, 'succeeded');
+      assert.deepEqual(calls, [{ model: 'gpt-6.3-astra', effort: 'medium' }]);
       const explicit = await call('codex_review', { cwd: repoDir, model: 'gpt-6.3-astra', effort: 'xhigh' });
       assert.equal(explicit.status, 'succeeded');
-      assert.equal(turnCount, 1);
+      assert.deepEqual(calls[1], { model: 'gpt-6.3-astra', effort: 'xhigh' });
     } finally {
       onlyAstra = false;
       await call('app_control', { action: 'refresh_models' });
@@ -792,7 +800,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     assert.equal(liveJob.status, 'running');
     assert.equal(liveJob.objective, 'Stream live monitor progress fields');
     assert.deepEqual(liveJob.targetFiles, ['math.mjs']);
-    assert.equal(liveJob.model, 'gpt-6.2-sol');
+    assert.equal(liveJob.model, 'gpt-6.3-astra');
     assert.ok(liveJob.reasoningLines.includes('Checking token bucket math'));
     assert.ok(liveJob.reasoningLines.includes('Verifying edge cases'));
     assert.ok(liveJob.timeline.some((entry) => entry.includes('node --test math.test.mjs')));
@@ -805,7 +813,7 @@ describe('MCP Server end-to-end orchestration (mocked driver + real git worktree
     const cfgBefore = await call('codex_manage', { action: 'get_config' });
     assert.equal(cfgBefore.ok, true);
     assert.equal(cfgBefore.config.routingProfile, 'balanced');
-    assert.equal(cfgBefore.models.defaultModel, 'gpt-6.2-sol');
+    assert.equal(cfgBefore.models.defaultModel, 'gpt-6.3-astra');
     assert.equal(cfgBefore.models.latestAstra, 'gpt-6.3-astra');
     assert.deepEqual(cfgBefore.agyModels.avoidedFamilies, ['carbon']);
 

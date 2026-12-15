@@ -83,11 +83,11 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     assert.equal(store.getSession('conv-normal'), null);
   });
 
-  it('injects the /codex system message once across same-turn PreInvocation steps', async () => {
+  it('injects the /agy-orch system message once across same-turn PreInvocation steps', async () => {
     const payload = {
       conversationId: 'conv-multi-step',
       modelName: 'gemini-4-neon-high',
-      lastUserInput: '/codex implement the parser',
+      lastUserInput: '/agy-orch implement the parser',
       workspacePaths: [workspaceDir],
       initialNumSteps: 12,
       invocationNum: 1,
@@ -96,6 +96,7 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     const first = await invoke({});
     assert.equal(first.code, 0);
     assert.match(first.parsed.injectSteps[0].systemMessage.systemMessage, /orchestration mode is active/);
+    assert.ok(first.parsed.injectSteps[0].systemMessage.systemMessage.includes('skills/agy-orch/SKILL.md'));
     const session = store.getSession(payload.conversationId);
     assert.equal(session.lastInitialNumSteps, 12);
 
@@ -201,7 +202,7 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     assert.equal(res4.parsed.terminationBehavior, 'terminate');
     assert.equal(store.getSession('conv-combined-cmd'), null);
 
-    // 5. Leading consecutive slash command chains activate /codex and /codex-off cleanly
+    // 5. Leading consecutive slash command chains activate /codex and /agy-orch-off cleanly
     const resChainOn = await runHook(
       'session-gate.mjs',
       {
@@ -221,7 +222,7 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
       {
         conversationId: 'conv-chain-cmd',
         modelName: 'gemini-4-neon-high',
-        lastUserInput: '/plan /codex-off back to normal',
+        lastUserInput: '/plan /agy-orch-off back to normal',
         workspacePaths: [workspaceDir],
       },
       { PLUGIN_DATA: dataDir },
@@ -298,7 +299,7 @@ describe('AGY lifecycle hooks & session isolation (real child processes)', () =>
     const sysMsg1 = resConcluded.parsed.injectSteps?.[0]?.systemMessage?.systemMessage || '';
     assert.ok(sysMsg1.includes('SKILL.md'));
     assert.ok(
-      sysMsg1.includes('Do not invoke swarm/post_message/read_board/swarm_wait tools while /codex mode is active.'),
+      sysMsg1.includes('Do not invoke swarm/post_message/read_board/swarm_wait tools while /agy-orch mode is active.'),
       `Expected anti-swarm-tool reminder, got: ${sysMsg1}`,
     );
 

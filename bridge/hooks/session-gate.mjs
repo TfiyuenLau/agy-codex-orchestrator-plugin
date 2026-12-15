@@ -10,10 +10,10 @@ import {
   writeOutput,
 } from './common.mjs';
 
-// Match leading consecutive slash commands at the start of any line (e.g. "/codex", "/grill-me /codex").
-// Mid-sentence mentions like "compare /swarm and /codex" are ignored.
-export const CODEX_OFF_RE = /^\s*(?:\/[a-z0-9_-]+\s+)*\/codex-off(?=$|\s|[.,!?;:])/im;
-export const CODEX_ON_RE = /^\s*(?:\/[a-z0-9_-]+\s+)*\/codex(?=$|\s|[.,!?;:])/im;
+// Match leading consecutive slash commands at the start of any line (e.g. "/agy-orch", "/grill-me /agy-orch").
+// Mid-sentence mentions like "compare /swarm and /agy-orch" are ignored.
+export const CODEX_OFF_RE = /^\s*(?:\/[a-z0-9_-]+\s+)*\/(?:agy-orch|codex)-off(?=$|\s|[.,!?;:])/im;
+export const CODEX_ON_RE = /^\s*(?:\/[a-z0-9_-]+\s+)*\/(?:agy-orch|codex)(?=$|\s|[.,!?;:])/im;
 export const SWARM_CMD_RE = /^\s*(?:\/[a-z0-9_-]+\s+)*\/swarm(?=$|\s|[.,!?;:])/im;
 
 const ORCHESTRATOR_MODEL_RE = /orchestrator/i;
@@ -147,7 +147,7 @@ function hasSwarmWorkerRuntimeMarker(transcriptPath) {
 
 /**
  * Inspects prompt, authoritative `.system_generated/swarm/` state (`members.json` / `board.jsonl`),
- * and swarm-worker runtime markers to determine whether an active `/swarm` session should block `/codex`.
+ * and swarm-worker runtime markers to determine whether an active `/swarm` session should block `/agy-orch`.
  *
  * @param {object} payload
  * @returns {{ active: boolean, reason: string | null, hadConcludedSwarm: boolean }}
@@ -157,7 +157,7 @@ export function detectActiveSwarm(payload = {}) {
   if (SWARM_CMD_RE.test(userInput)) {
     return {
       active: true,
-      reason: 'Cannot combine `/swarm` and `/codex` in the same prompt.',
+      reason: 'Cannot combine `/swarm` and `/agy-orch` in the same prompt.',
       hadConcludedSwarm: false,
     };
   }
@@ -283,7 +283,7 @@ async function main() {
   const conversationId = String(payload.conversationId || 'default');
   const sessionPath = getSessionFilePath(dataDir, conversationId);
 
-  // Clean switch from /codex -> /swarm: auto-disable /codex session lock silently
+  // Clean switch from /agy-orch -> /swarm: auto-disable /agy-orch session lock silently
   if (wantsSwarm && !wantsOn && !wantsOff) {
     const existing = readJsonSafe(sessionPath);
     if (existing && existing.enabled === true) {
@@ -311,7 +311,7 @@ async function main() {
         {
           systemMessage: {
             systemMessage:
-              '`/codex` orchestration mode disabled for this conversation. Resume normal single-model mode and do not invoke `codex_*` tools.',
+              '`/agy-orch` orchestration mode disabled for this conversation. Resume normal single-model mode and do not invoke `codex_*` tools.',
           },
         },
       ],
@@ -337,9 +337,9 @@ async function main() {
         {
           errorMessage: {
             userMessage:
-              '`/codex` cannot be activated in native Orchestrator mode (detected model `' +
+              '`/agy-orch` cannot be activated in native Orchestrator mode (detected model `' +
               modelName +
-              '`). Switch to a single-model conversation (e.g., Gemini Neon, Carbon, or Claude Opus) to use `/codex`.',
+              '`). Switch to a single-model conversation (e.g., Gemini Neon, Carbon, or Claude Opus) to use `/agy-orch`.',
           },
         },
       ],
@@ -356,7 +356,7 @@ async function main() {
         {
           errorMessage: {
             userMessage:
-              `\`/codex\` cannot be activated: ${swarmState.reason || 'Active `/swarm` session detected.'}`,
+              `\`/agy-orch\` cannot be activated: ${swarmState.reason || 'Active `/swarm` session detected.'}`,
           },
         },
       ],
@@ -365,7 +365,7 @@ async function main() {
     return;
   }
 
-  // Activate /codex session lock for this Master conversationId
+  // Activate /agy-orch session lock for this Master conversationId
   const { detectClientSurface, readLastModelFromTranscript } = await import('../agy-subagents.mjs');
   writeAtomicJsonSync(sessionPath, {
     conversationId,
@@ -382,9 +382,9 @@ async function main() {
   });
 
   const baseInstruction =
-    '`/codex` orchestration mode is active for this session. Load `skills/codex/SKILL.md` and follow its heterogeneous 1-hop routing, disjoint write-set, and <=3.5KB receipt rules.';
+    '`/agy-orch` orchestration mode is active for this session. Load `skills/agy-orch/SKILL.md` and follow its heterogeneous 1-hop routing, disjoint write-set, and <=3.5KB receipt rules.';
   const concludedSwarmReminder = swarmState.hadConcludedSwarm
-    ? ' Do not invoke swarm/post_message/read_board/swarm_wait tools while /codex mode is active.'
+    ? ' Do not invoke swarm/post_message/read_board/swarm_wait tools while /agy-orch mode is active.'
     : '';
 
   writeOutput({

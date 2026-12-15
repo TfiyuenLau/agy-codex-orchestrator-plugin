@@ -60,7 +60,7 @@ const input = { projectId: 'test', requestId: 'request-1', targetFiles: ['source
 const models = buildCodexCatalogSummary([
   { id: 'gpt-6.9-sol', supportedEfforts: [{ id: 'medium' }] },
   { id: 'gpt-6.10-sol', supportedEfforts: [{ id: 'medium' }, { id: 'high' }] },
-  { id: 'gpt-6.11-astra', supportedEfforts: [{ id: 'xhigh' }] },
+  { id: 'gpt-6.11-astra', supportedEfforts: [{ id: 'medium' }, { id: 'high' }, { id: 'xhigh' }] },
 ], 'gpt-6.11-astra');
 
 test('exposes routing and validates task routing fields through offline MCP', async (t) => {
@@ -99,7 +99,7 @@ test('exposes routing and validates task routing fields through offline MCP', as
   assert.deepEqual(quota.agy.avoidedFamilies, ['carbon']);
   assert.deepEqual(quota.codex, {
     fiveHourRemainingPct: 36, weeklyRemainingPct: 72, cooldownUntil: circuit.cooldownUntil,
-    models: { latestSol: models.latestSol, latestAstra: models.latestAstra, defaultModel: models.latestSol, available: models.available },
+    models: { latestSol: models.latestSol, latestAstra: models.latestAstra, defaultModel: models.latestAstra, available: models.available },
   });
   routingStore.updateConfig({ routingProfile: 'saver' });
   assert.equal((await call('quota_status')).structuredContent.routingProfile, 'saver');
@@ -510,7 +510,7 @@ test('write tasks verify offline, resume across workers, and support local revie
       assert.equal(args.isolated, false);
       assert.equal(args.sandbox, 'workspace-write');
       assert.equal(args.verifyCommand, undefined);
-      assert.equal(args.model, models.latestSol);
+      assert.equal(args.model, models.latestAstra);
       assert.equal(args.effort, 'high');
       assert.equal(args.routingReason, 'Scoped worktree edit');
       assert.deepEqual(args.targetFiles, ['large.txt', 'new file.txt']);
@@ -724,7 +724,7 @@ test('forwards selected models to Codex snapshots and AGY reviews', async (t) =>
   };
   const task = { id: 'T-review', objective: 'Review' };
   await runCodexReview(task, files, hooks);
-  assert.equal(calls[0].model, models.latestSol);
+  assert.equal(calls[0].model, models.latestAstra);
   assert.equal(calls[0].effort, 'medium');
   const routing = { model: models.latestAstra, effort: 'xhigh', routingReason: 'Stubborn cross-module bug' };
   await runCodexReview({ ...task, ...routing }, files, hooks);
